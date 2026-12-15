@@ -9,6 +9,7 @@ Pop your AirPods in Transparency mode and go live your life. Run, walk the dog, 
 - **MCP Directories:** [![Jynx MCP connector](https://glama.ai/mcp/connectors/app.getjynx/jynx/badges/score.svg)](https://glama.ai/mcp/connectors/app.getjynx/jynx) [![mcptry](https://mcptry.com/badge/app.getjynx/jynx)](https://mcptry.com/servers/app.getjynx/jynx)
 - **Agent Setup Skill:** [getjynx.app/skill.md](https://getjynx.app/skill.md)
 - **Mac Companion:** [getjynx.app/mac](https://getjynx.app/mac) (`brew install --cask jynxapp/tap/jynx`)
+- **Agent Guides:** [Claude Code](https://getjynx.app/claude-code) · [Codex](https://getjynx.app/codex) · [Antigravity](https://getjynx.app/antigravity) · [Grok Build](https://getjynx.app/grok-build) · [vs Wispr Flow](https://getjynx.app/vs-wispr-flow)
 - **Full Technical Docs:** [getjynx.app/llms-full.txt](https://getjynx.app/llms-full.txt)
 
 ---

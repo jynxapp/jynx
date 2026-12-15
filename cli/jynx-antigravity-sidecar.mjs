@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const SIDECAR_ID = "jynx-voice-listener";
 const FOLLOW_UP_WINDOW_MS = 4 * 60 * 1000;
+const MAX_NOTE_AGE_MS = 2 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/;
 
@@ -333,6 +334,31 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function loadSeenNoteIds() {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (!dir) return new Set();
+  const p = join(dir, "seen-note-ids.json");
+  if (!existsSync(p)) return new Set();
+  try {
+    const arr = JSON.parse(readFileSync(p, "utf8"));
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function saveSeenNoteIds(seenSet) {
+  const dir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+  if (!dir) return;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const list = [...seenSet].slice(-500);
+    writeFileSync(join(dir, "seen-note-ids.json"), JSON.stringify(list) + "\n");
+  } catch {
+    // Non-fatal.
+  }
+}
+
 async function runLoop() {
   process.on("SIGTERM", () => {
     stopRequested = true;
@@ -346,6 +372,7 @@ async function runLoop() {
   log("Starting Jynx Voice Listener sidecar for Antigravity (all_sessions mode).");
   let backoffMs = 2_000;
   let lastState = loadLastState();
+  const seenNoteIds = loadSeenNoteIds();
 
   while (!stopRequested) {
     const conn = loadConnection();
@@ -362,8 +389,21 @@ async function runLoop() {
         continue;
       }
 
+      const now = Date.now();
       for (const note of heard.user_said) {
+        const noteId = String(note?.id || "").trim();
+        const saidAt = Number(note?.said_at || 0);
         const text = String(note?.text || "").trim();
+        if (noteId && seenNoteIds.has(noteId)) continue;
+        if (noteId) {
+          seenNoteIds.add(noteId);
+          saveSeenNoteIds(seenNoteIds);
+        }
+        // Never replay historical notes older than 2 minutes (e.g. after first-time sidecar attach or server rollout).
+        if (saidAt > 0 && now - saidAt > MAX_NOTE_AGE_MS) {
+          log(`Skipping stale historical note ${noteId} (age=${Math.round((now - saidAt) / 1000)}s)`);
+          continue;
+        }
         if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
         const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
         const statusSession = targetSession || "Voice";

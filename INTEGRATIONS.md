@@ -61,7 +61,8 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
 | **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |
 | **PulseMCP** | Auto-ingested from Official MCP Registry | Auto-synced |
-| **Glama Connectors** | `https://glama.ai/mcp/connectors/app.getjynx/jynx` (auto-imported from Official MCP Registry) | Live |
+| **Glama Connectors** | `https://glama.ai/mcp/connectors/app.getjynx/jynx` (verified & healthy test profile) | Live |
+| **mcptry Directory** | `https://mcptry.com/servers/app.getjynx/jynx` (claimed via `/.well-known/mcptry-verify.txt`, score `82/100`) | Live |
 | **Awesome Remote MCP Servers** | `https://github.com/punkpeye/awesome-remote-mcp-servers` (PR opened with Glama badge + backlink on `getjynx.app`) | PR Submitted |
 | **LLM / Agent Discovery Docs** | `https://getjynx.app/llms.txt`, `https://getjynx.app/llms-full.txt`, `https://getjynx.app/.well-known/mcp/server-card.json` | Live |
 

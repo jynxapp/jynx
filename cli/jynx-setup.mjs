@@ -46,10 +46,15 @@ function defaultSidecarSource() {
   return resolve(__dirname, "jynx-antigravity-sidecar.mjs");
 }
 
+function defaultAntigravityHookSource() {
+  return resolve(__dirname, "jynx-antigravity-hook.mjs");
+}
+
 /**
  * Installs or removes the native Antigravity `jynx-voice-listener` sidecar
- * (`~/.gemini/config/sidecars/jynx-voice-listener/`) and enables it in `~/.gemini/config/config.json`.
- * Preserves existing projectId and all unrelated user settings/sidecars.
+ * (`~/.gemini/config/sidecars/jynx-voice-listener/`), its SessionStart/Stop
+ * session-tracker hook (`~/.gemini/config/hooks.json`), and enables it in `~/.gemini/config/config.json`.
+ * Preserves existing projectId and all unrelated user settings, hooks, and sidecars.
  */
 export function installAntigravitySidecar({
   home = homedir(),
@@ -57,17 +62,21 @@ export function installAntigravitySidecar({
   uninstall = false,
   nodeBin = process.execPath,
   sidecarSource,
+  agHookSource,
 } = {}) {
   const src = sidecarSource ?? defaultSidecarSource();
+  const hookSrc = agHookSource ?? defaultAntigravityHookSource();
   if (!uninstall && !existsSync(src)) {
     throw new Error(`Antigravity sidecar script not found at ${src}`);
   }
   const configDir = join(home, ".gemini", "config");
   const sidecarDir = join(configDir, "sidecars", "jynx-voice-listener");
   const listenerDest = join(sidecarDir, "listener.mjs");
+  const hookDest = join(sidecarDir, "hook.mjs");
   const manifestPath = join(sidecarDir, "sidecar.json");
   const configJsonPath = join(configDir, "config.json");
-  const files = [manifestPath, listenerDest, configJsonPath];
+  const hooksJsonPath = join(configDir, "hooks.json");
+  const files = [manifestPath, listenerDest, hookDest, hooksJsonPath, configJsonPath];
 
   if (!dryRun) {
     if (uninstall) {
@@ -79,11 +88,20 @@ export function installAntigravitySidecar({
           writeJsonSafe(configJsonPath, cfg);
         }
       }
+      if (existsSync(hooksJsonPath)) {
+        const hooksDoc = readJsonSafe(hooksJsonPath);
+        if (hooksDoc["jynx-session-tracker"]) {
+          delete hooksDoc["jynx-session-tracker"];
+          writeJsonSafe(hooksJsonPath, hooksDoc);
+        }
+      }
     } else {
       mkdirSync(sidecarDir, { recursive: true });
       copyFileSync(src, listenerDest);
+      if (existsSync(hookSrc)) copyFileSync(hookSrc, hookDest);
       try {
         chmodSync(listenerDest, 0o755);
+        if (existsSync(hookDest)) chmodSync(hookDest, 0o755);
       } catch {
         // Windows ignores POSIX mode bits.
       }
@@ -97,7 +115,7 @@ export function installAntigravitySidecar({
       const manifest = {
         display_name: "Jynx Voice Listener",
         description:
-          "Always-on Jynx AirPods voice bridge (zero LLM tokens while idle). Wakes Antigravity directly via agentapi whenever you speak to Antigravity through Jynx.",
+          "Always-on Jynx AirPods voice bridge (zero LLM tokens while idle). Routes voice requests directly into existing Antigravity conversations via agentapi send-message or starts new ones.",
         command: nodeBin,
         args: [listenerDest],
         restart_policy: "always",
@@ -106,6 +124,17 @@ export function installAntigravitySidecar({
         },
       };
       writeJsonSafe(manifestPath, manifest);
+
+      if (existsSync(hookDest)) {
+        const hooksDoc = readJsonSafe(hooksJsonPath);
+        const hookCmd = `${JSON.stringify(nodeBin)} ${JSON.stringify(hookDest)}`;
+        hooksDoc["jynx-session-tracker"] = {
+          enabled: true,
+          SessionStart: [{ type: "command", command: hookCmd, timeout: 5 }],
+          Stop: [{ type: "command", command: hookCmd, timeout: 5 }],
+        };
+        writeJsonSafe(hooksJsonPath, hooksDoc);
+      }
 
       const cfg = readJsonSafe(configJsonPath);
       cfg.sidecars = cfg.sidecars ?? {};

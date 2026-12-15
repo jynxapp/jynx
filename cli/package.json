@@ -17,6 +17,7 @@
   "files": [
     "jynx-setup.mjs",
     "jynx-antigravity-sidecar.mjs",
+    "jynx-antigravity-hook.mjs",
     "hook.mjs",
     "SKILL.md",
     "README.md"

@@ -658,6 +658,38 @@ async function listen(session, sessionId) {
   }
 }
 
+function recordLocalSession(sessionId, session, cwd) {
+  if (!sessionId || !session) return;
+  try {
+    const path = join(stateDir(), "sessions.json");
+    let doc = { version: 1, sessions: {} };
+    try {
+      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      if (parsed && typeof parsed.sessions === "object") doc = parsed;
+    } catch {
+      // Fresh registry.
+    }
+    const now = Date.now();
+    doc.sessions[`claude:${sessionId}`] = {
+      tool: "claude",
+      id: String(sessionId),
+      name: String(session).slice(0, 40),
+      cwd: String(cwd || ""),
+      updatedAt: now,
+    };
+    const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+    const kept = Object.entries(doc.sessions)
+      .filter(([, entry]) => entry && Number(entry.updatedAt || 0) >= cutoff)
+      .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+      .slice(0, 40);
+    doc.sessions = Object.fromEntries(kept);
+    mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
 async function main() {
   if (process.env.JYNX_HEADLESS_CHILD === "1") return;
   const name = process.argv[2];
@@ -686,6 +718,7 @@ async function main() {
       // Stop any background listener from the previous turn and clear any cached stop.
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
+      recordLocalSession(sessionId, session, event.cwd);
       await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
       return;
     case "Listen":
@@ -701,6 +734,7 @@ async function main() {
       await call("status", { doing: "", session }, 4_000, sessionId);
       return;
     case "Stop": {
+      recordLocalSession(sessionId, session, event.cwd);
       await call("status", { doing: "", session }, 4_000, sessionId).catch(() => {});
       // You are at the keyboard, reading it on screen.
       if (atKeyboard()) return;

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { configureTool, DEFAULT_MCP_URL, detectTools, installAntigravitySidecar, installSkill, installVoiceRules, normalizeTool, patchClaudeHooks, patchCodexToml, SUPPORTED_TOOLS, writeJynxConfig } from "./jynx-setup.mjs";
-import { buildVoicePrompt, extractConversationId, loadConnection, shortTitle, shouldContinueConversation } from "./jynx-antigravity-sidecar.mjs";
+import { buildVoicePrompt, extractConversationId, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { deriveSessionName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -149,6 +150,21 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
     const res = installAntigravitySidecar({ home, nodeBin: "/usr/local/bin/node" });
     assert.equal(res.action, "configured");
     assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "listener.mjs")));
+    assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "hook.mjs")));
+    const hooksDoc = JSON.parse(readFileSync(join(home, ".gemini", "config", "hooks.json"), "utf8"));
+    assert.equal(hooksDoc["jynx-session-tracker"].enabled, true);
+    assert.equal(hooksDoc["jynx-session-tracker"].SessionStart.length, 1);
+    assert.equal(hooksDoc["jynx-session-tracker"].Stop.length, 1);
+
+    // Universal session registry + fuzzy session lookup
+    assert.equal(deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server" }), "Jynx server");
+    upsertSessionRegistry({ tool: "antigravity", id: "conv-watch-1", name: "Kinso Watch TestFlight fix", cwd: "/Users/nick/Apps/Kinso", home });
+    registerVoiceSession({ id: "conv-news-2", name: "Voice: Check news.com.au", home });
+    assert.equal(findRegisteredSession("Kinso Watch TestFlight fix", home)?.id, "conv-watch-1");
+    assert.equal(findRegisteredSession("watch", home)?.id, "conv-watch-1");
+    assert.equal(findRegisteredSession("news", home)?.id, "conv-news-2");
+    assert.equal(wantsNewSession("[NEW_SESSION] Look up weather"), true);
+    assert.equal(wantsNewSession("Check the unit tests"), false);
     const manifest = JSON.parse(readFileSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "sidecar.json"), "utf8"));
     assert.equal(manifest.command, "/usr/local/bin/node");
     assert.equal(manifest.restart_policy, "always");
@@ -173,9 +189,11 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
     assert.equal(shouldContinueConversation("start a new chat about billing", { convId: "c1", at: 1000 }, 2000), false);
     assert.equal(shouldContinueConversation("Check news.com.au", { convId: "c1", at: 1000 }, 2000), false);
 
-    // Uninstall removes sidecar dir and entry while keeping unrelated sidecars
+    // Uninstall removes sidecar dir, hook entry, and config entry while keeping unrelated sidecars
     installAntigravitySidecar({ home, uninstall: true });
     assert.equal(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener")), false);
+    const hooksAfter = JSON.parse(readFileSync(join(home, ".gemini", "config", "hooks.json"), "utf8"));
+    assert.equal(hooksAfter["jynx-session-tracker"], undefined);
     const cfg3 = JSON.parse(readFileSync(join(home, ".gemini", "config", "config.json"), "utf8"));
     assert.equal(cfg3.sidecars["jynx-voice-listener"], undefined);
     assert.equal(cfg3.sidecars.existing.projectId, "keep-id");

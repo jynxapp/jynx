@@ -3,11 +3,11 @@
  * Jynx Voice Listener for Antigravity (Native Sidecar).
  *
  * Runs persistently alongside Antigravity (zero LLM tokens while idle), holding
- * a live `jynx.listen` long-poll on Antigravity's Jynx MCP key. Whenever you
- * speak to Antigravity through Jynx AirPods, it immediately wakes Antigravity
- * via `agentapi new-conversation` (or `agentapi send-message` for quick
- * follow-ups) so a real Antigravity agent handles the request and speaks the
- * answer straight back to your AirPods via `jynx.tell`.
+ * a live `jynx.listen` long-poll with `all_sessions: true` on Antigravity's Jynx
+ * MCP key. Whenever you speak to Antigravity (or a specific Antigravity session)
+ * through Jynx AirPods, it immediately wakes that exact conversation via
+ * `agentapi send-message --as-user <convId>` or creates a new one via
+ * `agentapi new-conversation` when requested.
  */
 
 import { execFile } from "node:child_process";
@@ -20,6 +20,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 const SIDECAR_ID = "jynx-voice-listener";
 const FOLLOW_UP_WINDOW_MS = 4 * 60 * 1000;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const UUID_RE = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/;
 
 let stopRequested = false;
@@ -27,6 +28,13 @@ let stopRequested = false;
 function log(msg) {
   const ts = new Date().toISOString();
   console.log(`[${ts}] [${SIDECAR_ID}] ${msg}`);
+}
+
+function normalizeName(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
 /** Reads Antigravity's Jynx MCP connection (preferring Antigravity's own key so delivered_live matches Antigravity). */
@@ -59,10 +67,84 @@ export function loadConnection(home = homedir()) {
   return null;
 }
 
+/** Looks up a registered Antigravity conversation by exact or fuzzy session name in ~/.jynx/sessions.json. */
+export function findRegisteredSession(sessionName, home = homedir()) {
+  const query = normalizeName(sessionName);
+  if (!query || query === "voice" || query === "antigravity") return null;
+  const regPath = join(home, ".jynx", "sessions.json");
+  if (!existsSync(regPath)) return null;
+  try {
+    const doc = JSON.parse(readFileSync(regPath, "utf8"));
+    const entries = Object.values(doc?.sessions || {})
+      .filter((e) => e && e.tool === "antigravity" && e.id && e.name)
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+
+    // 1. Exact normalized match
+    const exact = entries.find((e) => normalizeName(e.name) === query);
+    if (exact) return exact;
+    // 2. Substring match
+    const sub = entries.find((e) => {
+      const norm = normalizeName(e.name);
+      return norm.includes(query) || query.includes(norm);
+    });
+    if (sub) return sub;
+    // 3. Token overlap match (most distinctive tokens win)
+    const qTokens = query.split(" ").filter((t) => t.length >= 3);
+    if (qTokens.length > 0) {
+      let best = null;
+      let bestScore = 0;
+      for (const e of entries) {
+        const eTokens = new Set(normalizeName(e.name).split(" ").filter((t) => t.length >= 3));
+        const overlap = qTokens.filter((t) => eTokens.has(t)).length;
+        if (overlap > bestScore) {
+          bestScore = overlap;
+          best = e;
+        }
+      }
+      if (best) return best;
+    }
+  } catch {
+    // Non-fatal.
+  }
+  return null;
+}
+
+/** Saves a newly created or touched voice conversation into ~/.jynx/sessions.json. */
+export function registerVoiceSession({ id, name, home = homedir(), now = Date.now() }) {
+  if (!id || !name) return;
+  const regPath = join(home, ".jynx", "sessions.json");
+  let doc = { version: 1, sessions: {} };
+  try {
+    if (existsSync(regPath)) {
+      const parsed = JSON.parse(readFileSync(regPath, "utf8"));
+      if (parsed && typeof parsed.sessions === "object") doc = parsed;
+    }
+  } catch {
+    // Recreate cleanly.
+  }
+  const key = `antigravity:${id}`;
+  doc.sessions[key] = {
+    tool: "antigravity",
+    id: String(id),
+    name: String(name).replace(/^Voice:\s*/i, "").trim().slice(0, 40) || "Voice Chat",
+    cwd: doc.sessions[key]?.cwd || "",
+    updatedAt: now,
+  };
+  const kept = Object.entries(doc.sessions)
+    .filter(([, entry]) => entry && now - Number(entry.updatedAt || 0) < SESSION_TTL_MS)
+    .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+    .slice(0, 40);
+  doc.sessions = Object.fromEntries(kept);
+  mkdirSync(join(home, ".jynx"), { recursive: true, mode: 0o700 });
+  writeFileSync(regPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+}
+
 /** Concise conversation title for the Antigravity sidebar. */
 export function shortTitle(rawText) {
   const cleaned = String(rawText || "")
+    .replace(/^\[NEW_SESSION\]\s*/i, "")
     .replace(/\s*\(or maybe:[^)]*\)\s*$/i, "")
+    .replace(/\s*\(Heard by voice[^)]*\)\s*$/i, "")
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return "Jynx Voice Request";
@@ -74,7 +156,9 @@ export function shortTitle(rawText) {
 /** Short status label shown in Jynx while Antigravity works. */
 export function shortStatus(rawText) {
   const cleaned = String(rawText || "")
+    .replace(/^\[NEW_SESSION\]\s*/i, "")
     .replace(/\s*\(or maybe:[^)]*\)\s*$/i, "")
+    .replace(/\s*\(Heard by voice[^)]*\)\s*$/i, "")
     .replace(/\s+/g, " ")
     .trim();
   const words = cleaned.split(" ").slice(0, 7).join(" ");
@@ -84,8 +168,9 @@ export function shortStatus(rawText) {
 }
 
 /** Wraps the user's spoken words into a crisp prompt that guarantees a spoken Jynx reply back to AirPods. */
-export function buildVoicePrompt(rawText) {
-  const cleaned = String(rawText || "").trim();
+export function buildVoicePrompt(rawText, sessionLabel = "") {
+  const cleaned = String(rawText || "").replace(/^\[NEW_SESSION\]\s*/i, "").trim();
+  const sessionHint = sessionLabel ? `Pass \`session: "${sessionLabel}"\` on your Jynx tool calls so the user hears which session is replying.` : "";
   return [
     "Live voice request from the user via Jynx AirPods:",
     `"${cleaned}"`,
@@ -93,7 +178,7 @@ export function buildVoicePrompt(rawText) {
     "Instructions:",
     "1. Call `jynx.status` with a brief 3 to 5 word progress label while working.",
     "2. Complete the request thoroughly using your available tools (web search, browser, workspace files, MCP tools, or commands as needed).",
-    "3. As soon as you have the answer or finish the task, clear `jynx.status` (empty string) and call `jynx.tell` with a concise 1 to 3 sentence spoken summary in natural plain prose (no markdown, backticks, bullet lists, raw URLs, or em-dashes) so the user hears your answer in their AirPods. Put any extra detail in the `text` field.",
+    `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose (no markdown, backticks, bullet lists, raw URLs, or em-dashes) so the user hears your answer in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
     "4. If you hit a genuine decision or approval gate, call `jynx.ask` followed by `jynx.get_answer`.",
   ].join("\n");
 }
@@ -113,14 +198,20 @@ export function extractConversationId(text) {
   return m ? m[0] : null;
 }
 
+/** True when the user explicitly asked for a brand-new session. */
+export function wantsNewSession(rawText) {
+  const trimmed = String(rawText || "").trim();
+  if (/^\[NEW_SESSION\]/i.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  return /^(start|open|create)\s+(a\s+)?new\b|\bnew\s+(chat|conversation|topic|session)\b/.test(lower);
+}
+
 /** True when a voice message is clearly a quick follow-up to an active voice conversation. */
 export function shouldContinueConversation(rawText, lastState, now = Date.now()) {
   if (!lastState?.convId || !lastState?.at) return false;
   if (now - lastState.at > FOLLOW_UP_WINDOW_MS) return false;
+  if (wantsNewSession(rawText)) return false;
   const lower = String(rawText || "").trim().toLowerCase();
-  if (/^(start|open|create)\s+(a\s+)?new\b|\bnew\s+(chat|conversation|topic|session)\b/.test(lower)) {
-    return false;
-  }
   return /^(also|and|actually|wait|what about|how about|can you also|follow up|followup|yes|yeah|no|nope|okay|ok|do that|go ahead|tell me more|more details)\b/.test(
     lower,
   );
@@ -185,21 +276,42 @@ function saveLastState(state) {
   }
 }
 
-async function dispatchToAntigravity(rawText, lastState) {
-  const prompt = buildVoicePrompt(rawText);
+async function dispatchToAntigravity(rawText, targetSession, lastState) {
+  const forceNew = wantsNewSession(rawText);
   const title = shortTitle(rawText);
+  const cleanSessionName = targetSession && targetSession !== "Voice" ? targetSession : "";
 
-  if (shouldContinueConversation(rawText, lastState)) {
+  let targetConvId = null;
+  let sessionLabel = cleanSessionName || title.replace(/^Voice:\s*/i, "");
+
+  if (!forceNew) {
+    if (cleanSessionName) {
+      const reg = findRegisteredSession(cleanSessionName);
+      if (reg?.id) {
+        targetConvId = reg.id;
+        sessionLabel = reg.name;
+      }
+    } else if (shouldContinueConversation(rawText, lastState)) {
+      targetConvId = lastState.convId;
+      sessionLabel = lastState.name || sessionLabel;
+    }
+  }
+
+  const prompt = buildVoicePrompt(rawText, sessionLabel);
+
+  if (targetConvId) {
     try {
       const { stdout, stderr } = await execFileAsync(
         "agentapi",
-        ["send-message", "--as-user", lastState.convId, prompt],
+        ["send-message", "--as-user", targetConvId, prompt],
         { timeout: 60_000 },
       );
-      log(`Sent voice follow-up to conversation ${lastState.convId} (${title})`);
-      return extractConversationId(stdout) || extractConversationId(stderr) || lastState.convId;
+      log(`Continued existing conversation ${targetConvId} (${sessionLabel})`);
+      const resolvedId = extractConversationId(stdout) || extractConversationId(stderr) || targetConvId;
+      registerVoiceSession({ id: resolvedId, name: sessionLabel });
+      return { convId: resolvedId, name: sessionLabel };
     } catch (err) {
-      log(`send-message to ${lastState.convId} failed (${err.message}); creating a new conversation instead.`);
+      log(`send-message to ${targetConvId} failed (${err.message}); creating a new conversation instead.`);
     }
   }
 
@@ -209,8 +321,12 @@ async function dispatchToAntigravity(rawText, lastState) {
     { timeout: 60_000 },
   );
   const convId = extractConversationId(stdout) || extractConversationId(stderr);
+  const cleanName = title.replace(/^Voice:\s*/i, "").trim().slice(0, 40) || "Voice Chat";
+  if (convId) {
+    registerVoiceSession({ id: convId, name: cleanName });
+  }
   log(`Started new Antigravity conversation ${convId || "(id-pending)"} (${title})`);
-  return convId;
+  return { convId, name: cleanName };
 }
 
 function sleep(ms) {
@@ -227,7 +343,7 @@ async function runLoop() {
     log("Received SIGINT; stopping cleanly.");
   });
 
-  log("Starting Jynx Voice Listener sidecar for Antigravity.");
+  log("Starting Jynx Voice Listener sidecar for Antigravity (all_sessions mode).");
   let backoffMs = 2_000;
   let lastState = loadLastState();
 
@@ -240,39 +356,39 @@ async function runLoop() {
     }
 
     try {
-      const heard = await callJynx(conn, "listen", { wait_seconds: 25, session: "Voice" }, 35_000);
+      const heard = await callJynx(conn, "listen", { wait_seconds: 25, session: "Voice", all_sessions: true }, 35_000);
       backoffMs = 2_000;
       if (heard.status !== "said" || !Array.isArray(heard.user_said) || heard.user_said.length === 0) {
         continue;
       }
 
-      const combined = heard.user_said
-        .map((n) => String(n?.text || "").trim())
-        .filter((t) => t && !t.toUpperCase().startsWith("[STATUS_QUERY]"))
-        .join(" ")
-        .trim();
-      if (!combined) continue;
+      for (const note of heard.user_said) {
+        const text = String(note?.text || "").trim();
+        if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
+        const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
+        const statusSession = targetSession || "Voice";
 
-      log(`Heard voice request: "${combined.slice(0, 120)}"`);
-      await callJynx(conn, "status", { doing: shortStatus(combined), session: "Voice" }, 5_000).catch(() => {});
+        log(`Heard voice request (session=${targetSession || "default"}): "${text.slice(0, 120)}"`);
+        await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
 
-      try {
-        const convId = await dispatchToAntigravity(combined, lastState);
-        lastState = { convId, at: Date.now() };
-        saveLastState(lastState);
-      } catch (err) {
-        log(`agentapi dispatch failed: ${err.message}`);
-        await callJynx(conn, "status", { doing: "", session: "Voice" }, 5_000).catch(() => {});
-        await callJynx(
-          conn,
-          "tell",
-          {
-            spoken: "I heard you on Antigravity, but couldn't start a new conversation right now. Check the Jynx Voice Listener sidecar settings in Antigravity.",
-            text: `Jynx Voice Listener failed to dispatch "${combined}": ${err.message}`,
-            session: "Voice",
-          },
-          8_000,
-        ).catch(() => {});
+        try {
+          const dispatched = await dispatchToAntigravity(text, targetSession, lastState);
+          lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
+          saveLastState(lastState);
+        } catch (err) {
+          log(`agentapi dispatch failed: ${err.message}`);
+          await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+          await callJynx(
+            conn,
+            "tell",
+            {
+              spoken: "I heard you on Antigravity, but couldn't deliver that to your conversation right now. Check the Jynx Voice Listener sidecar in Antigravity.",
+              text: `Jynx Voice Listener failed to dispatch "${text}": ${err.message}`,
+              session: statusSession,
+            },
+            8_000,
+          ).catch(() => {});
+        }
       }
     } catch (err) {
       if (err.status === 401 || err.status === 403) {

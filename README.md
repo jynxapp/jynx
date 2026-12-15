@@ -8,7 +8,7 @@ Pop your AirPods in Transparency mode and go live your life. Run, walk the dog, 
 - **MCP Endpoint (Streamable HTTP + OAuth 2.1):** `https://api.getjynx.app/mcp`
 - **MCP Directories:** [![Jynx MCP connector](https://glama.ai/mcp/connectors/app.getjynx/jynx/badges/score.svg)](https://glama.ai/mcp/connectors/app.getjynx/jynx) [![mcptry](https://mcptry.com/badge/app.getjynx/jynx)](https://mcptry.com/servers/app.getjynx/jynx)
 - **Agent Setup Skill:** [getjynx.app/skill.md](https://getjynx.app/skill.md)
-- **Mac Companion:** [getjynx.app/mac](https://getjynx.app/mac)
+- **Mac Companion:** [getjynx.app/mac](https://getjynx.app/mac) (`brew install --cask jynxapp/tap/jynx`)
 - **Full Technical Docs:** [getjynx.app/llms-full.txt](https://getjynx.app/llms-full.txt)
 
 ---

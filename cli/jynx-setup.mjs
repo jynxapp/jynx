@@ -21,7 +21,8 @@
  *   npx getjynx [--tools claude,grok-build,codex,...] [--url https://api.getjynx.app/mcp] [--key agt_...] [--dry-run] [--uninstall]
  */
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -39,6 +40,95 @@ function defaultSkillSource() {
   const bundled = resolve(__dirname, "SKILL.md");
   if (existsSync(bundled)) return bundled;
   return resolve(__dirname, "..", "skills", "jynx-setup", "SKILL.md");
+}
+
+function defaultSidecarSource() {
+  return resolve(__dirname, "jynx-antigravity-sidecar.mjs");
+}
+
+/**
+ * Installs or removes the native Antigravity `jynx-voice-listener` sidecar
+ * (`~/.gemini/config/sidecars/jynx-voice-listener/`) and enables it in `~/.gemini/config/config.json`.
+ * Preserves existing projectId and all unrelated user settings/sidecars.
+ */
+export function installAntigravitySidecar({
+  home = homedir(),
+  dryRun = false,
+  uninstall = false,
+  nodeBin = process.execPath,
+  sidecarSource,
+} = {}) {
+  const src = sidecarSource ?? defaultSidecarSource();
+  if (!uninstall && !existsSync(src)) {
+    throw new Error(`Antigravity sidecar script not found at ${src}`);
+  }
+  const configDir = join(home, ".gemini", "config");
+  const sidecarDir = join(configDir, "sidecars", "jynx-voice-listener");
+  const listenerDest = join(sidecarDir, "listener.mjs");
+  const manifestPath = join(sidecarDir, "sidecar.json");
+  const configJsonPath = join(configDir, "config.json");
+  const files = [manifestPath, listenerDest, configJsonPath];
+
+  if (!dryRun) {
+    if (uninstall) {
+      if (existsSync(sidecarDir)) rmSync(sidecarDir, { recursive: true, force: true });
+      if (existsSync(configJsonPath)) {
+        const cfg = readJsonSafe(configJsonPath);
+        if (cfg.sidecars && cfg.sidecars["jynx-voice-listener"]) {
+          delete cfg.sidecars["jynx-voice-listener"];
+          writeJsonSafe(configJsonPath, cfg);
+        }
+      }
+    } else {
+      mkdirSync(sidecarDir, { recursive: true });
+      copyFileSync(src, listenerDest);
+      try {
+        chmodSync(listenerDest, 0o755);
+      } catch {
+        // Windows ignores POSIX mode bits.
+      }
+      const accessGrants = [
+        "mcp(jynx/presence)",
+        "mcp(jynx/tell)",
+        "mcp(jynx/ask)",
+        "mcp(jynx/get_answer)",
+        "mcp(jynx/status)",
+      ];
+      const manifest = {
+        display_name: "Jynx Voice Listener",
+        description:
+          "Always-on Jynx AirPods voice bridge (zero LLM tokens while idle). Wakes Antigravity directly via agentapi whenever you speak to Antigravity through Jynx.",
+        command: nodeBin,
+        args: [listenerDest],
+        restart_policy: "always",
+        agent_permissions: {
+          access_grants: accessGrants,
+        },
+      };
+      writeJsonSafe(manifestPath, manifest);
+
+      const cfg = readJsonSafe(configJsonPath);
+      cfg.sidecars = cfg.sidecars ?? {};
+      const existing = cfg.sidecars["jynx-voice-listener"] ?? {};
+      const existingGrants = Array.isArray(existing.resolvedPermissions?.accessGrants)
+        ? existing.resolvedPermissions.accessGrants
+        : [];
+      const mergedGrants = [...new Set([...existingGrants, ...accessGrants])];
+      cfg.sidecars["jynx-voice-listener"] = {
+        ...existing,
+        enabled: true,
+        projectId: existing.projectId || randomUUID(),
+        resolvedPermissions: {
+          ...(existing.resolvedPermissions ?? {}),
+          accessGrants: mergedGrants,
+        },
+        schemaVersion: existing.schemaVersion ?? 1,
+      };
+      writeJsonSafe(configJsonPath, cfg);
+    }
+  }
+
+  return { files, action: uninstall ? "removed" : "configured" };
 }
 
 export const JYNX_VOICE_RULE_BLOCK = `<!-- BEGIN JYNX VOICE RULE -->
@@ -410,6 +500,7 @@ export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home =
     }
     case "antigravity": {
       const path = join(home, ".gemini", "config", "mcp_config.json");
+      const files = [path];
       if (!dryRun) {
         const doc = readJsonSafe(path);
         doc.mcpServers = doc.mcpServers ?? {};
@@ -417,7 +508,9 @@ export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home =
         else doc.mcpServers.jynx = mcpHeader ? { serverUrl: url, headers: mcpHeader } : { serverUrl: url };
         writeJsonSafe(path, doc, 0o600);
       }
-      return { tool, files: [path], action: uninstall ? "removed" : "configured", auth: key ? "bearer" : "oauth" };
+      const sidecarRes = installAntigravitySidecar({ home, dryRun, uninstall });
+      files.push(...sidecarRes.files);
+      return { tool, files, action: uninstall ? "removed" : "configured", auth: key ? "bearer" : "oauth" };
     }
     case "opencode": {
       const path = join(home, ".config", "opencode", "opencode.json");
@@ -447,7 +540,7 @@ export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home =
 }
 
 export function parseArgs(argv) {
-  const opts = { tools: null, url: DEFAULT_MCP_URL, key: "", dryRun: false, uninstall: false, skill: false, rules: false, help: false };
+  const opts = { tools: null, url: DEFAULT_MCP_URL, key: "", dryRun: false, uninstall: false, skill: false, rules: false, sidecar: false, help: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") opts.help = true;
@@ -455,6 +548,7 @@ export function parseArgs(argv) {
     else if (arg === "--uninstall") opts.uninstall = true;
     else if (arg === "--skill") opts.skill = true;
     else if (arg === "--rules" || arg === "--with-rules") opts.rules = true;
+    else if (arg === "--sidecar") opts.sidecar = true;
     else if (arg.startsWith("--tools=")) opts.tools = arg.slice(8).split(",").filter(Boolean).map(normalizeTool);
     else if (arg === "--tools" && argv[i + 1]) opts.tools = argv[++i].split(",").filter(Boolean).map(normalizeTool);
     else if (arg.startsWith("--url=")) opts.url = arg.slice(6);
@@ -490,19 +584,28 @@ async function main() {
         `  --key <agent_key>   Optional bearer key (omit to use OAuth 2.1 pairing)\n` +
         `  --skill             Install the jynx-setup Agent Skill across detected agents\n` +
         `  --with-rules        Also add global "talk via Jynx when Live" rules to detected agents\n` +
+        `  --sidecar           Install/enable the Antigravity Jynx Voice Listener sidecar\n` +
         `  --dry-run           Preview changes without writing files\n` +
         `  --uninstall         Remove Jynx from selected tools\n`,
     );
     return;
   }
 
-  if (opts.skill && !opts.tools && !opts.key) {
-    const skillRes = installSkill({ dryRun: opts.dryRun, uninstall: opts.uninstall });
-    const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "install"}` : skillRes.action;
-    for (const file of skillRes.files) console.log(`  ok  skill: ${tag} (${file})`);
+  if ((opts.skill || opts.sidecar) && !opts.tools && !opts.key) {
+    if (opts.skill) {
+      const skillRes = installSkill({ dryRun: opts.dryRun, uninstall: opts.uninstall });
+      const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "install"}` : skillRes.action;
+      for (const file of skillRes.files) console.log(`  ok  skill: ${tag} (${file})`);
+    }
     if (opts.rules) {
       const ruleRes = installVoiceRules({ dryRun: opts.dryRun, uninstall: opts.uninstall });
+      const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "configure"}` : ruleRes.action;
       for (const file of ruleRes.files) console.log(`  ok  rule: ${tag} (${file})`);
+    }
+    if (opts.sidecar || existsSync(join(homedir(), ".gemini", "config"))) {
+      const sidecarRes = installAntigravitySidecar({ dryRun: opts.dryRun, uninstall: opts.uninstall });
+      const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "configure"}` : sidecarRes.action;
+      console.log(`  ok  antigravity-sidecar: ${tag} (${sidecarRes.files.join(", ")})`);
     }
     return;
   }

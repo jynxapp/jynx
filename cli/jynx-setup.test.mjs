@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { configureTool, DEFAULT_MCP_URL, detectTools, installSkill, installVoiceRules, normalizeTool, patchClaudeHooks, patchCodexToml, SUPPORTED_TOOLS, writeJynxConfig } from "./jynx-setup.mjs";
+import { configureTool, DEFAULT_MCP_URL, detectTools, installAntigravitySidecar, installSkill, installVoiceRules, normalizeTool, patchClaudeHooks, patchCodexToml, SUPPORTED_TOOLS, writeJynxConfig } from "./jynx-setup.mjs";
+import { buildVoicePrompt, extractConversationId, loadConnection, shortTitle, shouldContinueConversation } from "./jynx-antigravity-sidecar.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -127,6 +128,57 @@ test("installSkill and installVoiceRules install and uninstall cleanly without t
     const cfgPath = writeJynxConfig({ url: DEFAULT_MCP_URL, key: "agt_magic123", home });
     assert.ok(cfgPath && existsSync(cfgPath));
     assert.deepEqual(JSON.parse(readFileSync(cfgPath, "utf8")), { url: DEFAULT_MCP_URL, key: "agt_magic123" });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("installAntigravitySidecar configures and uninstalls cleanly while preserving existing config", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-sidecar-"));
+  try {
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(home, ".gemini", "config", "config.json"),
+      JSON.stringify({ sidecars: { existing: { enabled: true, projectId: "keep-id" } } }, null, 2),
+    );
+    writeFileSync(
+      join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { jynx: { serverUrl: DEFAULT_MCP_URL, headers: { Authorization: "Bearer agt_ag123" } } } }),
+    );
+
+    const res = installAntigravitySidecar({ home, nodeBin: "/usr/local/bin/node" });
+    assert.equal(res.action, "configured");
+    assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "listener.mjs")));
+    const manifest = JSON.parse(readFileSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "sidecar.json"), "utf8"));
+    assert.equal(manifest.command, "/usr/local/bin/node");
+    assert.equal(manifest.restart_policy, "always");
+
+    const cfg = JSON.parse(readFileSync(join(home, ".gemini", "config", "config.json"), "utf8"));
+    assert.equal(cfg.sidecars.existing.projectId, "keep-id");
+    assert.equal(cfg.sidecars["jynx-voice-listener"].enabled, true);
+    const firstProjectId = cfg.sidecars["jynx-voice-listener"].projectId;
+    assert.ok(firstProjectId);
+
+    // Idempotent second run preserves projectId
+    installAntigravitySidecar({ home, nodeBin: "/usr/local/bin/node" });
+    const cfg2 = JSON.parse(readFileSync(join(home, ".gemini", "config", "config.json"), "utf8"));
+    assert.equal(cfg2.sidecars["jynx-voice-listener"].projectId, firstProjectId);
+
+    // Sidecar helpers read Antigravity's own MCP key, build clean prompts, and detect follow-ups
+    assert.deepEqual(loadConnection(home), { url: DEFAULT_MCP_URL, key: "agt_ag123" });
+    assert.equal(shortTitle("Look up news.com.au (or maybe: news dot com)"), "Voice: Look up news.com.au");
+    assert.ok(buildVoicePrompt("Check news.com.au").includes("jynx.tell"));
+    assert.equal(extractConversationId('{"conversation":{"id":"11111111-2222-3333-4444-555555555555"}}'), "11111111-2222-3333-4444-555555555555");
+    assert.equal(shouldContinueConversation("also check Hacker News", { convId: "c1", at: 1000 }, 2000), true);
+    assert.equal(shouldContinueConversation("start a new chat about billing", { convId: "c1", at: 1000 }, 2000), false);
+    assert.equal(shouldContinueConversation("Check news.com.au", { convId: "c1", at: 1000 }, 2000), false);
+
+    // Uninstall removes sidecar dir and entry while keeping unrelated sidecars
+    installAntigravitySidecar({ home, uninstall: true });
+    assert.equal(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener")), false);
+    const cfg3 = JSON.parse(readFileSync(join(home, ".gemini", "config", "config.json"), "utf8"));
+    assert.equal(cfg3.sidecars["jynx-voice-listener"], undefined);
+    assert.equal(cfg3.sidecars.existing.projectId, "keep-id");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

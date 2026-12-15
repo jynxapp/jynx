@@ -51,15 +51,16 @@ Check whether any detected client already has a `jynx` MCP entry with a bearer `
 - **Per-agent distinct voices (optional Pro upgrade):**
   If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--key <AGENT_KEY>`.
 
-## Step 3: Install or Refresh Claude Code Voice Hooks
+## Step 3: Install Hooks & Always-On Voice Listeners
 
-If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
+- **Antigravity Voice Sidecar (automatic):** Whenever `antigravity` is configured with `npx -y getjynx` (or run `npx -y getjynx --sidecar`), Jynx installs and enables `~/.gemini/config/sidecars/jynx-voice-listener/`. This native Antigravity sidecar runs in the background with zero LLM tokens while idle, listens on Antigravity's Jynx key, and wakes a real Antigravity conversation via `agentapi` the moment you speak to Antigravity through AirPods.
+- **Claude Code Voice Hooks:** If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
 
 ```bash
 npx -y jynx-claude-code
 ```
 
-This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop`, `Notification`, and `SessionEnd` events so permission prompts and task completions speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Tell the user to start a new Claude Code session for updated hooks to take effect.
+This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, completions, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Tell the user to start a new Claude Code session for updated hooks to take effect.
 
 ## Step 4: Install & Pair Jynx Mac Companion (macOS 14+)
 

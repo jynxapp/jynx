@@ -46,37 +46,59 @@ if (process.argv.includes("--remove")) {
   process.exit(0);
 }
 
-/** Finds Jynx's URL and bearer key from env, ~/.claude.json (top-level or per-project), or existing ~/.jynx/config.json. */
-function findConnection() {
+/** Probes whether a Jynx URL + bearer key is currently accepted by the server. */
+async function keyWorks(conn) {
+  if (!conn?.url || !conn?.key) return false;
+  try {
+    const res = await fetch(conn.url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${conn.key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "presence", arguments: {} } }),
+      signal: AbortSignal.timeout(4000),
+    });
+    return res.status === 200;
+  } catch {
+    // Offline: don't reject a valid-looking config just because there's no network.
+    return true;
+  }
+}
+
+/** Finds Jynx's URL and bearer key from env, existing ~/.jynx/config.json, or ~/.claude.json, preferring a working key. */
+async function findConnection() {
   if (process.env.JYNX_URL && process.env.JYNX_KEY) {
     return { url: process.env.JYNX_URL, key: process.env.JYNX_KEY };
   }
+  const candidates = [];
   const extract = (server) => {
     const auth = server?.headers?.Authorization ?? "";
     const match = /^bearer\s+(.+)$/i.exec(auth.trim());
     return server?.url && match ? { url: server.url, key: match[1].trim() } : null;
   };
   try {
+    const existing = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+    if (existing?.url && existing?.key) candidates.push({ url: existing.url, key: existing.key });
+  } catch {
+    // None yet.
+  }
+  try {
     const claude = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8"));
     const top = extract(claude.mcpServers?.jynx);
-    if (top) return top;
+    if (top) candidates.push(top);
     for (const project of Object.values(claude.projects ?? {})) {
       const found = extract(project?.mcpServers?.jynx);
-      if (found) return found;
+      if (found) candidates.push(found);
     }
   } catch {
     // Checked below.
   }
-  try {
-    const existing = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
-    if (existing?.url && existing?.key) return { url: existing.url, key: existing.key };
-  } catch {
-    // None yet.
+  if (candidates.length === 0) return null;
+  for (const conn of candidates) {
+    if (await keyWorks(conn)) return conn;
   }
-  return null;
+  return candidates[0];
 }
 
-const found = findConnection();
+const found = await findConnection();
 if (!found) {
   console.error(
     "Claude Code has no Jynx key in ~/.claude.json yet. In the Jynx app: Settings, Agents, +, choose Claude Code, and paste its line into Terminal first (or set JYNX_URL and JYNX_KEY).",

@@ -659,6 +659,7 @@ async function listen(session, sessionId) {
 }
 
 async function main() {
+  if (process.env.JYNX_HEADLESS_CHILD === "1") return;
   const name = process.argv[2];
   let event = {};
   try {

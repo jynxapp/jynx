@@ -37,7 +37,7 @@ npx -y getjynx --tool cline --skill --with-rules
 ## Optional: Jynx Mac Companion (macOS 14+)
 
 ```bash
-brew install --cask --no-quarantine jynxapp/tap/jynx
+brew install --cask jynxapp/tap/jynx
 ```
 
 ## Tools Provided

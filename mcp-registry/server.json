@@ -1,8 +1,8 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "app.getjynx/jynx",
   "title": "Jynx: Voice for AI Coding Agents",
-  "description": "Talk to Claude Code, Codex, Grok Build, and any MCP agent hands-free in your AirPods (Transparency mode), Apple Watch, and CarPlay. 100% on-device voice with optional X25519 + AES-256-GCM E2EE.",
+  "description": "Hands-free, 100% on-device AirPods, Watch & CarPlay voice control for AI coding agents.",
   "websiteUrl": "https://getjynx.app",
   "repository": {
     "url": "https://github.com/jynxapp/jynx",

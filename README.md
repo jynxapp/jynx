@@ -64,10 +64,11 @@ This public repository contains Jynx's auditable open-source developer tools, ho
 | [`mcp-registry/`](mcp-registry/) | Official MCP Registry (`server.json`), Glama (`glama.json`), and Smithery (`smithery.yaml`) manifests |
 | [`INTEGRATIONS.md`](INTEGRATIONS.md) | Complete inventory of every agent, webhook, Apple surface, registry, and voice engine Jynx connects to |
 
-## Privacy & Security
-- **100% on-device voice:** Speech recognition, neural TTS (Kokoro, PocketTTS, Supertonic 3), wake-word detection, AirPods head gestures, and Apple Intelligence run locally on your iPhone. Audio never touches Jynx servers.
-- **Zero accounts & zero tracking:** Anonymous inbox IDs, OAuth 2.1 + PKCE per-agent pairing, and zero third-party analytics SDKs.
-- **Optional End-to-End Encryption (E2EE):** Payloads can be sealed with `X25519 + HKDF-SHA256 + AES-256-GCM` before leaving your Mac.
+## Highlights
+- **20 Personalities & Per-Agent Personas:** Set a distinct voice, sound chime, custom "Call me" name, and one of 20 personalities for every individual agent (Claude Code, Antigravity, Grok Build, Codex, Mac), completely independent of Your Jynx. Each agent receives its persona over MCP and speaks in character.
+- **Live Multi-Session Switching:** Switch between open Antigravity, Claude Code, Codex, and Grok Build conversations from the Talk to Session sheet or by voice ("Jynx, switch to...", "Jynx, new chat...") with automatic `--resume` session continuity and archived-chat sync.
+- **Zero-Token Live Voice Listeners:** Native Antigravity Voice Listener sidecar and [Jynx Mac Companion](https://getjynx.app/mac) keep live listeners online with zero idle LLM tokens, 1-click setup, desk-side quick approve, and smart Mac keep-awake.
+- **100% On-Device Voice & Privacy:** Speech recognition, neural TTS (Kokoro, PocketTTS, Supertonic 3), wake-word detection, AirPods head gestures, and Apple Intelligence run locally on your iPhone. Zero accounts, zero analytics SDKs, and optional `X25519 + HKDF-SHA256 + AES-256-GCM` E2EE.
 
 ## Support & Issues
 Found a bug or want support for another coding agent? Open an issue in this repository or email [support@getjynx.app](mailto:support@getjynx.app).

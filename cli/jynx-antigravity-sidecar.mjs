@@ -169,9 +169,23 @@ export function shortStatus(rawText) {
 }
 
 /** Wraps the user's spoken words into a crisp prompt that guarantees a spoken Jynx reply back to AirPods. */
-export function buildVoicePrompt(rawText, sessionLabel = "") {
+export function buildVoicePrompt(rawText, sessionLabel = "", persona = null) {
   const cleaned = String(rawText || "").replace(/^\[NEW_SESSION\]\s*/i, "").trim();
   const sessionHint = sessionLabel ? `Pass \`session: "${sessionLabel}"\` on your Jynx tool calls so the user hears which session is replying.` : "";
+  const personaParts = [];
+  if (persona?.personality) {
+    personaParts.push(
+      persona.style_hint
+        ? `Match the "${persona.personality}" personality (${persona.style_hint}).`
+        : `Match the "${persona.personality}" personality.`,
+    );
+  } else if (persona?.style_hint) {
+    personaParts.push(`Speaking style: ${persona.style_hint}.`);
+  }
+  if (persona?.call_me) {
+    personaParts.push(`Address the user as "${persona.call_me}".`);
+  }
+  const personaLine = personaParts.length > 0 ? `5. Persona: ${personaParts.join(" ")}` : null;
   return [
     "Live voice request from the user via Jynx AirPods:",
     `"${cleaned}"`,
@@ -181,6 +195,7 @@ export function buildVoicePrompt(rawText, sessionLabel = "") {
     "2. Complete the request thoroughly using your available tools (web search, browser, workspace files, MCP tools, or commands as needed).",
     `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose (no markdown, backticks, bullet lists, raw URLs, or em-dashes) so the user hears your answer in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
     "4. If you hit a genuine decision or approval gate, call `jynx.ask` followed by `jynx.get_answer`.",
+    ...(personaLine ? [personaLine] : []),
   ].join("\n");
 }
 
@@ -277,7 +292,7 @@ function saveLastState(state) {
   }
 }
 
-async function dispatchToAntigravity(rawText, targetSession, lastState) {
+async function dispatchToAntigravity(rawText, targetSession, lastState, persona = null) {
   const forceNew = wantsNewSession(rawText);
   const title = shortTitle(rawText);
   const cleanSessionName = targetSession && targetSession !== "Voice" ? targetSession : "";
@@ -298,7 +313,7 @@ async function dispatchToAntigravity(rawText, targetSession, lastState) {
     }
   }
 
-  const prompt = buildVoicePrompt(rawText, sessionLabel);
+  const prompt = buildVoicePrompt(rawText, sessionLabel, persona);
 
   if (targetConvId) {
     try {
@@ -390,6 +405,7 @@ async function runLoop() {
       }
 
       const now = Date.now();
+      const persona = heard.persona && typeof heard.persona === "object" ? heard.persona : null;
       for (const note of heard.user_said) {
         const noteId = String(note?.id || "").trim();
         const saidAt = Number(note?.said_at || 0);
@@ -412,7 +428,7 @@ async function runLoop() {
         await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
 
         try {
-          const dispatched = await dispatchToAntigravity(text, targetSession, lastState);
+          const dispatched = await dispatchToAntigravity(text, targetSession, lastState, persona);
           lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
           saveLastState(lastState);
         } catch (err) {

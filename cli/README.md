@@ -13,10 +13,14 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 ### Options
 
 - `--tools <list>`: Configure specific clients (`claude,grok-build,codex,windsurf,vscode,gemini,antigravity,opencode,claude-desktop`)
-- `--key <agent_key>`: Optional bearer key (also installs voice permission/notification hooks where supported)
+- `--key <agent_key>`: Optional bearer key (also installs voice permission/notification hooks and the Antigravity live voice listener where supported)
 - `--skill`: Install the `jynx-setup` Agent Skill across detected agents (`~/.agents/skills`, `~/.claude/skills`, `~/.gemini/config/skills`, `~/.codex/skills`, `~/.cursor/skills`)
 - `--with-rules`: Also add a global "talk via Jynx when Live" rule to detected agents
 - `--dry-run`: Preview changes without modifying any files
 - `--uninstall`: Cleanly remove Jynx configuration from selected tools
+
+### Live Voice Listeners & Session Continuity
+- **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.
+- **Claude Code / Codex / Grok Build / Gemini CLI / OpenCode:** Works with [Jynx Mac Companion](https://getjynx.app/mac) for `--resume` session continuity, desk-side quick approve, and smart keep-awake.
 
 Learn more at [getjynx.app](https://getjynx.app).

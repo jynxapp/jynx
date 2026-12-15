@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code, Cline, Roo Code, Gemini CLI, OpenCode, and Antigravity to Jynx in one command",
   "type": "module",
   "license": "MIT",

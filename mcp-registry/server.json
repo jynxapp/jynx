@@ -4,11 +4,18 @@
   "title": "Jynx: Voice for AI Coding Agents",
   "description": "Hands-free, 100% on-device AirPods, Watch & CarPlay voice control for AI coding agents.",
   "websiteUrl": "https://getjynx.app",
+  "icons": [
+    {
+      "src": "https://getjynx.app/icon.png",
+      "mimeType": "image/png",
+      "sizes": ["256x256"]
+    }
+  ],
   "repository": {
     "url": "https://github.com/jynxapp/jynx",
     "source": "github"
   },
-  "version": "1.0.0",
+  "version": "1.0.1",
   "remotes": [
     {
       "type": "streamable-http",

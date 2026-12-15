@@ -102,6 +102,120 @@ function loadAntigravityJynxConn(home = homedir()) {
   return null;
 }
 
+function apiOriginFromMcpUrl(mcpUrl) {
+  try {
+    const u = new URL(mcpUrl);
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+/** Fetches Antigravity's live unarchived conversations using sanctioned ConversationService env vars. */
+export async function fetchLiveAntigravityConversations(env = process.env) {
+  const addr = String(env.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrf = String(env.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!addr || !csrf) return null;
+  try {
+    const res = await fetch(`http://${addr}/product.v1.ConversationService/ListConversations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+      },
+      body: JSON.stringify({ pageSize: 15, includeArchived: false }),
+      signal: AbortSignal.timeout(2500),
+    });
+    if (!res.ok) return null;
+    const body = await res.json();
+    const list = Array.isArray(body?.conversations) ? body.conversations : [];
+    return list
+      .filter((c) => c && c.id && c.annotations?.archived !== true)
+      .map((c) => {
+        const rawTitle = String(c.annotations?.title || c.state?.summary || "").replace(/\s+/g, " ").trim();
+        const name = (rawTitle || "Antigravity Chat").slice(0, 40);
+        const updatedMs = Date.parse(String(c.state?.updateTime || c.metadata?.createTime || "")) || Date.now();
+        const running = c.state?.runState === "RUN_STATE_RUNNING";
+        return {
+          id: String(c.metadata?.rootConversationId || c.id),
+          name,
+          updatedAt: updatedMs,
+          running,
+        };
+      });
+  } catch {
+    return null;
+  }
+}
+
+/** Replaces all antigravity:* entries in ~/.jynx/sessions.json with the live unarchived list and syncs to Jynx server. */
+export async function syncLiveAntigravitySessions({ home = homedir(), env = process.env } = {}) {
+  const live = await fetchLiveAntigravityConversations(env);
+  if (!live) return false;
+
+  const path = sessionsRegistryPath(home);
+  let doc = { version: 1, sessions: {} };
+  try {
+    if (existsSync(path)) {
+      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      if (parsed && typeof parsed.sessions === "object") doc = parsed;
+    }
+  } catch {
+    // Recreate cleanly.
+  }
+
+  // Keep non-antigravity sessions (Claude, Codex, etc.) and replace antigravity:* with live unarchived ones.
+  const nextSessions = {};
+  for (const [k, v] of Object.entries(doc.sessions)) {
+    if (!k.startsWith("antigravity:")) nextSessions[k] = v;
+  }
+  for (const conv of live) {
+    const prev = doc.sessions[`antigravity:${conv.id}`];
+    nextSessions[`antigravity:${conv.id}`] = {
+      tool: "antigravity",
+      id: conv.id,
+      name: conv.name,
+      cwd: prev?.cwd || "",
+      updatedAt: conv.updatedAt,
+    };
+  }
+  doc.sessions = nextSessions;
+  mkdirSync(join(home, ".jynx"), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+
+  const conn = loadAntigravityJynxConn(home);
+  const origin = conn ? apiOriginFromMcpUrl(conn.url) : null;
+  if (conn && origin) {
+    // Deduplicate display names (newest wins) before syncing to server.
+    const seen = new Set();
+    const payload = [];
+    for (const conv of live) {
+      if (seen.has(conv.name)) continue;
+      seen.add(conv.name);
+      payload.push({
+        name: conv.name,
+        seen_at: conv.updatedAt,
+        ...(conv.running ? {} : { status: null }),
+      });
+    }
+    try {
+      await fetch(`${origin}/v1/agent/sessions`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${conn.key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ sessions: payload }),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      // Non-fatal.
+    }
+  }
+  return true;
+}
+
 async function pingPresence(conn, sessionName) {
   if (!conn || !sessionName) return;
   try {
@@ -125,6 +239,10 @@ async function pingPresence(conn, sessionName) {
 }
 
 async function main() {
+  const home = homedir();
+  // First try full live unarchived sync via ConversationService (removes archived chats immediately!).
+  const syncedLive = await syncLiveAntigravitySessions({ home });
+
   let event = {};
   try {
     event = JSON.parse(readFileSync(0, "utf8") || "{}");
@@ -134,7 +252,6 @@ async function main() {
   const convId = String(event.rootConversationId || event.conversationId || "").trim();
   if (!convId) return;
 
-  const home = homedir();
   const path = sessionsRegistryPath(home);
   let existingName = "";
   try {
@@ -150,8 +267,10 @@ async function main() {
   const name = deriveSessionName(event, existingName);
   upsertSessionRegistry({ tool: "antigravity", id: convId, name, cwd, home });
 
-  const conn = loadAntigravityJynxConn(home);
-  await pingPresence(conn, name);
+  if (!syncedLive) {
+    const conn = loadAntigravityJynxConn(home);
+    await pingPresence(conn, name);
+  }
 }
 
 function isDirectExecution() {

@@ -1,0 +1,741 @@
+#!/usr/bin/env node
+// Jynx for Claude Code: while you are live, Claude Code's "allow this?"
+// prompts are asked in your AirPods and your spoken yes or no goes back, and
+// you hear when it has finished. When you are not live it does nothing, and
+// Claude Code asks on screen as usual.
+//
+// Each Claude Code window is its own session, named after its project, so you
+// hear which one is speaking. After it finishes it keeps listening for ten
+// minutes: "Jynx, tell <project> to also fix the tests" becomes its next
+// instruction.
+//
+// Run by Claude Code as: node hook.mjs <event>, with the event's JSON on stdin.
+// It never approves by itself: no answer, an error or a timeout all end
+// with no output, which leaves the decision to the usual dialog.
+
+import { execFileSync } from "node:child_process";
+import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
+import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+/** How long a permission question waits for a spoken answer. */
+const ANSWER_SECONDS = 90;
+
+/** How long a finished session keeps listening for something said to it. */
+const LISTEN_SECONDS = 560;
+
+/** Paths that should never be silently auto-approved by voice. */
+const SENSITIVE_PATH =
+  /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
+
+/** Shell chaining, redirection, or inline-code execution that should not be auto-allowed by prefix. */
+const COMPLEX_SHELL = /&&|\|\||[;|`<>]|\$\(|^\s*(?:[A-Z_]+=\S+\s+)*(?:(?:ba|z)?sh|node|python3?|ruby|perl)\s+-[ce]\b/i;
+
+export function projectName(cwd) {
+  return cwd ? basename(cwd).replace(/[-_]+/g, " ") : "your project";
+}
+
+/** The session's name as you hear it: the title you gave it, or its project's folder. */
+export function sessionName(event) {
+  const name = String(event.session_title || projectName(event.cwd)).trim().slice(0, 40);
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** Builds a compact unified diff snippet for Edit / Write tool previews on the phone. */
+export function buildEditDiff(filePath, oldStr, newStr) {
+  const name = basename(String(filePath || "file"));
+  const lines = [`--- a/${name}`, `+++ b/${name}`];
+  if (typeof oldStr === "string" && oldStr.length > 0) {
+    for (const l of oldStr.split("\n").slice(0, 80)) lines.push(`-${l}`);
+  }
+  if (typeof newStr === "string" && newStr.length > 0) {
+    for (const l of newStr.split("\n").slice(0, 80)) lines.push(`+${l}`);
+  }
+  return lines.join("\n").slice(0, 6000);
+}
+
+/** A permission prompt as it would be said aloud, its detail for the screen, and optional structured context. */
+export function describeRequest(toolName, input = {}, cwd) {
+  const project = projectName(cwd);
+  const file = typeof input.file_path === "string" ? basename(input.file_path) : null;
+  let wants;
+  let detail;
+  let context;
+  if (toolName === "Bash") {
+    const said = typeof input.description === "string" ? input.description.trim() : "";
+    wants = said ? `run a command: ${said.replace(/\.$/, "")}` : "run a command";
+    detail = String(input.command ?? "");
+    if (detail.trim()) context = { command: detail.slice(0, 2000), language: "bash" };
+  } else if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
+    wants = file ? `change the file ${file}` : "change a file";
+    detail = String(input.file_path ?? "");
+    const diff =
+      toolName === "Edit" && (input.old_string !== undefined || input.new_string !== undefined)
+        ? buildEditDiff(detail, input.old_string, input.new_string)
+        : toolName === "Write" && typeof input.content === "string"
+          ? buildEditDiff(detail, "", input.content)
+          : undefined;
+    context = {
+      ...(detail ? { file_path: detail.slice(0, 400) } : {}),
+      ...(diff ? { diff } : {}),
+    };
+  } else if (toolName === "WebFetch" || toolName === "WebSearch") {
+    wants = toolName === "WebFetch" ? "open a web page" : "search the web";
+    detail = String(input.url ?? input.query ?? "");
+  } else if (toolName.startsWith("mcp__")) {
+    const [, server, tool] = toolName.split("__");
+    wants = `use ${(tool ?? "a tool").replace(/[-_]+/g, " ")} from ${(server ?? "a connector").replace(/[-_]+/g, " ")}`;
+    detail = JSON.stringify(input).slice(0, 1500);
+  } else {
+    wants = `use ${toolName}`;
+    detail = JSON.stringify(input).slice(0, 1500);
+  }
+  return {
+    spoken: `Can I ${wants}?`.slice(0, 600),
+    text: `Claude Code wants to ${wants} in ${project}.\n\n${detail}`.slice(0, 4000),
+    ...(context && Object.keys(context).length > 0 ? { context } : {}),
+  };
+}
+
+/** Optional short git diff snippet for Stop summaries so the user can glance at what changed. */
+function gitDiffContext(cwd) {
+  if (!cwd) return undefined;
+  try {
+    const diff = execFileSync("git", ["-C", cwd, "diff", "--no-color", "-U2"], { encoding: "utf8", timeout: 700 }).trim();
+    if (!diff) return undefined;
+    return { diff: diff.slice(0, 8000) };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True for a request whose yes would be hard to undo. It is then asked as a
+ * serious question: only a whole spoken phrase approves it, never a nod.
+ */
+export function isRisky(toolName, input = {}) {
+  if (toolName === "Bash") {
+    const command = String(input.command ?? "");
+    return [
+      /\brm\s+(-[a-z]*\s+)*-[a-z]*[rf]/i,
+      /\brm\s+.*(--recursive|--force|\*)/i,
+      /\bfind\b.*\s-delete\b/i,
+      /\bgit\s+push\b.*(--force|-f\b|--delete|\s:|\b(main|master)\b)/i,
+      /\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s|branch\s+-D)/i,
+      /\b(drop|truncate)\s+(table|database|schema)\b/i,
+      /\bdelete\s+from\b/i,
+      /\bsudo\b/,
+      /\b(deploy|publish|release)\b/i,
+      /\b(mkfs|dd\s+if=|shutdown|reboot|chmod|chown)\b/,
+      /\b(curl|wget)\b.*\|\s*((ba|z)?sh|python3?|node)\b/i,
+      /\b((ba|z)?sh|node|python3?)\s+-[ce]\b/i,
+      /\bkubectl\s+delete\b|\bterraform\s+(apply|destroy)\b/i,
+    ].some((pattern) => pattern.test(command));
+  }
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
+    return SENSITIVE_PATH.test(String(input.file_path ?? ""));
+  }
+  if (toolName.startsWith("mcp__")) {
+    const tool = toolName.split("__").slice(2).join("__");
+    return /(^|_)(delete|remove|send|post|publish|merge|pay|transfer|archive|deploy)(_|$)/i.test(tool);
+  }
+  return false;
+}
+
+const REFUSALS = ["no", "nope", "nah", "dont", "do not", "not", "never", "stop", "wait", "cancel", "deny", "refuse", "hold on"];
+const ALWAYS_PHRASES = ["always allow", "always yes", "yes always", "allow always", "for the rest of the session", "for this session"];
+const DONT_ASK_PHRASES = ["dont ask me again", "dont ask again", "stop asking"];
+const YES_PHRASES = ["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "go ahead", "go for it", "do it", "allow", "allow it", "approve", "approved", "fine", "please do"];
+
+/**
+ * What a spoken answer to "allow this?" means. A refusal anywhere in it wins,
+ * so "don't do it", "not okay", and "do not always allow" are never taken for
+ * a yes. Null when it is neither: the usual dialog then decides.
+ */
+export function answerMeaning(answer) {
+  const said = ` ${String(answer ?? "").toLowerCase().replace(/[\u2019']/g, "").replace(/[^a-z0-9]+/g, " ").trim()} `;
+  const hasIn = (text, phrases) => phrases.some((phrase) => text.includes(` ${phrase} `));
+  // Strip explicit "don't ask again" / "stop asking" first so their own "don't"/"stop" isn't read as a refusal,
+  // while still letting any other refusal ("wait, stop asking", "do not always allow", "not for this session") win.
+  let cleaned = said;
+  let hadDontAsk = false;
+  for (const phrase of DONT_ASK_PHRASES) {
+    if (cleaned.includes(` ${phrase} `)) {
+      hadDontAsk = true;
+      cleaned = cleaned.replaceAll(` ${phrase} `, " ");
+    }
+  }
+  if (hasIn(cleaned, REFUSALS)) return "no";
+  if (hadDontAsk || hasIn(cleaned, ALWAYS_PHRASES)) return "always";
+  if (hasIn(cleaned, YES_PHRASES)) return "yes";
+  return null;
+}
+
+/**
+ * What "always allow" covers: the tool, and for a plain command its first two words ("npm test").
+ * Returns null for chained/piped/inline-eval shell commands or sensitive file edits so they are never auto-allowed.
+ */
+export function ruleFor(toolName, input = {}) {
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
+    if (SENSITIVE_PATH.test(String(input.file_path ?? ""))) return null;
+    return toolName;
+  }
+  if (toolName !== "Bash") return toolName;
+  const command = String(input.command ?? "").trim();
+  if (!command || COMPLEX_SHELL.test(command)) return null;
+  const words = command.split(/\s+/).filter((word) => !/^[A-Z_]+=/.test(word));
+  if (words.length === 0) return null;
+  return `Bash:${words.slice(0, 2).join(" ")}`;
+}
+
+/**
+ * What to say when Claude Code finishes: the opening of its last message, a
+ * sentence or two. Never only "I've finished".
+ */
+export function summaryLine(markdown) {
+  // Headings and code are for the screen, not the ear.
+  const text = plainText(String(markdown ?? "").replace(/```[\s\S]*?```/g, " ").replace(/^#+\s.*$/gm, " "))
+    .replace(/\(code\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return "I\u2019ve finished.";
+  const sentences = text.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) ?? [text];
+  let line = "";
+  for (const sentence of sentences.slice(0, 2)) {
+    if (line && (line + sentence).length > 220) break;
+    line += sentence;
+  }
+  line = line.trim();
+  if (line.length > 240) line = `${line.slice(0, 237).replace(/\s+\S*$/, "")}\u2026`;
+  return line;
+}
+
+/**
+ * Seconds since the keyboard or mouse was last touched, on a Mac. Null where
+ * that can't be read. Someone typing is at the screen: Jynx stays silent.
+ */
+export function idleSeconds() {
+  if (process.platform !== "darwin") return null;
+  try {
+    const out = execFileSync("ioreg", ["-c", "IOHIDSystem"], { encoding: "utf8", timeout: 1500 });
+    const match = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+    return match ? Number(match[1]) / 1e9 : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The keyboard was touched in the last twenty seconds. */
+function atKeyboard() {
+  const idle = idleSeconds();
+  return idle !== null && idle < 20;
+}
+
+/** What a session shows as its status: the opening words of what it was asked. */
+export function workingOn(prompt) {
+  const words = plainText(String(prompt ?? "").replace(/```[\s\S]*?```/g, " ")).split(" ").filter(Boolean);
+  if (words.length === 0) return "Working";
+  let line = words.slice(0, 9).join(" ");
+  if (line.length > 64) line = line.slice(0, 64).replace(/\s+\S*$/, "");
+  return `Working on: ${line}${words.length > 9 || line.length < words.slice(0, 9).join(" ").length ? "\u2026" : ""}`.slice(0, 80);
+}
+
+/** The assistant's last message as plain words, for "read me the details". */
+export function plainText(markdown) {
+  return String(markdown ?? "")
+    .replace(/```[\s\S]*?```/g, " (code) ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/^[#>\-*\s]+/gm, "")
+    .replace(/[*_|]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Optional zero-knowledge E2EE encryption for local hooks using X25519 + HKDF-SHA256 + AES-256-GCM.
+ * Matches `Vault.swift` (`JYNX_E2EE_V1:<base64-json>`).
+ */
+export function encryptForPhone(plaintext, recipientPublicKeyBase64) {
+  const pubRaw = Buffer.from(recipientPublicKeyBase64, "base64");
+  if (pubRaw.length !== 32) throw new Error("e2eePublicKey must be 32 raw X25519 bytes");
+  // Wrap raw 32-byte X25519 public key in standard SPKI DER prefix (12 bytes).
+  const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
+  const recipientKey = createPublicKey({ key: Buffer.concat([spkiPrefix, pubRaw]), format: "der", type: "spki" });
+  const { publicKey: ephPub, privateKey: ephPriv } = generateKeyPairSync("x25519");
+  const shared = diffieHellman({ privateKey: ephPriv, publicKey: recipientKey });
+  const symKey = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from("jynx-e2ee-v1", "utf8"), 32));
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", symKey, nonce);
+  const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final(), cipher.getAuthTag()]);
+  const ephRaw = ephPub.export({ format: "der", type: "spki" }).subarray(-32);
+  const envelope = JSON.stringify({
+    epk: ephRaw.toString("base64"),
+    nonce: nonce.toString("base64"),
+    ct: ct.toString("base64"),
+  });
+  return `JYNX_E2EE_V1:${Buffer.from(envelope, "utf8").toString("base64")}`;
+}
+
+function config() {
+  const path = process.env.JYNX_CONFIG ?? join(homedir(), ".jynx", "config.json");
+  const { url, key, e2eePublicKey } = JSON.parse(readFileSync(path, "utf8"));
+  if (!url || !key) throw new Error("config needs url and key");
+  return { url, key, e2eePublicKey: typeof e2eePublicKey === "string" && e2eePublicKey.trim() ? e2eePublicKey.trim() : null };
+}
+
+function stateDir() {
+  return process.env.JYNX_CONFIG ? join(process.env.JYNX_CONFIG, "..") : join(homedir(), ".jynx");
+}
+
+function stateKey(sessionId, session) {
+  const raw = sessionId || `name:${session}`;
+  return createHash("sha256").update(String(raw)).digest("hex").slice(0, 16);
+}
+
+async function call(name, args, timeoutMs = 35_000, sessionId = "") {
+  const { url, key, e2eePublicKey } = config();
+  let wireArgs = args;
+  if (e2eePublicKey && (name === "ask" || name === "tell") && args) {
+    wireArgs = { ...args };
+    if (typeof wireArgs.spoken === "string") {
+      const sealed = encryptForPhone(wireArgs.spoken, e2eePublicKey);
+      if (sealed.length <= 600) wireArgs.spoken = sealed;
+    }
+    if (typeof wireArgs.text === "string") {
+      const sealed = encryptForPhone(wireArgs.text, e2eePublicKey);
+      if (sealed.length <= 4000) wireArgs.text = sealed;
+    }
+  }
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: wireArgs } }),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const body = await response.json();
+  if (!body.result || body.result.isError) throw new Error(`jynx ${name} failed`);
+  const result = body.result.structuredContent ?? {};
+  // The server hands over what you said with whichever call comes next. When
+  // that isn't the listener, keep it for the listener, or it would be lost.
+  if (name !== "listen" && Array.isArray(result.user_said) && result.user_said.length && (sessionId || args?.session)) {
+    keepSaid(stateKey(sessionId, String(args?.session ?? "")), result.user_said.map((note) => String(note.text)));
+  }
+  return result;
+}
+
+function saidPath(key) {
+  return join(stateDir(), `said-${key}.json`);
+}
+
+function keepSaid(key, texts) {
+  try {
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(saidPath(key), JSON.stringify([...takeSaid(key), ...texts]), { mode: 0o600 });
+  } catch {
+    // Nowhere to keep it: nothing more to do.
+  }
+}
+
+/** What was said to this session and kept, taking it. */
+function takeSaid(key) {
+  try {
+    const kept = JSON.parse(readFileSync(saidPath(key), "utf8"));
+    rmSync(saidPath(key), { force: true });
+    return Array.isArray(kept) ? kept.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function listenPidPath(key) {
+  return join(stateDir(), `listen-${key}.pid`);
+}
+
+function stopPreviousListener(key) {
+  try {
+    const pid = Number(readFileSync(listenPidPath(key), "utf8").trim());
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, "SIGTERM");
+      } catch {
+        // Already exited.
+      }
+    }
+    rmSync(listenPidPath(key), { force: true });
+  } catch {
+    // No previous listener.
+  }
+}
+
+async function isLive() {
+  return (await call("presence", {}, 4_000)).phone_live === true;
+}
+
+function writeOut(fd, text) {
+  writeSync(fd, text);
+}
+
+function decide(behavior, message) {
+  const decision = behavior === "allow" ? { behavior } : { behavior, message, interrupt: false };
+  writeOut(1, JSON.stringify({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision } }));
+}
+
+/** Persistent user-approved safe command rules across sessions (~/.jynx/allowlist.json). */
+function globalAllowlistPath() {
+  return join(stateDir(), "allowlist.json");
+}
+
+export function globalAllowedRules() {
+  try {
+    const list = JSON.parse(readFileSync(globalAllowlistPath(), "utf8"));
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function rememberGlobalAllowed(rule) {
+  const existing = globalAllowedRules();
+  if (!existing.includes(rule)) {
+    existing.push(rule);
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(globalAllowlistPath(), JSON.stringify(existing, null, 2), { mode: 0o600 });
+  }
+}
+
+/** What you said "always allow" to, by Claude Code session. Kept on this computer only. */
+function allowedPath() {
+  return join(stateDir(), "allowed.json");
+}
+
+function allowedRules(sessionId) {
+  try {
+    return JSON.parse(readFileSync(allowedPath(), "utf8"))[sessionId]?.rules ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberAllowed(sessionId, rule) {
+  let all = {};
+  try {
+    all = JSON.parse(readFileSync(allowedPath(), "utf8"));
+  } catch {
+    // None yet.
+  }
+  // Sessions not touched for a week are forgotten.
+  const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  for (const id of Object.keys(all)) if ((all[id].at ?? 0) < weekAgo) delete all[id];
+  const mine = all[sessionId] ?? { rules: [] };
+  if (!mine.rules.includes(rule)) mine.rules.push(rule);
+  mine.at = Date.now();
+  all[sessionId] = mine;
+  mkdirSync(stateDir(), { recursive: true });
+  writeFileSync(allowedPath(), JSON.stringify(all), { mode: 0o600 });
+}
+
+function namePath(sessionId) {
+  return join(stateDir(), `name-${sessionId.replace(/[^a-zA-Z0-9-]/g, "")}.txt`);
+}
+
+/**
+ * Claude Code retitles a session as it goes, and Jynx knows a session by its
+ * name. When the name has changed since this session last spoke, the status
+ * left under the old name is cleared, so it doesn't sit there as "working".
+ */
+async function forgetOldName(event, session) {
+  const sessionId = String(event.session_id ?? "");
+  if (!sessionId) return;
+  let before = null;
+  try {
+    before = readFileSync(namePath(sessionId), "utf8").trim();
+  } catch {
+    // First time this session is seen.
+  }
+  if (before === session) return;
+  mkdirSync(stateDir(), { recursive: true });
+  writeFileSync(namePath(sessionId), session, { mode: 0o600 });
+  if (before) await call("status", { doing: "", session: before }, 4_000, sessionId).catch(() => {});
+}
+
+function guardPath(sessionId) {
+  return join(stateDir(), `stop-${sessionId.replace(/[^a-zA-Z0-9-]/g, "")}.json`);
+}
+
+function describeToolActivity(toolName, input = {}) {
+  const file = typeof input.file_path === "string" ? basename(input.file_path) : null;
+  if (toolName === "Bash") {
+    const desc = typeof input.description === "string" ? input.description.trim() : "";
+    if (desc) return desc.slice(0, 72);
+    const cmd = String(input.command ?? "").trim();
+    if (/xcodebuild/i.test(cmd)) return "building the iOS app";
+    if (/wrangler\s+deploy/i.test(cmd)) return "deploying the server";
+    if (/\b(test|pytest|vitest|jest)\b/i.test(cmd)) return "running tests";
+    return "running a terminal command";
+  }
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
+    return file ? `editing ${file}` : "editing files";
+  }
+  if (toolName === "WebSearch" || toolName === "WebFetch") return "researching online";
+  return null;
+}
+
+/**
+ * Runs before every tool. If you said "Jynx, stop" to this session, the tool
+ * is refused and Claude Code is told to stop. Also pushes a throttled live
+ * status update every 25s so Jynx knows what this session is doing mid-turn.
+ */
+async function guard(event) {
+  const sessionId = String(event.session_id ?? "");
+  if (!sessionId) return;
+  let stopped = null;
+  let statusAt = 0;
+  try {
+    const cached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
+    statusAt = Number(cached.statusAt ?? 0);
+    if (Date.now() - cached.at < 15_000) stopped = cached.stopped === true;
+  } catch {
+    // Not asked yet.
+  }
+  const session = sessionName(event);
+  if (stopped === null) {
+    try {
+      stopped = (await call("presence", { session }, 2_500, sessionId)).stopped === true;
+    } catch {
+      stopped = false;
+    }
+    try {
+      mkdirSync(stateDir(), { recursive: true });
+      writeFileSync(guardPath(sessionId), JSON.stringify({ at: Date.now(), stopped, statusAt }), { mode: 0o600 });
+    } catch {
+      // Ignore cache write errors.
+    }
+  }
+  if (!stopped) {
+    if (Date.now() - statusAt >= 25_000) {
+      const activity = describeToolActivity(event.tool_name, event.tool_input);
+      if (activity) {
+        await call("status", { doing: activity, session }, 2_000, sessionId).catch(() => {});
+        try {
+          mkdirSync(stateDir(), { recursive: true });
+          writeFileSync(guardPath(sessionId), JSON.stringify({ at: Date.now(), stopped: false, statusAt: Date.now() }), { mode: 0o600 });
+        } catch {
+          // Ignore cache write errors.
+        }
+      }
+    }
+    return;
+  }
+  writeOut(
+    1,
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason:
+          "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.",
+      },
+    }),
+  );
+}
+
+async function permissionRequest(event) {
+  const toolName = event.tool_name ?? "a tool";
+  const risky = isRisky(toolName, event.tool_input);
+  const rule = ruleFor(toolName, event.tool_input);
+  const sessionId = String(event.session_id ?? "");
+  // Something you said "always allow" to in this session or globally. Never a risky or un-ruleable one.
+  if (!risky && rule !== null) {
+    const allowed = new Set([...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()]);
+    if (allowed.has(rule)) return decide("allow");
+  }
+  // You are at the keyboard: the usual dialog is in front of you.
+  if (atKeyboard()) return;
+  if (!(await isLive())) return;
+  const session = sessionName(event);
+  const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
+  const deadline = Date.now() + ANSWER_SECONDS * 1000;
+  let result = await call(
+    "ask",
+    {
+      spoken,
+      text,
+      ...(context ? { context } : {}),
+      choices: ["yes", "no"],
+      confirm: risky,
+      expires_in: ANSWER_SECONDS,
+      wait_seconds: 25,
+      session,
+    },
+    30_000,
+    sessionId,
+  );
+  // If Live mode flipped off between presence and ask (or mid-wait), cancel immediately and fall back to screen.
+  while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 1000) break;
+    const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
+    result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+  }
+  if (result.status === "pending") {
+    await call("cancel", { id: result.id }, 4_000, sessionId).catch(() => {});
+    return;
+  }
+  if (result.status !== "answered") return;
+  const answer = String(result.answer ?? "").trim();
+  const meaning = answerMeaning(answer);
+  if (meaning === "always" && !risky && rule !== null) {
+    if (/\b(forever|globally|every session|all sessions)\b/i.test(answer)) {
+      rememberGlobalAllowed(rule);
+    } else if (sessionId) {
+      rememberAllowed(sessionId, rule);
+    }
+    decide("allow");
+  } else if (meaning === "yes" || meaning === "always") {
+    decide("allow");
+  } else if (meaning === "no") {
+    // "No, use pnpm instead": their words go back as what to do.
+    const plain = /^(no|nope|nah)[.!]?$/i.test(answer);
+    decide("deny", plain ? "The user said no by voice, through Jynx." : `The user refused by voice, through Jynx, saying: "${answer}". Treat that as their instruction.`);
+  }
+  // Anything else was not a clear yes or no: the usual dialog decides.
+}
+
+/**
+ * Runs in the background after Claude Code finishes a turn. If you say
+ * something to this session, it wakes Claude Code with your words: Claude
+ * Code reads what this prints and treats exit code 2 as "there is more to do".
+ */
+async function listen(session, sessionId) {
+  const key = stateKey(sessionId, session);
+  stopPreviousListener(key);
+  try {
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(listenPidPath(key), String(process.pid), { mode: 0o600 });
+  } catch {
+    // Ignore pid write errors.
+  }
+  const cleanupPid = () => {
+    try {
+      if (readFileSync(listenPidPath(key), "utf8").trim() === String(process.pid)) {
+        rmSync(listenPidPath(key), { force: true });
+      }
+    } catch {
+      // Already cleaned.
+    }
+  };
+  const wakeClaude = (said) => {
+    // Voice instruction resumes a stopped session immediately so the first tool call isn't denied by stale cache.
+    if (sessionId) rmSync(guardPath(sessionId), { force: true });
+    cleanupPid();
+    writeOut(2, `The user said this to you by voice, through Jynx, as their next instruction: "${said}"`);
+    process.exit(2);
+  };
+  const deadline = Date.now() + LISTEN_SECONDS * 1000;
+  try {
+    while (Date.now() < deadline) {
+      // Check notes kept from other hook calls on every iteration so concurrent calls are never missed.
+      const kept = takeSaid(key);
+      if (kept.length) wakeClaude(kept.join(" "));
+      const left = Math.max(1, Math.min(25, Math.floor((deadline - Date.now()) / 1000)));
+      const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId);
+      if (heard.status === "said") {
+        const said = heard.user_said.map((note) => String(note.text)).join(" ");
+        wakeClaude(said);
+      }
+    }
+  } finally {
+    cleanupPid();
+  }
+}
+
+async function main() {
+  const name = process.argv[2];
+  let event = {};
+  try {
+    event = JSON.parse(readFileSync(0, "utf8") || "{}");
+  } catch {
+    // No input: nothing to go on.
+  }
+  const project = projectName(event.cwd);
+  const session = sessionName(event);
+  const sessionId = String(event.session_id ?? "");
+  if (["UserPromptSubmit", "Stop", "SessionEnd"].includes(name)) await forgetOldName(event, session);
+  switch (name) {
+    case "SessionStart":
+      await call("presence", { session }, 3_000, sessionId).catch(() => {});
+      return;
+    case "PermissionRequest":
+      return permissionRequest(event);
+    case "PreToolUse":
+      return guard(event);
+    case "UserPromptSubmit":
+      // A notice from the app itself (a finished task, a hook's feedback) is
+      // not something you asked for: it neither names the work nor ends a stop.
+      if (/^\s*(\[SYSTEM NOTIFICATION|<task-notification|<system-reminder)/i.test(String(event.prompt ?? ""))) return;
+      // Stop any background listener from the previous turn and clear any cached stop.
+      stopPreviousListener(stateKey(sessionId, session));
+      if (sessionId) rmSync(guardPath(sessionId), { force: true });
+      await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
+      return;
+    case "Listen":
+      return listen(session, sessionId);
+    case "SessionEnd":
+      // The window was closed: it is no longer working on anything.
+      stopPreviousListener(stateKey(sessionId, session));
+      if (sessionId) {
+        rmSync(guardPath(sessionId), { force: true });
+        rmSync(namePath(sessionId), { force: true });
+        rmSync(saidPath(stateKey(sessionId, session)), { force: true });
+      }
+      await call("status", { doing: "", session }, 4_000, sessionId);
+      return;
+    case "Stop": {
+      await call("status", { doing: "", session }, 4_000, sessionId).catch(() => {});
+      // You are at the keyboard, reading it on screen.
+      if (atKeyboard()) return;
+      if (!(await isLive())) return;
+      const detail = plainText(event.last_assistant_message).slice(0, 3900);
+      const context = gitDiffContext(event.cwd);
+      await call(
+        "tell",
+        {
+          spoken: summaryLine(event.last_assistant_message),
+          text: detail || `Claude Code has finished in ${project}.`,
+          ...(context ? { context } : {}),
+          session,
+        },
+        6_000,
+        sessionId,
+      );
+      return;
+    }
+    case "Notification": {
+      if (!["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type)) return;
+      if (atKeyboard()) return;
+      if (!(await isLive())) return;
+      await call("tell", { spoken: "I need you at the screen.", text: String(event.message ?? "").slice(0, 3900) || undefined, needs_user: true, session }, 6_000, sessionId);
+      return;
+    }
+    default:
+  }
+}
+
+function isMainEntrypoint() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntrypoint()) {
+  // Whatever goes wrong, leave Claude Code to carry on as if this weren't here.
+  main().catch(() => {
+    process.exitCode = 0;
+  });
+}

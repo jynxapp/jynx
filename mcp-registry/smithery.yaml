@@ -1,0 +1,8 @@
+# Smithery MCP directory configuration for Jynx
+startCommand:
+  type: http
+  url: https://api.getjynx.app/mcp
+  configSchema:
+    type: object
+    properties: {}
+    description: Jynx authenticates automatically via OAuth 2.1 + PKCE using an 8-letter pairing code from the Jynx iOS app.

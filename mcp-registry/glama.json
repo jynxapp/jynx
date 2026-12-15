@@ -1,0 +1,13 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": ["nickmccomb"],
+  "name": "Jynx",
+  "description": "Hands-free, 100% on-device AirPods voice control for AI coding agents across iPhone, Apple Watch, and CarPlay.",
+  "homepage": "https://getjynx.app",
+  "documentation": "https://getjynx.app/llms-full.txt",
+  "remote": {
+    "transport": "streamable-http",
+    "url": "https://api.getjynx.app/mcp",
+    "authentication": "oauth2.1"
+  }
+}

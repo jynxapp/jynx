@@ -1,0 +1,101 @@
+#!/usr/bin/env node
+// Sets up Jynx for Claude Code on this Mac. Run it yourself:
+//
+//   node install.mjs            add it
+//   node install.mjs --remove   take it out again
+//
+// It copies hook.mjs to ~/.jynx, saves the address and key Claude Code already
+// has for Jynx to ~/.jynx/config.json (readable only by you), and adds seven
+// hooks to ~/.claude/settings.json. Nothing else in that file is touched.
+
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const home = homedir();
+const dir = join(home, ".jynx");
+const hook = join(dir, "hook.mjs");
+const settingsPath = join(home, ".claude", "settings.json");
+// [Claude Code's event, the name the hook is run with, seconds allowed, runs in the background]
+const HOOKS = [
+  ["PermissionRequest", "PermissionRequest", 120, false],
+  ["PreToolUse", "PreToolUse", 5, false],
+  ["UserPromptSubmit", "UserPromptSubmit", 5, false],
+  ["Stop", "Stop", 15, false],
+  ["Stop", "Listen", 600, true],
+  ["Notification", "Notification", 15, false],
+  ["SessionEnd", "SessionEnd", 5, false],
+];
+const EVENTS = Object.fromEntries(HOOKS.map(([event]) => [event, true]));
+const ours = (entry) => (entry.hooks ?? []).some((h) => String(h.command ?? "").includes("/.jynx/hook.mjs"));
+
+const settings = existsSync(settingsPath) ? JSON.parse(readFileSync(settingsPath, "utf8")) : {};
+settings.hooks ??= {};
+for (const event of Object.keys(EVENTS)) {
+  const kept = (settings.hooks[event] ?? []).filter((entry) => !ours(entry));
+  if (kept.length > 0) settings.hooks[event] = kept;
+  else delete settings.hooks[event];
+}
+
+if (process.argv.includes("--remove")) {
+  if (Object.keys(settings.hooks).length === 0) delete settings.hooks;
+  writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+  console.log("Jynx is out of Claude Code's hooks. ~/.jynx is left as it was.");
+  process.exit(0);
+}
+
+/** Finds Jynx's URL and bearer key from env, ~/.claude.json (top-level or per-project), or existing ~/.jynx/config.json. */
+function findConnection() {
+  if (process.env.JYNX_URL && process.env.JYNX_KEY) {
+    return { url: process.env.JYNX_URL, key: process.env.JYNX_KEY };
+  }
+  const extract = (server) => {
+    const auth = server?.headers?.Authorization ?? "";
+    const match = /^bearer\s+(.+)$/i.exec(auth.trim());
+    return server?.url && match ? { url: server.url, key: match[1].trim() } : null;
+  };
+  try {
+    const claude = JSON.parse(readFileSync(join(home, ".claude.json"), "utf8"));
+    const top = extract(claude.mcpServers?.jynx);
+    if (top) return top;
+    for (const project of Object.values(claude.projects ?? {})) {
+      const found = extract(project?.mcpServers?.jynx);
+      if (found) return found;
+    }
+  } catch {
+    // Checked below.
+  }
+  try {
+    const existing = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+    if (existing?.url && existing?.key) return { url: existing.url, key: existing.key };
+  } catch {
+    // None yet.
+  }
+  return null;
+}
+
+const found = findConnection();
+if (!found) {
+  console.error(
+    "Claude Code has no Jynx key in ~/.claude.json yet. In the Jynx app: Settings, Agents, +, choose Claude Code, and paste its line into Terminal first (or set JYNX_URL and JYNX_KEY).",
+  );
+  process.exit(1);
+}
+
+mkdirSync(dir, { recursive: true, mode: 0o700 });
+copyFileSync(join(dirname(fileURLToPath(import.meta.url)), "hook.mjs"), hook);
+const configPath = join(dir, "config.json");
+writeFileSync(configPath, JSON.stringify({ url: found.url, key: found.key }) + "\n", { mode: 0o600 });
+chmodSync(configPath, 0o600);
+
+// Pin the current Node binary path so hooks still run under nvm/fnm/GUI PATHs.
+const nodeBin = process.execPath;
+for (const [event, name, timeout, background] of HOOKS) {
+  (settings.hooks[event] ??= []).push({
+    hooks: [{ type: "command", command: `"${nodeBin}" "${hook}" ${name}`, timeout, ...(background ? { asyncRewake: true } : {}) }],
+  });
+}
+mkdirSync(dirname(settingsPath), { recursive: true });
+writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
+console.log("Done. Start a new Claude Code session. While you are live in Jynx, its permission prompts are asked in your AirPods.");

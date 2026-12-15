@@ -1,0 +1,39 @@
+{
+  "name": "getjynx",
+  "version": "1.2.0",
+  "description": "Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code, Gemini CLI, OpenCode, and Antigravity to Jynx in one command",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://getjynx.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jynxapp/jynx.git",
+    "directory": "cli"
+  },
+  "bin": {
+    "getjynx": "jynx-setup.mjs",
+    "jynx-setup": "jynx-setup.mjs"
+  },
+  "files": [
+    "jynx-setup.mjs",
+    "hook.mjs",
+    "SKILL.md",
+    "README.md"
+  ],
+  "keywords": [
+    "jynx",
+    "mcp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "grok-build",
+    "airpods",
+    "voice"
+  ],
+  "scripts": {
+    "test": "node --test jynx-setup.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

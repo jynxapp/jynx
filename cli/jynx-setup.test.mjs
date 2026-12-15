@@ -21,8 +21,8 @@ import {
   SUPPORTED_TOOLS,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildVoicePrompt, extractConversationId, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
-import { deriveSessionName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
+import { buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { deriveSessionName, extractJynxSessionAlias, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -359,6 +359,67 @@ test("diagnoseSetup audits tools, hooks, masked secrets, and live MCP ping", asy
     assert.ok(!text.includes("agt_claude_secret_7788"));
     assert.ok(!text.includes("agt_codex_secret_4455"));
     assert.ok(!text.includes("\u2014"));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("session alias tracking, transcript fallback, and distinct title derivation prevent blank voice chats", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-alias-"));
+  try {
+    // 1. Extracts custom session alias from call_mcp_tool and direct mcp__jynx__* calls; ignores non-Jynx & Voice
+    assert.equal(
+      extractJynxSessionAlias({
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "jynx", ToolName: "tell", Arguments: { session: "producthunt-mcp", spoken: "hi" } } },
+      }),
+      "producthunt-mcp",
+    );
+    assert.equal(
+      extractJynxSessionAlias({
+        toolCall: { name: "mcp__jynx__status", args: { session: "PR Review", doing: "checking" } },
+      }),
+      "PR Review",
+    );
+    assert.equal(
+      extractJynxSessionAlias({
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "sentry", ToolName: "search", Arguments: { session: "ignored" } } },
+      }),
+      null,
+    );
+    assert.equal(
+      extractJynxSessionAlias({
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "jynx", ToolName: "listen", Arguments: { session: "Voice" } } },
+      }),
+      null,
+    );
+
+    // 2. Alias match in sessions.json finds exact conversation even when its registered name is generic ("Jynx server")
+    const convA = "86b6b563-afe1-496c-9476-edeca7cc0cb6";
+    upsertSessionRegistry({ tool: "antigravity", id: convA, name: "Jynx server", cwd: "/Users/nick/Apps/jynx-server", alias: "producthunt-mcp", home });
+    const foundByAlias = findRegisteredSession("producthunt-mcp", home);
+    assert.equal(foundByAlias?.id, convA);
+
+    // 3. Transcript fallback locates exact conversation UUID when an agent used a session name before hook recorded it
+    const convB = "11111111-2222-3333-4444-555555555555";
+    const logDir = join(home, ".gemini", "antigravity", "brain", convB, ".system_generated", "logs");
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, "transcript.jsonl"),
+      JSON.stringify({ tool_calls: [{ name: "call_mcp_tool", args: { ServerName: "jynx", Arguments: { session: "stripe-billing-audit" } } }] }) + "\n",
+    );
+    const foundByTranscript = findConversationByTranscriptSession("stripe-billing-audit", home);
+    assert.equal(foundByTranscript?.id, convB);
+    assert.equal(findConversationByTranscriptSession("nonexistent-session", home), null);
+
+    // 4. deriveSessionName prefers prompt/title over generic folder duplicates
+    assert.equal(
+      deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", lastUserInput: "Schedule Product Hunt launch for Dec 25" }, "Jynx server"),
+      "Schedule Product Hunt launch for Dec",
+    );
+    assert.equal(
+      deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", title: "Daily CEO Briefing Generation" }, "Jynx server"),
+      "Daily CEO Briefing Generation",
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

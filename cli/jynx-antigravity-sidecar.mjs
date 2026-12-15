@@ -11,7 +11,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -68,7 +68,7 @@ export function loadConnection(home = homedir()) {
   return null;
 }
 
-/** Looks up a registered Antigravity conversation by exact or fuzzy session name in ~/.jynx/sessions.json. */
+/** Looks up a registered Antigravity conversation by alias or session name in ~/.jynx/sessions.json. */
 export function findRegisteredSession(sessionName, home = homedir()) {
   const query = normalizeName(sessionName);
   if (!query || query === "voice" || query === "antigravity") return null;
@@ -77,25 +77,31 @@ export function findRegisteredSession(sessionName, home = homedir()) {
   try {
     const doc = JSON.parse(readFileSync(regPath, "utf8"));
     const entries = Object.values(doc?.sessions || {})
-      .filter((e) => e && e.tool === "antigravity" && e.id && e.name)
+      .filter((e) => e && e.tool === "antigravity" && e.id && (e.name || (Array.isArray(e.aliases) && e.aliases.length > 0)))
       .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
 
-    // 1. Exact normalized match
+    const entryAliases = (e) => (Array.isArray(e.aliases) ? e.aliases.map(normalizeName).filter(Boolean) : []);
+
+    // 1. Exact alias match (highest priority: matches whatever session string the agent actually passed to Jynx)
+    const exactAlias = entries.find((e) => entryAliases(e).includes(query));
+    if (exactAlias) return exactAlias;
+    // 2. Exact normalized name match
     const exact = entries.find((e) => normalizeName(e.name) === query);
     if (exact) return exact;
-    // 2. Substring match
+    // 3. Substring match on aliases or name
     const sub = entries.find((e) => {
-      const norm = normalizeName(e.name);
-      return norm.includes(query) || query.includes(norm);
+      const candidates = [normalizeName(e.name), ...entryAliases(e)].filter(Boolean);
+      return candidates.some((norm) => norm.includes(query) || query.includes(norm));
     });
     if (sub) return sub;
-    // 3. Token overlap match (most distinctive tokens win)
+    // 4. Token overlap match across name + aliases (most distinctive tokens win)
     const qTokens = query.split(" ").filter((t) => t.length >= 3);
     if (qTokens.length > 0) {
       let best = null;
       let bestScore = 0;
       for (const e of entries) {
-        const eTokens = new Set(normalizeName(e.name).split(" ").filter((t) => t.length >= 3));
+        const allText = [e.name, ...(Array.isArray(e.aliases) ? e.aliases : [])].map(normalizeName).join(" ");
+        const eTokens = new Set(allText.split(" ").filter((t) => t.length >= 3));
         const overlap = qTokens.filter((t) => eTokens.has(t)).length;
         if (overlap > bestScore) {
           bestScore = overlap;
@@ -110,8 +116,62 @@ export function findRegisteredSession(sessionName, home = homedir()) {
   return null;
 }
 
-/** Saves a newly created or touched voice conversation into ~/.jynx/sessions.json. */
-export function registerVoiceSession({ id, name, home = homedir(), now = Date.now() }) {
+/**
+ * Fallback lookup when an agent passed a custom `session` string on a Jynx MCP call
+ * before the alias hook recorded it: scans the tail of the 12 most recently active
+ * Antigravity transcripts (<20ms) for that exact session string.
+ */
+export function findConversationByTranscriptSession(sessionName, home = homedir()) {
+  const raw = String(sessionName || "").trim();
+  const query = normalizeName(raw);
+  if (!query || query === "voice" || query === "antigravity") return null;
+  const brainDir = join(home, ".gemini", "antigravity", "brain");
+  if (!existsSync(brainDir)) return null;
+  try {
+    const candidates = [];
+    for (const dirent of readdirSync(brainDir, { withFileTypes: true })) {
+      if (!dirent.isDirectory() || !UUID_RE.test(dirent.name)) continue;
+      const logPath = join(brainDir, dirent.name, ".system_generated", "logs", "transcript.jsonl");
+      if (!existsSync(logPath)) continue;
+      try {
+        const st = statSync(logPath);
+        candidates.push({ id: dirent.name, logPath, mtimeMs: st.mtimeMs, size: st.size });
+      } catch {
+        // Ignore inaccessible log.
+      }
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const sessionRe = new RegExp(`\\\\?"session\\\\?"\\s*:\\s*\\\\?"${escaped}\\\\?"`, "i");
+    const MAX_TAIL = 96 * 1024;
+    for (const item of candidates.slice(0, 12)) {
+      let tail = "";
+      try {
+        const start = Math.max(0, item.size - MAX_TAIL);
+        const len = Math.min(item.size, MAX_TAIL);
+        const fd = openSync(item.logPath, "r");
+        try {
+          const buf = Buffer.alloc(len);
+          readSync(fd, buf, 0, len, start);
+          tail = buf.toString("utf8");
+        } finally {
+          closeSync(fd);
+        }
+      } catch {
+        continue;
+      }
+      if (sessionRe.test(tail)) {
+        return { id: item.id, name: raw, updatedAt: item.mtimeMs };
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+  return null;
+}
+
+/** Saves a newly created or touched voice conversation (and optional alias) into ~/.jynx/sessions.json. */
+export function registerVoiceSession({ id, name, alias = "", home = homedir(), now = Date.now() }) {
   if (!id || !name) return;
   const regPath = join(home, ".jynx", "sessions.json");
   let doc = { version: 1, sessions: {} };
@@ -124,11 +184,23 @@ export function registerVoiceSession({ id, name, home = homedir(), now = Date.no
     // Recreate cleanly.
   }
   const key = `antigravity:${id}`;
+  const prev = doc.sessions[key];
+  const aliases = [];
+  const seen = new Set();
+  for (const raw of [alias, ...(Array.isArray(prev?.aliases) ? prev.aliases : [])]) {
+    const val = String(raw || "").trim().slice(0, 40);
+    const low = val.toLowerCase();
+    if (!val || low === "voice" || low === "antigravity" || seen.has(low)) continue;
+    seen.add(low);
+    aliases.push(val);
+    if (aliases.length >= 12) break;
+  }
   doc.sessions[key] = {
     tool: "antigravity",
     id: String(id),
-    name: String(name).replace(/^Voice:\s*/i, "").trim().slice(0, 40) || "Voice Chat",
-    cwd: doc.sessions[key]?.cwd || "",
+    name: prev?.name || String(name).replace(/^Voice:\s*/i, "").trim().slice(0, 40) || "Voice Chat",
+    cwd: prev?.cwd || "",
+    ...(aliases.length > 0 ? { aliases } : {}),
     updatedAt: now,
   };
   const kept = Object.entries(doc.sessions)
@@ -302,10 +374,16 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
 
   if (!forceNew) {
     if (cleanSessionName) {
-      const reg = findRegisteredSession(cleanSessionName);
+      const reg =
+        findRegisteredSession(cleanSessionName) ||
+        findConversationByTranscriptSession(cleanSessionName);
       if (reg?.id) {
         targetConvId = reg.id;
-        sessionLabel = reg.name;
+        sessionLabel = cleanSessionName;
+        registerVoiceSession({ id: reg.id, name: reg.name || cleanSessionName, alias: cleanSessionName });
+      } else {
+        log(`Explicit session "${cleanSessionName}" did not match any registered conversation or recent transcript; refusing to spawn a blank chat.`);
+        return { missedSession: cleanSessionName };
       }
     } else if (shouldContinueConversation(rawText, lastState)) {
       targetConvId = lastState.convId;
@@ -429,8 +507,22 @@ async function runLoop() {
 
         try {
           const dispatched = await dispatchToAntigravity(text, targetSession, lastState, persona);
-          lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
-          saveLastState(lastState);
+          if (dispatched?.missedSession) {
+            await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+            await callJynx(
+              conn,
+              "tell",
+              {
+                spoken: `I could not find an open Antigravity chat for ${dispatched.missedSession}, so I did not start a blank chat. Pick an active session in Jynx or say new chat to start fresh.`,
+                text: `Unmapped session "${dispatched.missedSession}" for voice request "${text}".`,
+                session: statusSession,
+              },
+              8_000,
+            ).catch(() => {});
+          } else {
+            lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
+            saveLastState(lastState);
+          }
         } catch (err) {
           log(`agentapi dispatch failed: ${err.message}`);
           await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});

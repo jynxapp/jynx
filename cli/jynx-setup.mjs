@@ -135,6 +135,12 @@ export function installAntigravitySidecar({
           enabled: true,
           SessionStart: [{ type: "command", command: hookCmd, timeout: 5 }],
           Stop: [{ type: "command", command: hookCmd, timeout: 5 }],
+          PostToolUse: [
+            {
+              matcher: "call_mcp_tool|mcp__jynx__.*",
+              hooks: [{ type: "command", command: hookCmd, timeout: 5 }],
+            },
+          ],
         };
         writeJsonSafe(hooksJsonPath, hooksDoc);
       }

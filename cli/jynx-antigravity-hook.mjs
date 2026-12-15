@@ -20,37 +20,79 @@ export function sessionsRegistryPath(home = homedir()) {
   return join(home, ".jynx", "sessions.json");
 }
 
+export function extractJynxSessionAlias(event) {
+  const tc = event?.toolCall || event?.tool_call || null;
+  const args = tc?.args || event?.toolInput || event?.tool_input || null;
+  if (!args || typeof args !== "object") return null;
+  const server = String(args.ServerName || args.serverName || args.server || "").toLowerCase();
+  const toolName = String(tc?.name || event?.toolName || event?.tool_name || "").toLowerCase();
+  const isJynx = server === "jynx" || toolName.includes("jynx");
+  if (!isJynx) return null;
+  const inner = args.Arguments && typeof args.Arguments === "object"
+    ? args.Arguments
+    : args.arguments && typeof args.arguments === "object"
+      ? args.arguments
+      : args;
+  const sess = typeof inner?.session === "string" ? inner.session.trim() : "";
+  if (!sess) return null;
+  const low = sess.toLowerCase();
+  if (low === "voice" || low === "antigravity") return null;
+  return sess.slice(0, 40);
+}
+
+function mergeAliases(existing, added) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of [added, ...(Array.isArray(existing) ? existing : [])]) {
+    const val = String(raw || "").trim().slice(0, 40);
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (key === "voice" || key === "antigravity" || seen.has(key)) continue;
+    seen.add(key);
+    out.push(val);
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 export function deriveSessionName(event, existingName = "") {
   const cwd = String(event?.cwd || (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : "") || "").trim();
+  const folderName = cwd ? basename(cwd).replace(/[-_]+/g, " ").trim() : "";
+  const explicitTitle = String(event?.title || event?.conversationTitle || "").replace(/\s+/g, " ").trim();
   const prompt = String(event?.lastUserInput || "")
     .replace(/\s+/g, " ")
     .trim();
 
-  if (existingName && existingName.length >= 2 && existingName.toLowerCase() !== "antigravity") {
-    return existingName;
+  if (explicitTitle && explicitTitle.length >= 2 && explicitTitle.toLowerCase() !== "antigravity") {
+    return explicitTitle.slice(0, 40);
   }
-  if (cwd) {
-    const folder = basename(cwd).replace(/[-_]+/g, " ").trim();
-    if (folder) {
-      return (folder.charAt(0).toUpperCase() + folder.slice(1)).slice(0, 36);
-    }
+  const existingIsGenericFolder =
+    folderName && existingName && existingName.toLowerCase() === folderName.toLowerCase();
+  if (existingName && existingName.length >= 2 && existingName.toLowerCase() !== "antigravity" && !existingIsGenericFolder) {
+    return existingName;
   }
   if (prompt) {
     const clean = prompt
       .replace(/^live voice request from the user via jynx airpods:\s*"?/i, "")
       .replace(/["`#*_]/g, "")
       .trim();
-    const words = clean.split(/\s+/).filter(Boolean).slice(0, 5).join(" ");
-    if (words) {
+    const words = clean.split(/\s+/).filter(Boolean).slice(0, 6).join(" ");
+    if (words && words.length >= 3) {
       const capped = words.length > 36 ? words.slice(0, 36).trim() : words;
       return capped.charAt(0).toUpperCase() + capped.slice(1);
     }
   }
+  if (existingName && existingName.length >= 2 && existingName.toLowerCase() !== "antigravity") {
+    return existingName;
+  }
+  if (folderName) {
+    return (folderName.charAt(0).toUpperCase() + folderName.slice(1)).slice(0, 36);
+  }
   return "Antigravity Chat";
 }
 
-export function upsertSessionRegistry({ tool, id, name, cwd = "", home = homedir(), now = Date.now() }) {
-  if (!tool || !id || !name) return null;
+export function upsertSessionRegistry({ tool, id, name, cwd = "", alias = "", home = homedir(), now = Date.now() }) {
+  if (!tool || !id) return null;
   const path = sessionsRegistryPath(home);
   let doc = { version: 1, sessions: {} };
   try {
@@ -64,12 +106,14 @@ export function upsertSessionRegistry({ tool, id, name, cwd = "", home = homedir
 
   const key = `${tool}:${id}`;
   const prev = doc.sessions[key];
-  const finalName = String(name).trim().slice(0, 40) || prev?.name || "Session";
+  const finalName = String(name || "").trim().slice(0, 40) || prev?.name || "Session";
+  const aliases = mergeAliases(prev?.aliases, alias);
   doc.sessions[key] = {
     tool,
     id: String(id),
     name: finalName,
     cwd: String(cwd || prev?.cwd || ""),
+    ...(aliases.length > 0 ? { aliases } : {}),
     updatedAt: now,
   };
 
@@ -172,11 +216,13 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
   }
   for (const conv of live) {
     const prev = doc.sessions[`antigravity:${conv.id}`];
+    const aliases = mergeAliases(prev?.aliases, "");
     nextSessions[`antigravity:${conv.id}`] = {
       tool: "antigravity",
       id: conv.id,
       name: conv.name,
       cwd: prev?.cwd || "",
+      ...(aliases.length > 0 ? { aliases } : {}),
       updatedAt: conv.updatedAt,
     };
   }
@@ -240,16 +286,39 @@ async function pingPresence(conn, sessionName) {
 
 async function main() {
   const home = homedir();
-  // First try full live unarchived sync via ConversationService (removes archived chats immediately!).
-  const syncedLive = await syncLiveAntigravitySessions({ home });
-
   let event = {};
   try {
     event = JSON.parse(readFileSync(0, "utf8") || "{}");
   } catch {
     return;
   }
+
+  const isToolHook = Boolean(event?.toolCall || event?.tool_call || event?.hookEventName === "PostToolUse" || event?.hookEventName === "PreToolUse");
   const convId = String(event.rootConversationId || event.conversationId || "").trim();
+
+  if (isToolHook) {
+    const alias = extractJynxSessionAlias(event);
+    if (convId && alias) {
+      const path = sessionsRegistryPath(home);
+      let existingName = "";
+      try {
+        if (existsSync(path)) {
+          const doc = JSON.parse(readFileSync(path, "utf8"));
+          existingName = String(doc?.sessions?.[`antigravity:${convId}`]?.name || "");
+        }
+      } catch {
+        // Ignore.
+      }
+      const cwd = String(event.cwd || (Array.isArray(event.workspacePaths) ? event.workspacePaths[0] : "") || "");
+      const name = deriveSessionName(event, existingName);
+      upsertSessionRegistry({ tool: "antigravity", id: convId, name, cwd, alias, home });
+    }
+    process.stdout.write("{}");
+    return;
+  }
+
+  // First try full live unarchived sync via ConversationService (removes archived chats immediately!).
+  const syncedLive = await syncLiveAntigravitySessions({ home });
   if (!convId) return;
 
   const path = sessionsRegistryPath(home);

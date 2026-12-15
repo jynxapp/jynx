@@ -1,0 +1,20 @@
+{
+  "name": "jynx",
+  "displayName": "Jynx: Voice for AI Coding Agents",
+  "version": "1.0.0",
+  "description": "Hands-free, 100% on-device AirPods, Apple Watch, and CarPlay voice control for Claude Code over official MCP + OAuth 2.1.",
+  "author": {
+    "name": "Periwinkle & Co Pty Ltd",
+    "email": "support@getjynx.app"
+  },
+  "homepage": "https://getjynx.app",
+  "repository": "https://github.com/jynxapp/jynx",
+  "license": "MIT",
+  "skills": ["./skills/jynx-setup"],
+  "mcpServers": {
+    "jynx": {
+      "type": "http",
+      "url": "https://api.getjynx.app/mcp"
+    }
+  }
+}

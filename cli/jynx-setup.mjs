@@ -259,7 +259,7 @@ export function patchClaudeHooks(settings, hookPath, uninstall = false) {
     Array.isArray(entry?.hooks) &&
     entry.hooks.some((h) => String(h.command ?? "").includes("hook.mjs") && String(h.command ?? "").includes(".jynx"));
 
-  const events = ["SessionStart", "PermissionRequest", "PreToolUse", "UserPromptSubmit", "Stop", "Notification", "SessionEnd"];
+  const events = ["SessionStart", "PermissionRequest", "PreToolUse", "UserPromptSubmit", "Stop", "PreCompact", "Notification", "SessionEnd"];
   for (const event of events) {
     const existing = Array.isArray(hooks[event]) ? hooks[event].filter((e) => !isJynxEntry(e)) : [];
     if (!uninstall) {

@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, describeRequest, encryptForPhone, isRisky, plainText, ruleFor, sessionName, summaryLine, workingOn } from "./hook.mjs";
+import { answerMeaning, compactionNotice, describeRequest, encryptForPhone, isRisky, plainText, ruleFor, sessionName, summaryLine, workingOn } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -156,6 +156,11 @@ test("a session's status is the opening of what it was asked", () => {
   assert.equal(workingOn(""), "Working");
   const long = workingOn("word ".repeat(40));
   assert.ok(long.length <= 80 && long.endsWith("\u2026"), long);
+});
+
+test("PreCompact gives a warm heads-up for auto and manual context compaction", () => {
+  assert.equal(compactionNotice("jynx server", "auto"), "Heads up, Claude Code is auto-compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "manual"), "Heads up, Claude Code is compacting context on jynx server.");
 });
 
 test("end-to-end: hook runs from a path with spaces, denies when stopped, negative-caches offline, and wakes on Listen", async () => {

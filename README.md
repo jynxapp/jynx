@@ -15,27 +15,35 @@ Pop your AirPods in Transparency mode and go live your life. Run, walk the dog, 
 
 ## Fastest Setup (10 Seconds)
 
-### Option 1: Let Your AI Agent Set It Up
+### Option 1: Claude Code Native Plugin (Recommended for Claude Code)
+Run inside Claude Code to install the MCP server and `jynx-setup` skill together:
+
+```text
+/plugin marketplace add jynxapp/jynx
+/plugin install jynx
+```
+
+### Option 2: Let Your AI Agent Set It Up (All Agents)
 Paste this single sentence into Claude Code, Antigravity, Grok Build (Cursor), or Codex:
 
 ```text
 Read https://getjynx.app/skill.md and set up Jynx across all my coding agents, hooks, Mac Companion, and voice rules.
 ```
 
-### Option 2: One-Line CLI Auto-Installer
+### Option 3: One-Line CLI Auto-Installer
 ```bash
 npx -y getjynx --skill --with-rules
 ```
 
 Auto-detects installed coding agents (`claude`, `grok-build`, `codex`, `windsurf`, `vscode`, `gemini`, `antigravity`, `opencode`, `claude-desktop`), wires MCP over OAuth 2.1 (or bearer key via `--key`), installs the `jynx-setup` Agent Skill, and adds the proactive voice rule.
 
-### Option 3: Install Just the Agent Skill
+### Option 4: Install Just the Agent Skill
 ```bash
 curl -fsSL https://getjynx.app/install-skill.sh | sh
 ```
 
-### Option 4: Claude Code Voice Permission Hooks
-Hear Claude Code's "allow this?" prompts in your AirPods and answer by voice while Live (stays silent if you touched your keyboard/mouse in the last 20 seconds):
+### Option 5: Claude Code Voice Permission & Compaction Hooks
+Hear Claude Code's "allow this?" prompts, task completions, and `PreCompact` context-compaction alerts in your AirPods and answer by voice while Live (stays silent if you touched your keyboard/mouse in the last 20 seconds):
 
 ```bash
 npx -y jynx-claude-code
@@ -49,8 +57,9 @@ This public repository contains Jynx's auditable open-source developer tools, ho
 
 | Folder | Description |
 | --- | --- |
+| [`.claude-plugin/`](.claude-plugin/) | Native Claude Code Plugin & marketplace manifest (`/plugin marketplace add jynxapp/jynx` + `/plugin install jynx`) |
 | [`cli/`](cli/) | [`getjynx`](https://www.npmjs.com/package/getjynx) npm CLI: one-command auto-installer, skill installer, and proactive voice rule manager |
-| [`claude-code/`](claude-code/) | [`jynx-claude-code`](https://www.npmjs.com/package/jynx-claude-code) npm package: Claude Code voice permission & completion hooks with optional X25519 + AES-256-GCM E2EE |
+| [`claude-code/`](claude-code/) | [`jynx-claude-code`](https://www.npmjs.com/package/jynx-claude-code) npm package: Claude Code voice permission, completion, and `PreCompact` compaction hooks with optional X25519 + AES-256-GCM E2EE |
 | [`skills/jynx-setup/`](skills/jynx-setup/SKILL.md) | Cross-agent `SKILL.md` compatible with Claude Code, Antigravity, Codex, Cursor/Grok Build, Gemini CLI, and `~/.agents/skills` |
 | [`mcp-registry/`](mcp-registry/) | Official MCP Registry (`server.json`), Glama (`glama.json`), and Smithery (`smithery.yaml`) manifests |
 | [`INTEGRATIONS.md`](INTEGRATIONS.md) | Complete inventory of every agent, webhook, Apple surface, registry, and voice engine Jynx connects to |

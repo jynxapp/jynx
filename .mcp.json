@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "jynx": {
+      "type": "http",
+      "url": "https://api.getjynx.app/mcp"
+    }
+  }
+}

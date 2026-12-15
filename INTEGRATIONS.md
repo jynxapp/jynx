@@ -11,7 +11,7 @@ Tools exposed (7): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, 
 
 | Client / Agent | Connection Method | Native Hooks / Extras |
 | :--- | :--- | :--- |
-| **Claude Code** | `npx -y getjynx --tools claude` or `claude mcp add --transport http jynx https://api.getjynx.app/mcp` | Voice permission prompts, completions & stop hooks via `npx -y jynx-claude-code` (`~/.claude/settings.json`), global rule in `~/.claude/CLAUDE.md` |
+| **Claude Code** | Native plugin (`/plugin marketplace add jynxapp/jynx` + `/plugin install jynx`), `npx -y getjynx --tools claude`, or `claude mcp add --transport http jynx https://api.getjynx.app/mcp` | Voice permission prompts, completions, `PreCompact` compaction alerts & stop hooks via `npx -y jynx-claude-code` (`~/.claude/settings.json`), global rule in `~/.claude/CLAUDE.md` |
 | **OpenAI Codex CLI** | `npx -y getjynx --tools codex` or `codex mcp add jynx --url https://api.getjynx.app/mcp` | `notify` hook in `~/.codex/config.toml`, global rule in `~/.codex/AGENTS.md` |
 | **Grok Build (formerly Cursor)** | One-click `cursor://` deeplink on `getjynx.app/#connect` or `npx -y getjynx --tools grok-build` (`~/.cursor/mcp.json`) | `stop` + `beforeShellExecution` hooks in `~/.cursor/hooks.json`, global rule in `~/.cursor/rules/jynx.mdc` |
 | **Antigravity** | `npx -y getjynx --tools antigravity` (`~/.gemini/config/mcp_config.json`) | Global rule in `~/.gemini/config/AGENTS.md`, native skill in `~/.gemini/config/skills/jynx-setup/` |
@@ -57,7 +57,8 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
 | **Auto-Setup CLI (npm)** | `npx -y getjynx --skill --with-rules` (`https://www.npmjs.com/package/getjynx`) | Live (`1.2.0`) |
 | **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.1.0`) |
-| **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, MCP manifests, public Issues) | Live (Public, MIT) |
+| **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
+| **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
 | **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |
 | **PulseMCP** | Auto-ingested from Official MCP Registry | Auto-synced |
 | **Glama Connectors** | `https://glama.ai/mcp/connectors/app.getjynx/jynx` (auto-imported from Official MCP Registry) | Live |
@@ -83,7 +84,7 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
   - Auto-Stereo A2DP (preserves stereo music quality on Car Bluetooth & AirPods)
 - **Apple Watch (watchOS):** Native companion (`app.getjynx.watchkitapp`) synced via WatchConnectivity.
 - **Apple CarPlay:** Native Apple-entitled Communication App dashboard (`Jynx` and `Agents` tabs + Pause All kill switch) + Commute Mode steering-wheel controls.
-- **macOS (macOS 14+ Universal `arm64` + `x86_64`):** `Jynx Mac.app` menu bar companion (`https://getjynx.app/mac`, `curl -fsSL https://getjynx.app/install-mac.sh | sh`, `https://getjynx.app/downloads/JynxMac.zip`). Smart IOPMAssertion keep-awake, voice session launching in approved folders (Claude Code, Antigravity, Codex, Grok Build, Gemini CLI, OpenCode), and webhook / Voice-to-Ship `[AUTO_LAUNCH]` executor.
+- **macOS (macOS 14+ Universal `arm64` + `x86_64`):** `Jynx Mac.app` v1.1 menu bar companion (`https://getjynx.app/mac`, `curl -fsSL https://getjynx.app/install-mac.sh | sh`, `https://getjynx.app/downloads/JynxMac.zip`). Menu bar pending badge & 1-click quick-approve popover, 3-minute unanswered stall alerts, smart IOPMAssertion keep-awake, voice session launching in approved folders (Claude Code, Antigravity, Codex, Grok Build, Gemini CLI, OpenCode), and webhook / Voice-to-Ship `[AUTO_LAUNCH]` executor.
 
 ---
 

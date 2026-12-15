@@ -37,6 +37,12 @@ export function projectName(cwd) {
   return cwd ? basename(cwd).replace(/[-_]+/g, " ") : "your project";
 }
 
+/** Warm heads-up when Claude Code compacts context so the wearer knows why memory reset. */
+export function compactionNotice(project, trigger) {
+  const mode = String(trigger || "").toLowerCase() === "auto" ? "auto-compacting" : "compacting";
+  return `Heads up, Claude Code is ${mode} context on ${project}.`;
+}
+
 /** The session's name as you hear it: the title you gave it, or its project's folder. */
 export function sessionName(event) {
   const name = String(event.session_title || projectName(event.cwd)).trim().slice(0, 40);
@@ -709,6 +715,21 @@ async function main() {
           session,
         },
         6_000,
+        sessionId,
+      );
+      return;
+    }
+    case "PreCompact": {
+      if (atKeyboard()) return;
+      if (!(await isLive())) return;
+      await call(
+        "tell",
+        {
+          spoken: compactionNotice(project, event.trigger),
+          text: `Claude Code is compacting conversation context in ${project} (trigger: ${event.trigger || "auto"}).`,
+          session,
+        },
+        5_000,
         sessionId,
       );
       return;

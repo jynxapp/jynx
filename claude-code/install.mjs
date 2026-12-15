@@ -24,6 +24,7 @@ const HOOKS = [
   ["UserPromptSubmit", "UserPromptSubmit", 5, false],
   ["Stop", "Stop", 15, false],
   ["Stop", "Listen", 600, true],
+  ["PreCompact", "PreCompact", 8, false],
   ["Notification", "Notification", 15, false],
   ["SessionEnd", "SessionEnd", 5, false],
 ];

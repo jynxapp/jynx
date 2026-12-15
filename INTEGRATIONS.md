@@ -46,6 +46,9 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 - **Vercel** (deployment failures & completions)
 - **Linear** (urgent & assigned issues)
 - **Stripe** (payment, dispute, and subscription events)
+- **Cloudflare** (Workers error rate, health check, DDoS, and recovery alerts)
+- **PostHog** (threshold alerts, exception spikes, and action events)
+- **App Store Connect / TestFlight** (review approvals, rejections, invalid binaries, and beta crash feedback)
 - **n8n / Zapier / Make / Custom JSON** (arbitrary `{ title, message, urgency, choices }` payloads)
 
 ---

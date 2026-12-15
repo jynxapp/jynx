@@ -43,6 +43,120 @@ export function compactionNotice(project, trigger) {
   return `Heads up, Claude Code is ${mode} context on ${project}.`;
 }
 
+const USAGE_LIMIT_PATTERN =
+  /\b(usage limit|5[- ]hour limit|rate limit(?:ed)?|too many requests|http\s*429|status\s*429|quota exceeded|credit balance|spending limit|monthly limit|budget exceeded|hit your limit|limit reached|overloaded_error|insufficient_quota)\b/i;
+
+/**
+ * Detects API rate limits, 5-hour usage caps, or quota/budget exhaustion in an
+ * assistant or notification message so Jynx alerts the user urgently in AirPods.
+ */
+export function detectUsageAlert(message, project = "your project") {
+  const raw = String(message ?? "").trim();
+  if (!raw || !USAGE_LIMIT_PATTERN.test(raw)) return null;
+  const isOverloaded = /\boverloaded_error\b/i.test(raw);
+  const spoken = isOverloaded
+    ? `Heads up, the AI provider is overloaded on ${project}. You may want to retry or switch models.`
+    : `Heads up, Claude Code hit a usage or rate limit on ${project}. Check your plan or switch models.`;
+  return {
+    kind: "usage_limit",
+    level: "urgent",
+    spoken: spoken.slice(0, 600),
+    text: raw.slice(0, 3900),
+  };
+}
+
+/** Normalized signature for a tool call so repeated stuck retries can be detected cleanly. */
+export function toolSignature(toolName, input = {}) {
+  const name = String(toolName || "unknown").trim();
+  if (name === "Bash") {
+    const cmd = String(input.command ?? "").trim().replace(/\s+/g, " ");
+    const words = cmd.split(" ").filter((w) => !/^[A-Z_]+=/.test(w));
+    const head = words.slice(0, 3).join(" ").slice(0, 60);
+    return head ? `Bash:${head}` : "Bash";
+  }
+  if (name === "Edit" || name === "Write" || name === "NotebookEdit") {
+    const file = typeof input.file_path === "string" && input.file_path.trim() ? basename(input.file_path.trim()) : "file";
+    return `${name}:${file}`;
+  }
+  return name;
+}
+
+function friendlyActionLabel(toolName, input = {}) {
+  if (toolName === "Bash") {
+    const desc = typeof input.description === "string" ? input.description.trim() : "";
+    if (desc) return desc.replace(/\.$/, "").slice(0, 50);
+    const cmd = String(input.command ?? "").trim().replace(/\s+/g, " ");
+    const words = cmd.split(" ").filter((w) => !/^[A-Z_]+=/.test(w)).slice(0, 2).join(" ");
+    return words ? `running ${words}` : "running a command";
+  }
+  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
+    const file = typeof input.file_path === "string" && input.file_path.trim() ? basename(input.file_path.trim()) : "a file";
+    return `editing ${file}`;
+  }
+  return `using ${toolName || "a tool"}`;
+}
+
+/**
+ * Evaluates rolling per-turn tool calls for stuck retry loops or high-burn turns.
+ * Pure function so it is deterministic and unit-testable.
+ */
+export function evaluateWatchdog(
+  prevState,
+  {
+    toolName,
+    input = {},
+    session = "your agent",
+    now = Date.now(),
+    loopThreshold = 5,
+    loopWindowMs = 300_000,
+    turnCallThreshold = 35,
+    loopCooldownMs = 180_000,
+    burnCooldownMs = 300_000,
+  } = {},
+) {
+  const state = prevState && typeof prevState === "object" ? prevState : {};
+  const sig = toolSignature(toolName, input);
+  const cutoff = now - loopWindowMs;
+  const recent = (Array.isArray(state.recent) ? state.recent : [])
+    .filter((entry) => entry && typeof entry.sig === "string" && Number(entry.at) >= cutoff)
+    .slice(-11);
+  recent.push({ sig, at: now });
+
+  const turnCalls = Number(state.turnCalls || 0) + 1;
+  let lastLoopAlertAt = Number(state.lastLoopAlertAt || 0);
+  let lastBurnAlertAt = Number(state.lastBurnAlertAt || 0);
+  let alert = null;
+
+  const sameCount = recent.filter((entry) => entry.sig === sig).length;
+  if (sameCount >= loopThreshold && now - lastLoopAlertAt >= loopCooldownMs) {
+    lastLoopAlertAt = now;
+    const action = friendlyActionLabel(toolName, input);
+    alert = {
+      kind: "retry_loop",
+      level: "urgent",
+      count: sameCount,
+      signature: sig,
+      spoken: `Heads up, ${session} repeated ${action} ${sameCount} times in a row. Say Jynx stop ${session} if it looks stuck.`.slice(0, 600),
+      text: `Watchdog: ${session} repeated "${sig}" ${sameCount} times in the last ${Math.round(loopWindowMs / 60_000)} minutes.`,
+    };
+  } else if (turnCalls >= turnCallThreshold && now - lastBurnAlertAt >= burnCooldownMs) {
+    lastBurnAlertAt = now;
+    alert = {
+      kind: "high_burn",
+      level: "tell",
+      count: turnCalls,
+      signature: sig,
+      spoken: `Quick budget check: ${session} has made ${turnCalls} tool calls this turn. Say Jynx stop ${session} if you want to pause it.`.slice(0, 600),
+      text: `Watchdog: ${session} has executed ${turnCalls} tool calls in the current turn without a check-in.`,
+    };
+  }
+
+  return {
+    nextState: { recent, turnCalls, lastLoopAlertAt, lastBurnAlertAt },
+    alert,
+  };
+}
+
 /** The session's name as you hear it: the title you gave it, or its project's folder. */
 export function sessionName(event) {
   const name = String(event.session_title || projectName(event.cwd)).trim().slice(0, 40);
@@ -235,6 +349,7 @@ export function idleSeconds() {
 
 /** The keyboard was touched in the last twenty seconds. */
 function atKeyboard() {
+  if (process.env.JYNX_IGNORE_IDLE === "1") return false;
   const idle = idleSeconds();
   return idle !== null && idle < 20;
 }
@@ -491,50 +606,80 @@ function describeToolActivity(toolName, input = {}) {
 
 /**
  * Runs before every tool. If you said "Jynx, stop" to this session, the tool
- * is refused and Claude Code is told to stop. Also pushes a throttled live
- * status update every 25s so Jynx knows what this session is doing mid-turn.
+ * is refused and Claude Code is told to stop. Also tracks rolling tool calls
+ * for stuck retry loops / high-burn turns and pushes a throttled live status
+ * update every 25s so Jynx knows what this session is doing mid-turn.
  */
 async function guard(event) {
   const sessionId = String(event.session_id ?? "");
   if (!sessionId) return;
   let stopped = null;
+  let phoneLive = false;
   let statusAt = 0;
+  let watchdog = null;
+  let cachedAt = 0;
   try {
     const cached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
     statusAt = Number(cached.statusAt ?? 0);
-    if (Date.now() - cached.at < 15_000) stopped = cached.stopped === true;
+    watchdog = cached.watchdog ?? null;
+    cachedAt = Number(cached.at ?? 0);
+    if (Date.now() - cachedAt < 15_000) {
+      stopped = cached.stopped === true;
+      phoneLive = cached.phoneLive === true;
+    }
   } catch {
     // Not asked yet.
   }
   const session = sessionName(event);
   if (stopped === null) {
     try {
-      stopped = (await call("presence", { session }, 2_500, sessionId)).stopped === true;
+      const pres = await call("presence", { session }, 2_500, sessionId);
+      stopped = pres.stopped === true;
+      phoneLive = pres.phone_live === true;
     } catch {
       stopped = false;
+      phoneLive = false;
     }
+    cachedAt = Date.now();
+  }
+  const saveGuardState = (nextWatchdog, nextStatusAt = statusAt) => {
     try {
       mkdirSync(stateDir(), { recursive: true });
-      writeFileSync(guardPath(sessionId), JSON.stringify({ at: Date.now(), stopped, statusAt }), { mode: 0o600 });
+      writeFileSync(
+        guardPath(sessionId),
+        JSON.stringify({ at: cachedAt, stopped, phoneLive, statusAt: nextStatusAt, watchdog: nextWatchdog }),
+        { mode: 0o600 },
+      );
     } catch {
       // Ignore cache write errors.
     }
-  }
+  };
   if (!stopped) {
+    const { nextState, alert } = evaluateWatchdog(watchdog, {
+      toolName: event.tool_name,
+      input: event.tool_input,
+      session,
+    });
+    let nextStatusAt = statusAt;
+    if (alert && phoneLive && !atKeyboard()) {
+      await call(
+        "tell",
+        { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session },
+        4_000,
+        sessionId,
+      ).catch(() => {});
+    }
     if (Date.now() - statusAt >= 25_000) {
       const activity = describeToolActivity(event.tool_name, event.tool_input);
       if (activity) {
         await call("status", { doing: activity, session }, 2_000, sessionId).catch(() => {});
-        try {
-          mkdirSync(stateDir(), { recursive: true });
-          writeFileSync(guardPath(sessionId), JSON.stringify({ at: Date.now(), stopped: false, statusAt: Date.now() }), { mode: 0o600 });
-        } catch {
-          // Ignore cache write errors.
-        }
+        nextStatusAt = Date.now();
       }
     }
+    saveGuardState(nextState, nextStatusAt);
     return;
   }
+  saveGuardState(watchdog);
   writeOut(
     1,
     JSON.stringify({
@@ -740,12 +885,14 @@ async function main() {
       if (atKeyboard()) return;
       if (!(await isLive())) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
+      const usageAlert = detectUsageAlert(event.last_assistant_message, project);
       const context = gitDiffContext(event.cwd);
       await call(
         "tell",
         {
-          spoken: summaryLine(event.last_assistant_message),
-          text: detail || `Claude Code has finished in ${project}.`,
+          spoken: usageAlert ? usageAlert.spoken : summaryLine(event.last_assistant_message),
+          text: detail || (usageAlert ? usageAlert.text : `Claude Code has finished in ${project}.`),
+          ...(usageAlert ? { level: usageAlert.level, needs_user: true } : {}),
           ...(context ? { context } : {}),
           session,
         },
@@ -770,10 +917,23 @@ async function main() {
       return;
     }
     case "Notification": {
-      if (!["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type)) return;
+      const usageAlert = detectUsageAlert(event.message, project);
+      const knownPrompt = ["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type);
+      if (!usageAlert && !knownPrompt) return;
       if (atKeyboard()) return;
       if (!(await isLive())) return;
-      await call("tell", { spoken: "I need you at the screen.", text: String(event.message ?? "").slice(0, 3900) || undefined, needs_user: true, session }, 6_000, sessionId);
+      await call(
+        "tell",
+        {
+          spoken: usageAlert ? usageAlert.spoken : "I need you at the screen.",
+          text: String(event.message ?? "").slice(0, 3900) || undefined,
+          ...(usageAlert ? { level: usageAlert.level } : {}),
+          needs_user: true,
+          session,
+        },
+        6_000,
+        sessionId,
+      );
       return;
     }
     default:

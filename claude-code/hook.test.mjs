@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, compactionNotice, describeRequest, encryptForPhone, isRisky, plainText, ruleFor, sessionName, summaryLine, workingOn } from "./hook.mjs";
+import { answerMeaning, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, ruleFor, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -163,6 +163,68 @@ test("PreCompact gives a warm heads-up for auto and manual context compaction", 
   assert.equal(compactionNotice("jynx server", "manual"), "Heads up, Claude Code is compacting context on jynx server.");
 });
 
+test("detectUsageAlert flags rate limits, 5-hour caps, quotas, and provider overload", () => {
+  const limit = detectUsageAlert("You have reached your 5-hour limit on Claude Pro.", "jynx server");
+  assert.equal(limit.kind, "usage_limit");
+  assert.equal(limit.level, "urgent");
+  assert.match(limit.spoken, /usage or rate limit on jynx server/);
+
+  const overload = detectUsageAlert("API error: overloaded_error please retry", "jynx server");
+  assert.equal(overload.level, "urgent");
+  assert.match(overload.spoken, /overloaded on jynx server/);
+
+  assert.equal(detectUsageAlert("All 14 tests passed cleanly.", "jynx server"), null);
+});
+
+test("evaluateWatchdog detects stuck retry loops, high-burn turns, and respects cooldowns", () => {
+  assert.equal(toolSignature("Bash", { command: "CI=1 npm test --watch" }), "Bash:npm test --watch");
+  assert.equal(toolSignature("Edit", { file_path: "/tmp/app/src/index.ts" }), "Edit:index.ts");
+
+  let state = null;
+  const t0 = 1_700_000_000_000;
+  let lastAlert = null;
+  for (let i = 0; i < 5; i++) {
+    const res = evaluateWatchdog(state, {
+      toolName: "Bash",
+      input: { command: "npm test" },
+      session: "Jynx",
+      now: t0 + i * 10_000,
+    });
+    state = res.nextState;
+    lastAlert = res.alert;
+  }
+  assert.equal(lastAlert?.kind, "retry_loop");
+  assert.equal(lastAlert?.level, "urgent");
+  assert.equal(lastAlert?.count, 5);
+  assert.match(lastAlert.spoken, /repeated running npm test 5 times/);
+
+  // 6th call within cooldown should NOT spam another alert
+  const suppressed = evaluateWatchdog(state, {
+    toolName: "Bash",
+    input: { command: "npm test" },
+    session: "Jynx",
+    now: t0 + 55_000,
+  });
+  assert.equal(suppressed.alert, null);
+
+  // High-burn turn threshold triggers budget check alert
+  let burnState = null;
+  let burnAlert = null;
+  for (let i = 0; i < 35; i++) {
+    const res = evaluateWatchdog(burnState, {
+      toolName: "Edit",
+      input: { file_path: `/tmp/file-${i}.ts` },
+      session: "Jynx",
+      now: t0 + i * 1_000,
+    });
+    burnState = res.nextState;
+    burnAlert = res.alert;
+  }
+  assert.equal(burnAlert?.kind, "high_burn");
+  assert.equal(burnAlert?.count, 35);
+  assert.match(burnAlert.spoken, /35 tool calls/);
+});
+
 test("end-to-end: hook runs from a path with spaces, denies when stopped, negative-caches offline, and wakes on Listen", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx hook test "));
   const hookCopy = join(dir, "hook.mjs");
@@ -219,6 +281,78 @@ test("end-to-end: hook runs from a path with spaces, denies when stopped, negati
     const off2 = await runHook(hookCopy, "PreToolUse", { session_id: "sess-offline", cwd: "/tmp/my-app" }, configPath);
     assert.equal(off2.status, 0);
     assert.ok(Date.now() - t0 < 500, "second offline PreToolUse should use cache");
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("end-to-end: Stop escalates rate-limit errors urgently and PreToolUse alerts on stuck retry loop", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-watchdog-e2e-"));
+  const hookCopy = join(dir, "hook.mjs");
+  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+  const configPath = join(dir, "config.json");
+
+  const tells = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const rpc = JSON.parse(raw);
+      const toolName = rpc.params.name;
+      let structured = {};
+      if (toolName === "presence") {
+        structured = { phone_connected: true, phone_live: true, stopped: false };
+      } else if (toolName === "tell") {
+        tells.push(rpc.params.arguments);
+        structured = { id: `m_${tells.length}`, status: "sent" };
+      } else if (toolName === "status") {
+        structured = { ok: true };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [], structuredContent: structured, isError: false } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeFileSync(configPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "test-key" }));
+
+  const runIgnoreIdle = (eventName, payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [hookCopy, eventName], {
+        env: { ...process.env, JYNX_CONFIG: configPath, JYNX_IGNORE_IDLE: "1" },
+      });
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  try {
+    // 5 identical PreToolUse Bash calls trigger a single urgent retry_loop tell
+    for (let i = 0; i < 5; i++) {
+      const r = await runIgnoreIdle("PreToolUse", {
+        session_id: "sess-loop",
+        cwd: "/tmp/my-app",
+        tool_name: "Bash",
+        tool_input: { command: "npm test" },
+      });
+      assert.equal(r.status, 0);
+    }
+    assert.equal(tells.length, 1);
+    assert.equal(tells[0].level, "urgent");
+    assert.equal(tells[0].needs_user, true);
+    assert.match(tells[0].spoken, /repeated running npm test 5 times/);
+
+    // Stop with a 429 rate-limit message sends an urgent needs_user tell
+    await runIgnoreIdle("Stop", {
+      session_id: "sess-limit",
+      cwd: "/tmp/my-app",
+      last_assistant_message: "Error: HTTP 429 Too Many Requests - rate limit exceeded.",
+    });
+    assert.equal(tells.length, 2);
+    assert.equal(tells[1].level, "urgent");
+    assert.equal(tells[1].needs_user, true);
+    assert.match(tells[1].spoken, /usage or rate limit/);
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

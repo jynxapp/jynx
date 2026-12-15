@@ -3,11 +3,11 @@ name: jynx-setup
 description: >-
   Set up Jynx hands-free AirPods voice control across all coding agents on the
   user's machine (Claude Code, Antigravity, Codex CLI, Grok Build / Cursor,
-  Windsurf, VS Code Copilot, Gemini CLI, OpenCode, Claude Desktop), install
-  Claude Code voice permission hooks and the Jynx Mac Companion, add global
-  rules so every agent proactively speaks through Jynx when the user is Live,
-  and verify the end-to-end voice loop. Use whenever a user asks to set up,
-  install, connect, configure, or troubleshoot Jynx.
+  Windsurf, VS Code Copilot, Cline, Roo Code, Gemini CLI, OpenCode, Claude
+  Desktop), install Claude Code voice permission hooks and the Jynx Mac Companion,
+  add global rules so every agent proactively speaks through Jynx when the user
+  is Live, and verify the end-to-end voice loop. Use whenever a user asks to
+  set up, install, connect, configure, or troubleshoot Jynx.
 ---
 
 # Jynx Setup & Voice Companion Skill
@@ -21,31 +21,28 @@ Connect every coding agent on the user's machine to **Jynx** (`https://api.getjy
 
 ## Step 1: Audit Existing Setup (Never Clobber Existing Keys)
 
-Before modifying any config file, inspect what is already installed and paired:
+Before modifying any config file, run `doctor` to inspect what is already installed, paired, and reachable without mutating anything:
 
 ```bash
-npx -y getjynx --dry-run
-ls -la ~/.jynx /Applications/"Jynx Mac.app" 2>/dev/null || true
+npx -y getjynx doctor --ping
 ```
 
-Check whether any detected client already has a `jynx` MCP entry with a bearer `Authorization` header (for example in `~/.claude.json`, `~/.gemini/config/mcp_config.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`, or `~/Library/Application Support/Claude/claude_desktop_config.json`).
-
-**Important:** Do NOT overwrite an agent that is already paired with a working bearer key unless the user explicitly asks to re-pair it. Pass `--tools <only-unconfigured-tools>` to `npx getjynx` instead.
+**Important:** Pass `--preserve-existing` (or `--tools <only-unconfigured-tools>`) to `npx getjynx` so an agent that is already paired with its own bearer key is never overwritten unless the user explicitly asks to re-pair it.
 
 ## Step 2: Connect Missing Agents via MCP
 
 - **Fastest 1-step setup (when the user gave you a Jynx key `agt_...` or `jynx_...` from the iPhone app):**
   ```bash
-  npx -y getjynx --key <USER_KEY> --skill --with-rules
+  npx -y getjynx --key <USER_KEY> --preserve-existing --skill --with-rules
   ```
-  (If some agents are already paired with their own separate keys, pass `--tools <only-unconfigured-tools>` alongside `--key <USER_KEY> --skill --with-rules` so existing keys stay intact.)
+  (Because `--preserve-existing` is passed, agents already paired with their own separate keys stay intact while newly detected tools get wired automatically.)
   This automatically wires MCP, installs hooks + `~/.jynx/config.json`, installs the `jynx-setup` skill, and adds the proactive voice rule across all detected agents in one command.
 
 - **Zero-key OAuth 2.1 pairing (when no key was provided):**
   ```bash
-  npx -y getjynx --tools <comma-separated-missing-tools> --skill --with-rules
+  npx -y getjynx --tools <comma-separated-missing-tools> --preserve-existing --skill --with-rules
   ```
-  Supported tool names: `claude`, `grok-build` (alias `cursor`), `codex`, `windsurf`, `vscode`, `gemini`, `antigravity`, `opencode`, `claude-desktop`.
+  Supported tool names: `claude`, `grok-build` (alias `cursor`), `codex`, `windsurf`, `vscode`, `cline`, `roo`, `gemini`, `antigravity`, `opencode`, `claude-desktop`.
   Then guide the user to open each newly configured agent (for example `/mcp` in Claude Code) and enter the 8-letter one-time pairing code shown in the Jynx iPhone app (**Settings -> Agents -> +**).
 
 - **Per-agent distinct voices (optional Pro upgrade):**
@@ -85,6 +82,7 @@ Ask the user for confirmation, then append this exact idempotent block (replace 
 - **Gemini CLI:** `~/.gemini/GEMINI.md`
 - **Grok Build / Cursor:** `~/.cursor/rules/jynx.mdc` (with `alwaysApply: true` frontmatter)
 - **Antigravity:** `~/.gemini/config/AGENTS.md` (loaded automatically as Global Agent Rules)
+- **Cline / Roo Code:** `~/Documents/Cline/Rules/jynx.md` / `~/.roo/rules/jynx.md`
 - **Claude Desktop:** Guide the user to paste the rule under **Settings -> Profile -> Personal preferences**.
 
 Rule block to install:

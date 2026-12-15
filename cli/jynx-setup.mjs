@@ -12,13 +12,16 @@
  *   - codex          (OpenAI Codex CLI in ~/.codex/config.toml)
  *   - windsurf       (Windsurf in ~/.codeium/windsurf/mcp_config.json)
  *   - vscode         (VS Code Copilot Agent Mode in User/mcp.json)
+ *   - cline          (Cline VS Code extension in globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json)
+ *   - roo            (Roo Code VS Code extension in globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json)
  *   - gemini         (Gemini CLI in ~/.gemini/settings.json)
  *   - antigravity    (Antigravity in ~/.gemini/config/mcp_config.json)
  *   - opencode       (OpenCode in ~/.config/opencode/opencode.json)
  *   - claude-desktop (Claude Desktop config)
  *
  * Usage:
- *   npx getjynx [--tools claude,grok-build,codex,...] [--url https://api.getjynx.app/mcp] [--key agt_...] [--dry-run] [--uninstall]
+ *   npx getjynx [--tools claude,grok-build,codex,...] [--url https://api.getjynx.app/mcp] [--key agt_...] [--preserve-existing] [--dry-run] [--uninstall]
+ *   npx getjynx doctor [--ping] [--json]
  */
 
 import { randomUUID } from "node:crypto";
@@ -222,6 +225,8 @@ export function installVoiceRules({ home = homedir(), dryRun = false, uninstall 
     [join(home, ".gemini", "config"), join(home, ".gemini", "config", "AGENTS.md"), "md"],
     [join(home, ".gemini"), join(home, ".gemini", "GEMINI.md"), "md"],
     [join(home, ".cursor"), join(home, ".cursor", "rules", "jynx.mdc"), "mdc"],
+    [join(home, "Documents", "Cline"), join(home, "Documents", "Cline", "Rules", "jynx.md"), "md"],
+    [join(home, ".roo"), join(home, ".roo", "rules", "jynx.md"), "md"],
   ];
   const files = [];
   for (const [marker, path, kind] of targets) {
@@ -256,6 +261,8 @@ export const SUPPORTED_TOOLS = [
   "codex",
   "windsurf",
   "vscode",
+  "cline",
+  "roo",
   "gemini",
   "antigravity",
   "opencode",
@@ -267,6 +274,8 @@ const TOOL_ALIASES = {
   grok: "grok-build",
   "claude-code": "claude",
   "vs-code": "vscode",
+  "roo-code": "roo",
+  "cline-vscode": "cline",
 };
 
 export function normalizeTool(name) {
@@ -285,10 +294,22 @@ function writeJsonSafe(path, data, mode) {
   writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, mode ? { mode } : undefined);
 }
 
+function vsCodeUserDir(home) {
+  if (platform() === "darwin") return join(home, "Library", "Application Support", "Code", "User");
+  if (platform() === "win32") return join(home, "AppData", "Roaming", "Code", "User");
+  return join(home, ".config", "Code", "User");
+}
+
 function vsCodeUserMcpPath(home) {
-  if (platform() === "darwin") return join(home, "Library", "Application Support", "Code", "User", "mcp.json");
-  if (platform() === "win32") return join(home, "AppData", "Roaming", "Code", "User", "mcp.json");
-  return join(home, ".config", "Code", "User", "mcp.json");
+  return join(vsCodeUserDir(home), "mcp.json");
+}
+
+function clineConfigPath(home) {
+  return join(vsCodeUserDir(home), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json");
+}
+
+function rooConfigPath(home) {
+  return join(vsCodeUserDir(home), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json");
 }
 
 function claudeDesktopConfigPath(home) {
@@ -362,6 +383,8 @@ export function detectTools(home = homedir()) {
     ["codex", join(home, ".codex")],
     ["windsurf", join(home, ".codeium", "windsurf")],
     ["vscode", dirname(vsCodeUserMcpPath(home))],
+    ["cline", join(vsCodeUserDir(home), "globalStorage", "saoudrizwan.claude-dev")],
+    ["roo", join(vsCodeUserDir(home), "globalStorage", "rooveterinaryinc.roo-cline")],
     ["gemini", join(home, ".gemini", "settings.json")],
     ["antigravity", join(home, ".gemini", "config")],
     ["opencode", join(home, ".config", "opencode")],
@@ -404,9 +427,136 @@ export function patchClaudeHooks(settings, hookPath, uninstall = false) {
   return next;
 }
 
-/** Applies configuration for a single tool inside `home`. Returns a summary object. */
-export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home = homedir(), dryRun = false, uninstall = false, hookSource } = {}) {
+/** Masks a bearer token so diagnostics never leak secrets. */
+export function maskSecret(token) {
+  const s = String(token || "").trim();
+  if (!s) return null;
+  if (s.length <= 10) return "***";
+  return `${s.slice(0, 4)}...${s.slice(-4)}`;
+}
+
+function tryReadJson(path) {
+  if (!existsSync(path)) return { exists: false, data: null, error: null };
+  try {
+    const raw = readFileSync(path, "utf8").trim();
+    return { exists: true, data: raw ? JSON.parse(raw) : {}, error: null };
+  } catch (err) {
+    return { exists: true, data: null, error: err?.message || "Invalid JSON" };
+  }
+}
+
+function extractBearerFromHeaders(headers) {
+  if (!headers || typeof headers !== "object") return "";
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "authorization" && typeof v === "string") {
+      return v.replace(/^Bearer\s+/i, "").trim();
+    }
+  }
+  return "";
+}
+
+function toolConfigDescriptor(tool, home) {
+  switch (tool) {
+    case "claude":
+      return { path: join(home, ".claude.json"), section: "mcpServers", urlKeys: ["url"] };
+    case "grok-build":
+      return { path: join(home, ".cursor", "mcp.json"), section: "mcpServers", urlKeys: ["url"] };
+    case "windsurf":
+      return { path: join(home, ".codeium", "windsurf", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] };
+    case "vscode":
+      return { path: vsCodeUserMcpPath(home), section: "servers", urlKeys: ["url"] };
+    case "cline":
+      return { path: clineConfigPath(home), section: "mcpServers", urlKeys: ["url"] };
+    case "roo":
+      return { path: rooConfigPath(home), section: "mcpServers", urlKeys: ["url"] };
+    case "gemini":
+      return { path: join(home, ".gemini", "settings.json"), section: "mcpServers", urlKeys: ["httpUrl", "url"] };
+    case "antigravity":
+      return { path: join(home, ".gemini", "config", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] };
+    case "opencode":
+      return { path: join(home, ".config", "opencode", "opencode.json"), section: "mcp", urlKeys: ["url"] };
+    case "claude-desktop":
+      return { path: claudeDesktopConfigPath(home), section: "mcpServers", urlKeys: ["url"] };
+    case "codex":
+      return { path: join(home, ".codex", "config.toml"), toml: true };
+    default:
+      return null;
+  }
+}
+
+/** Inspects a single tool's Jynx MCP configuration without modifying any files. */
+export function inspectToolConfig(rawTool, home = homedir()) {
   const tool = normalizeTool(rawTool);
+  const spec = toolConfigDescriptor(tool, home);
+  if (!spec) throw new Error(`Unknown tool: ${rawTool}. Supported: ${SUPPORTED_TOOLS.join(", ")}`);
+  const installed = detectTools(home).includes(tool);
+
+  if (spec.toml) {
+    if (!existsSync(spec.path)) {
+      return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+    }
+    const raw = readFileSync(spec.path, "utf8");
+    const blockMatch = raw.match(/\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/);
+    if (!blockMatch) {
+      return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+    }
+    const block = blockMatch[0];
+    const urlMatch = block.match(/^\s*url\s*=\s*"([^"]+)"/m);
+    const bearerMatch = block.match(/Authorization\s*=\s*"Bearer\s+([^"]+)"/i);
+    const token = bearerMatch ? bearerMatch[1].trim() : "";
+    return {
+      tool,
+      installed,
+      configured: true,
+      auth: token ? "bearer" : "oauth",
+      url: urlMatch ? urlMatch[1] : null,
+      keyHint: maskSecret(token),
+      configPath: spec.path,
+    };
+  }
+
+  const read = tryReadJson(spec.path);
+  if (read.error) {
+    return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path, error: read.error };
+  }
+  const entry = read.data?.[spec.section]?.jynx;
+  if (!entry || typeof entry !== "object") {
+    return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+  }
+  const url = spec.urlKeys.map((k) => entry[k]).find((v) => typeof v === "string" && v.trim()) || null;
+  const token = extractBearerFromHeaders(entry.headers);
+  return {
+    tool,
+    installed,
+    configured: true,
+    auth: token ? "bearer" : "oauth",
+    url,
+    keyHint: maskSecret(token),
+    configPath: spec.path,
+  };
+}
+
+/** Applies configuration for a single tool inside `home`. Returns a summary object. */
+export function configureTool(
+  rawTool,
+  { url = DEFAULT_MCP_URL, key = "", home = homedir(), dryRun = false, uninstall = false, preserveExisting = false, hookSource } = {},
+) {
+  const tool = normalizeTool(rawTool);
+  if (!SUPPORTED_TOOLS.includes(tool)) {
+    throw new Error(`Unknown tool: ${rawTool}. Supported: ${SUPPORTED_TOOLS.join(", ")}`);
+  }
+  if (preserveExisting && !uninstall) {
+    const existing = inspectToolConfig(tool, home);
+    if (existing.configured && (existing.auth === "bearer" || !key)) {
+      return {
+        tool,
+        files: [existing.configPath],
+        action: "skipped",
+        reason: "already_configured",
+        auth: existing.auth,
+      };
+    }
+  }
   const mcpHeader = key ? { Authorization: `Bearer ${key}` } : null;
 
   switch (tool) {
@@ -505,6 +655,22 @@ export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home =
       }
       return { tool, files: [path], action: uninstall ? "removed" : "configured", auth: key ? "bearer" : "oauth" };
     }
+    case "cline":
+    case "roo": {
+      const path = tool === "cline" ? clineConfigPath(home) : rooConfigPath(home);
+      if (!dryRun) {
+        const doc = readJsonSafe(path);
+        doc.mcpServers = doc.mcpServers ?? {};
+        if (uninstall) delete doc.mcpServers.jynx;
+        else {
+          doc.mcpServers.jynx = mcpHeader
+            ? { type: "streamableHttp", url, headers: mcpHeader, disabled: false }
+            : { type: "streamableHttp", url, disabled: false };
+        }
+        writeJsonSafe(path, doc, 0o600);
+      }
+      return { tool, files: [path], action: uninstall ? "removed" : "configured", auth: key ? "bearer" : "oauth" };
+    }
     case "gemini": {
       const path = join(home, ".gemini", "settings.json");
       const jynxDir = join(home, ".jynx");
@@ -569,15 +735,33 @@ export function configureTool(rawTool, { url = DEFAULT_MCP_URL, key = "", home =
 }
 
 export function parseArgs(argv) {
-  const opts = { tools: null, url: DEFAULT_MCP_URL, key: "", dryRun: false, uninstall: false, skill: false, rules: false, sidecar: false, help: false };
+  const opts = {
+    command: "setup",
+    tools: null,
+    url: DEFAULT_MCP_URL,
+    key: "",
+    dryRun: false,
+    uninstall: false,
+    preserveExisting: false,
+    skill: false,
+    rules: false,
+    sidecar: false,
+    ping: false,
+    json: false,
+    help: false,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--help" || arg === "-h") opts.help = true;
+    if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
+    else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--uninstall") opts.uninstall = true;
+    else if (arg === "--preserve-existing") opts.preserveExisting = true;
     else if (arg === "--skill") opts.skill = true;
     else if (arg === "--rules" || arg === "--with-rules") opts.rules = true;
     else if (arg === "--sidecar") opts.sidecar = true;
+    else if (arg === "--ping") opts.ping = true;
+    else if (arg === "--json") opts.json = true;
     else if (arg.startsWith("--tools=")) opts.tools = arg.slice(8).split(",").filter(Boolean).map(normalizeTool);
     else if (arg === "--tools" && argv[i + 1]) opts.tools = argv[++i].split(",").filter(Boolean).map(normalizeTool);
     else if (arg.startsWith("--url=")) opts.url = arg.slice(6);
@@ -586,6 +770,221 @@ export function parseArgs(argv) {
     else if (arg === "--key" && argv[i + 1]) opts.key = argv[++i];
   }
   return opts;
+}
+
+/**
+ * Audits Jynx configuration, hooks, sidecars, skills, rules, Mac Companion,
+ * and optional live MCP connectivity without modifying any files.
+ */
+export async function diagnoseSetup({
+  home = homedir(),
+  ping = false,
+  fetchImpl = globalThis.fetch,
+  macAppPath = "/Applications/Jynx Mac.app",
+} = {}) {
+  const configPath = join(home, ".jynx", "config.json");
+  const cfgRead = tryReadJson(configPath);
+  const rawUrl = typeof cfgRead.data?.url === "string" ? cfgRead.data.url.trim() : "";
+  const rawKey = typeof cfgRead.data?.key === "string" ? cfgRead.data.key.trim() : "";
+  const config = {
+    path: configPath,
+    exists: cfgRead.exists,
+    url: rawUrl || null,
+    hasKey: Boolean(rawKey),
+    keyHint: maskSecret(rawKey),
+    hasE2ee: Boolean(typeof cfgRead.data?.e2eePublicKey === "string" && cfgRead.data.e2eePublicKey.trim()),
+    error: cfgRead.error,
+  };
+
+  const tools = SUPPORTED_TOOLS.map((tool) => inspectToolConfig(tool, home));
+
+  const claudeSettings = tryReadJson(join(home, ".claude", "settings.json")).data;
+  const claudeHooksInstalled = Boolean(
+    Array.isArray(claudeSettings?.hooks?.PermissionRequest) &&
+      claudeSettings.hooks.PermissionRequest.some((entry) =>
+        Array.isArray(entry?.hooks) && entry.hooks.some((h) => String(h?.command ?? "").includes(".jynx")),
+      ),
+  );
+  const cursorHooks = tryReadJson(join(home, ".cursor", "hooks.json")).data;
+  const cursorHooksInstalled = Boolean(
+    Array.isArray(cursorHooks?.hooks?.stop) &&
+      cursorHooks.hooks.stop.some((entry) => String(entry?.command ?? "").includes(".jynx")),
+  );
+  const geminiSettings = tryReadJson(join(home, ".gemini", "settings.json")).data;
+  const geminiHooksInstalled = Boolean(
+    Array.isArray(geminiSettings?.hooks?.Notification) &&
+      geminiSettings.hooks.Notification.some((entry) =>
+        Array.isArray(entry?.hooks) && entry.hooks.some((h) => String(h?.command ?? "").includes(".jynx")),
+      ),
+  );
+  const codexTomlPath = join(home, ".codex", "config.toml");
+  const codexHooksInstalled = existsSync(codexTomlPath) && readFileSync(codexTomlPath, "utf8").includes(".jynx/hook.mjs");
+
+  const agDir = join(home, ".gemini", "config");
+  const agSidecarDir = join(agDir, "sidecars", "jynx-voice-listener");
+  const agConfig = tryReadJson(join(agDir, "config.json")).data;
+  const agHooks = tryReadJson(join(agDir, "hooks.json")).data;
+  const antigravitySidecar = {
+    installed: existsSync(join(agSidecarDir, "listener.mjs")) && existsSync(join(agSidecarDir, "sidecar.json")),
+    enabled: agConfig?.sidecars?.["jynx-voice-listener"]?.enabled === true,
+    sessionTrackerEnabled: agHooks?.["jynx-session-tracker"]?.enabled === true,
+  };
+
+  const skillCandidates = [
+    join(home, ".agents", "skills", "jynx-setup", "SKILL.md"),
+    join(home, ".claude", "skills", "jynx-setup", "SKILL.md"),
+    join(home, ".gemini", "config", "skills", "jynx-setup", "SKILL.md"),
+    join(home, ".gemini", "skills", "jynx-setup", "SKILL.md"),
+    join(home, ".codex", "skills", "jynx-setup", "SKILL.md"),
+    join(home, ".cursor", "skills", "jynx-setup", "SKILL.md"),
+  ];
+  const skills = skillCandidates.filter((p) => existsSync(p));
+
+  const ruleCandidates = [
+    join(home, ".claude", "CLAUDE.md"),
+    join(home, ".codex", "AGENTS.md"),
+    join(home, ".gemini", "config", "AGENTS.md"),
+    join(home, ".gemini", "GEMINI.md"),
+    join(home, ".cursor", "rules", "jynx.mdc"),
+    join(home, "Documents", "Cline", "Rules", "jynx.md"),
+    join(home, ".roo", "rules", "jynx.md"),
+  ];
+  const voiceRules = ruleCandidates.filter((p) => existsSync(p) && readFileSync(p, "utf8").includes("BEGIN JYNX VOICE RULE"));
+
+  const macApp = { path: macAppPath, installed: existsSync(macAppPath) };
+
+  let pingResult = null;
+  if (ping) {
+    if (!rawUrl || !rawKey) {
+      pingResult = {
+        attempted: false,
+        ok: false,
+        error: "No bearer key in ~/.jynx/config.json (OAuth-only tools authenticate inside each client).",
+      };
+    } else {
+      const started = Date.now();
+      try {
+        const res = await fetchImpl(rawUrl, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${rawKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "presence", arguments: {} } }),
+          signal: AbortSignal.timeout(4_000),
+        });
+        const latencyMs = Date.now() - started;
+        if (!res.ok) {
+          pingResult = { attempted: true, ok: false, status: res.status, latencyMs, error: `MCP HTTP ${res.status}` };
+        } else {
+          const body = await res.json();
+          const sc = body?.result?.structuredContent ?? {};
+          const errMsg = body?.error?.message || (body?.result?.isError ? "MCP tool error" : null);
+          pingResult = {
+            attempted: true,
+            ok: !errMsg,
+            status: res.status,
+            latencyMs,
+            phoneConnected: Boolean(sc.phone_connected),
+            phoneLive: Boolean(sc.phone_live),
+            ...(errMsg ? { error: errMsg } : {}),
+          };
+        }
+      } catch (err) {
+        pingResult = {
+          attempted: true,
+          ok: false,
+          latencyMs: Date.now() - started,
+          error: err?.message || "MCP ping failed",
+        };
+      }
+    }
+  }
+
+  const recommendations = [];
+  const unconfigured = tools.filter((t) => t.installed && !t.configured).map((t) => t.tool);
+  if (unconfigured.length > 0) {
+    recommendations.push(`Configure detected but unlinked tools: npx getjynx --tools ${unconfigured.join(",")} --preserve-existing`);
+  }
+  const claudeTool = tools.find((t) => t.tool === "claude");
+  if (claudeTool?.installed && !claudeHooksInstalled) {
+    recommendations.push("Install Claude Code AirPods permission hooks: npx -y jynx-claude-code");
+  }
+  const agTool = tools.find((t) => t.tool === "antigravity");
+  if (agTool?.installed && (!antigravitySidecar.installed || !antigravitySidecar.enabled)) {
+    recommendations.push("Install/enable the Antigravity Voice Listener sidecar: npx getjynx --sidecar");
+  }
+  if (tools.some((t) => t.installed) && voiceRules.length === 0) {
+    recommendations.push("Add proactive Jynx voice rules: npx getjynx --with-rules");
+  }
+  if (platform() === "darwin" && !macApp.installed) {
+    recommendations.push("Install Jynx Mac Companion for keep-awake and session resume: curl -fsSL https://getjynx.app/install-mac.sh | sh");
+  }
+
+  return {
+    config,
+    tools,
+    hooks: {
+      claude: claudeHooksInstalled,
+      "grok-build": cursorHooksInstalled,
+      gemini: geminiHooksInstalled,
+      codex: codexHooksInstalled,
+    },
+    antigravitySidecar,
+    skills,
+    voiceRules,
+    macApp,
+    ping: pingResult,
+    recommendations,
+  };
+}
+
+/** Formats a `diagnoseSetup` report as clean, terminal-friendly text without em-dashes. */
+export function formatDoctorReport(report) {
+  const lines = ["Jynx Doctor", ""];
+  lines.push(
+    `Shared config (${report.config.path}): ${
+      report.config.exists
+        ? report.config.error
+          ? `invalid (${report.config.error})`
+          : `ok (url=${report.config.url || "unset"}, key=${report.config.keyHint || "none"}, e2ee=${report.config.hasE2ee ? "on" : "off"})`
+        : "not created (ok when using per-client OAuth 2.1)"
+    }`,
+  );
+  lines.push("");
+  lines.push("Detected & Supported Clients:");
+  for (const t of report.tools) {
+    if (!t.installed && !t.configured) continue;
+    const status = t.configured ? `configured (${t.auth}${t.keyHint ? `, ${t.keyHint}` : ""})` : "installed, not configured";
+    const errPart = t.error ? ` [error: ${t.error}]` : "";
+    lines.push(`  - ${t.tool}: ${status}${errPart} (${t.configPath})`);
+  }
+  if (report.tools.every((t) => !t.installed && !t.configured)) {
+    lines.push("  (none detected)");
+  }
+  lines.push("");
+  lines.push(
+    `Hooks: claude=${report.hooks.claude ? "on" : "off"}, grok-build=${report.hooks["grok-build"] ? "on" : "off"}, gemini=${report.hooks.gemini ? "on" : "off"}, codex=${report.hooks.codex ? "on" : "off"}`,
+  );
+  lines.push(
+    `Antigravity sidecar: installed=${report.antigravitySidecar.installed ? "yes" : "no"}, enabled=${report.antigravitySidecar.enabled ? "yes" : "no"}, session-tracker=${report.antigravitySidecar.sessionTrackerEnabled ? "yes" : "no"}`,
+  );
+  lines.push(`Skills installed: ${report.skills.length} | Voice rules installed: ${report.voiceRules.length}`);
+  lines.push(`Jynx Mac Companion: ${report.macApp.installed ? "installed" : "not installed"} (${report.macApp.path})`);
+  if (report.ping) {
+    if (!report.ping.attempted) {
+      lines.push(`Live MCP ping: skipped (${report.ping.error})`);
+    } else if (report.ping.ok) {
+      lines.push(
+        `Live MCP ping: ok (${report.ping.latencyMs}ms, phone_connected=${report.ping.phoneConnected}, phone_live=${report.ping.phoneLive})`,
+      );
+    } else {
+      lines.push(`Live MCP ping: failed (${report.ping.error})`);
+    }
+  }
+  if (report.recommendations.length > 0) {
+    lines.push("");
+    lines.push("Recommended Next Steps:");
+    for (const rec of report.recommendations) lines.push(`  * ${rec}`);
+  }
+  return lines.join("\n");
 }
 
 /** Writes ~/.jynx/config.json with strict 0600 permissions so Jynx Mac Companion & hooks pair cleanly. */
@@ -606,21 +1005,32 @@ async function main() {
     console.log(
       `getjynx: connect your coding agents to Jynx in one command\n\n` +
         `Usage:\n` +
-        `  npx getjynx [options]\n\n` +
+        `  npx getjynx [options]\n` +
+        `  npx getjynx doctor [--ping] [--json]\n\n` +
         `Options:\n` +
-        `  --tools <list>      Subset of: ${SUPPORTED_TOOLS.join(", ")} (default: auto-detect)\n` +
-        `  --url <mcp_url>     MCP endpoint (default: ${DEFAULT_MCP_URL})\n` +
-        `  --key <agent_key>   Optional bearer key (omit to use OAuth 2.1 pairing)\n` +
-        `  --skill             Install the jynx-setup Agent Skill across detected agents\n` +
-        `  --with-rules        Also add global "talk via Jynx when Live" rules to detected agents\n` +
-        `  --sidecar           Install/enable the Antigravity Jynx Voice Listener sidecar\n` +
-        `  --dry-run           Preview changes without writing files\n` +
-        `  --uninstall         Remove Jynx from selected tools\n`,
+        `  --tools <list>       Subset of: ${SUPPORTED_TOOLS.join(", ")} (default: auto-detect)\n` +
+        `  --url <mcp_url>      MCP endpoint (default: ${DEFAULT_MCP_URL})\n` +
+        `  --key <agent_key>    Optional bearer key (omit to use OAuth 2.1 pairing)\n` +
+        `  --preserve-existing  Skip tools that already have a configured Jynx entry\n` +
+        `  --skill              Install the jynx-setup Agent Skill across detected agents\n` +
+        `  --with-rules         Also add global "talk via Jynx when Live" rules to detected agents\n` +
+        `  --sidecar            Install/enable the Antigravity Jynx Voice Listener sidecar\n` +
+        `  --dry-run            Preview changes without writing files\n` +
+        `  --uninstall          Remove Jynx from selected tools\n` +
+        `  --ping               (doctor) Test live MCP presence and round-trip latency\n` +
+        `  --json               (doctor) Output machine-readable JSON diagnostics\n`,
     );
     return;
   }
 
-  if ((opts.skill || opts.sidecar) && !opts.tools && !opts.key) {
+  if (opts.command === "doctor") {
+    const report = await diagnoseSetup({ ping: opts.ping });
+    if (opts.json) console.log(JSON.stringify(report, null, 2));
+    else console.log(formatDoctorReport(report));
+    return;
+  }
+
+  if ((opts.skill || opts.sidecar || opts.rules) && !opts.tools && !opts.key && !opts.uninstall && !opts.preserveExisting) {
     if (opts.skill) {
       const skillRes = installSkill({ dryRun: opts.dryRun, uninstall: opts.uninstall });
       const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "install"}` : skillRes.action;
@@ -631,7 +1041,7 @@ async function main() {
       const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "configure"}` : ruleRes.action;
       for (const file of ruleRes.files) console.log(`  ok  rule: ${tag} (${file})`);
     }
-    if (opts.sidecar || existsSync(join(homedir(), ".gemini", "config"))) {
+    if (opts.sidecar || (opts.skill && existsSync(join(homedir(), ".gemini", "config")))) {
       const sidecarRes = installAntigravitySidecar({ dryRun: opts.dryRun, uninstall: opts.uninstall });
       const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "configure"}` : sidecarRes.action;
       console.log(`  ok  antigravity-sidecar: ${tag} (${sidecarRes.files.join(", ")})`);
@@ -651,10 +1061,20 @@ async function main() {
   } else {
     console.log(`Jynx setup (${opts.key ? "bearer key" : "OAuth 2.1"} -> ${opts.url})\n`);
     for (const tool of tools) {
-      const res = configureTool(tool, { url: opts.url, key: opts.key, dryRun: opts.dryRun, uninstall: opts.uninstall });
-      const verb = res.action === "configured" ? "configure" : "remove";
-      const tag = opts.dryRun ? `[dry-run] would ${verb}` : res.action;
-      console.log(`  ok  ${res.tool}: ${tag} (${res.files.join(", ")})`);
+      const res = configureTool(tool, {
+        url: opts.url,
+        key: opts.key,
+        dryRun: opts.dryRun,
+        uninstall: opts.uninstall,
+        preserveExisting: opts.preserveExisting,
+      });
+      if (res.action === "skipped") {
+        console.log(`  skip ${res.tool}: already configured (${res.auth}, preserved)`);
+      } else {
+        const verb = res.action === "configured" ? "configure" : "remove";
+        const tag = opts.dryRun ? `[dry-run] would ${verb}` : res.action;
+        console.log(`  ok  ${res.tool}: ${tag} (${res.files.join(", ")})`);
+      }
     }
   }
 

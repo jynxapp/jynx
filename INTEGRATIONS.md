@@ -20,7 +20,7 @@ Tools exposed (7): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, 
 | **Gemini CLI** | `npx -y getjynx --tools gemini` (`~/.gemini/settings.json`) | `Notification` + `AfterAgent` hooks, global rule in `~/.gemini/GEMINI.md` |
 | **OpenCode** | `npx -y getjynx --tools opencode` (`~/.config/opencode/opencode.json`) | Remote MCP server |
 | **Claude Desktop** | `npx -y getjynx --tools claude-desktop` (`claude_desktop_config.json`) | Personal preferences voice rule |
-| **Cline / Roo Code** | Standard remote HTTP MCP config pointing to `https://api.getjynx.app/mcp` | Works out of the box via OAuth 2.1 or bearer token |
+| **Cline / Roo Code** | `npx -y getjynx --tools cline,roo` (`cline_mcp_settings.json` / `mcp_settings.json`) | Streamable HTTP + OAuth 2.1 or bearer token, optional rules in `~/Documents/Cline/Rules/jynx.md` and `~/.roo/rules/jynx.md` |
 | **ChatGPT Connectors** | Remote MCP connector URL `https://api.getjynx.app/mcp` + 8-letter pairing code | Works for non-coding personal & research workflows |
 | **Claude Connectors (Web/Mobile)** | Remote MCP connector URL `https://api.getjynx.app/mcp` + 8-letter pairing code | Pair alongside Gmail, Calendar, Notion connectors |
 | **Any Custom MCP Client** | `https://api.getjynx.app/mcp` (Streamable HTTP + OAuth 2.1 + PKCE) | Machine-readable server card at `https://getjynx.app/.well-known/mcp/server-card.json` |
@@ -55,7 +55,7 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | Channel | URL / Command | Status |
 | :--- | :--- | :--- |
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
-| **Auto-Setup CLI (npm)** | `npx -y getjynx --skill --with-rules` (`https://www.npmjs.com/package/getjynx`) | Live (`1.2.1`) |
+| **Auto-Setup CLI (npm)** | `npx -y getjynx --skill --with-rules` & `npx -y getjynx doctor --ping` (`https://www.npmjs.com/package/getjynx`) | Live (`1.4.0`) |
 | **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.2.0`) |
 | **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |

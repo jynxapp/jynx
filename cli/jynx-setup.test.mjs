@@ -3,7 +3,24 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { configureTool, DEFAULT_MCP_URL, detectTools, installAntigravitySidecar, installSkill, installVoiceRules, normalizeTool, patchClaudeHooks, patchCodexToml, SUPPORTED_TOOLS, writeJynxConfig } from "./jynx-setup.mjs";
+import {
+  configureTool,
+  DEFAULT_MCP_URL,
+  detectTools,
+  diagnoseSetup,
+  formatDoctorReport,
+  inspectToolConfig,
+  installAntigravitySidecar,
+  installSkill,
+  installVoiceRules,
+  maskSecret,
+  normalizeTool,
+  parseArgs,
+  patchClaudeHooks,
+  patchCodexToml,
+  SUPPORTED_TOOLS,
+  writeJynxConfig,
+} from "./jynx-setup.mjs";
 import { buildVoicePrompt, extractConversationId, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
 import { deriveSessionName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
@@ -197,6 +214,151 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
     const cfg3 = JSON.parse(readFileSync(join(home, ".gemini", "config", "config.json"), "utf8"));
     assert.equal(cfg3.sidecars["jynx-voice-listener"], undefined);
     assert.equal(cfg3.sidecars.existing.projectId, "keep-id");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("cline and roo detection, configuration, voice rules, and uninstall work cleanly", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-cline-roo-"));
+  const vsUser =
+    process.platform === "darwin"
+      ? join(home, "Library", "Application Support", "Code", "User")
+      : process.platform === "win32"
+        ? join(home, "AppData", "Roaming", "Code", "User")
+        : join(home, ".config", "Code", "User");
+  try {
+    mkdirSync(join(vsUser, "globalStorage", "saoudrizwan.claude-dev"), { recursive: true });
+    mkdirSync(join(vsUser, "globalStorage", "rooveterinaryinc.roo-cline"), { recursive: true });
+    mkdirSync(join(home, "Documents", "Cline"), { recursive: true });
+    mkdirSync(join(home, ".roo"), { recursive: true });
+
+    assert.equal(normalizeTool("roo-code"), "roo");
+    assert.equal(normalizeTool("cline-vscode"), "cline");
+    const detected = detectTools(home);
+    assert.ok(detected.includes("cline"));
+    assert.ok(detected.includes("roo"));
+
+    const clineRes = configureTool("cline", { home, key: "agt_cline_secret_1234" });
+    assert.equal(clineRes.action, "configured");
+    const clineDoc = JSON.parse(readFileSync(clineRes.files[0], "utf8"));
+    assert.equal(clineDoc.mcpServers.jynx.type, "streamableHttp");
+    assert.equal(clineDoc.mcpServers.jynx.url, DEFAULT_MCP_URL);
+    assert.equal(clineDoc.mcpServers.jynx.headers.Authorization, "Bearer agt_cline_secret_1234");
+    assert.equal(clineDoc.mcpServers.jynx.disabled, false);
+
+    const rooRes = configureTool("roo", { home });
+    assert.equal(rooRes.action, "configured");
+    assert.equal(rooRes.auth, "oauth");
+    const rooDoc = JSON.parse(readFileSync(rooRes.files[0], "utf8"));
+    assert.equal(rooDoc.mcpServers.jynx.type, "streamableHttp");
+    assert.equal(rooDoc.mcpServers.jynx.headers, undefined);
+
+    const ruleRes = installVoiceRules({ home });
+    assert.ok(ruleRes.files.some((f) => f.endsWith("Documents/Cline/Rules/jynx.md") || f.endsWith("Documents\\Cline\\Rules\\jynx.md")));
+    assert.ok(ruleRes.files.some((f) => f.endsWith("/.roo/rules/jynx.md") || f.endsWith("\\.roo\\rules\\jynx.md")));
+
+    configureTool("cline", { home, uninstall: true });
+    configureTool("roo", { home, uninstall: true });
+    assert.equal(JSON.parse(readFileSync(clineRes.files[0], "utf8")).mcpServers.jynx, undefined);
+    assert.equal(JSON.parse(readFileSync(rooRes.files[0], "utf8")).mcpServers.jynx, undefined);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("preserveExisting skips tools with existing bearer keys while allowing new or OAuth upgrades", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-preserve-"));
+  try {
+    configureTool("grok-build", { home, key: "agt_existing_keep_9999" });
+    configureTool("windsurf", { home }); // OAuth
+
+    const skippedBearer = configureTool("grok-build", { home, key: "agt_new_override_1111", preserveExisting: true });
+    assert.equal(skippedBearer.action, "skipped");
+    assert.equal(skippedBearer.auth, "bearer");
+    assert.equal(
+      JSON.parse(readFileSync(join(home, ".cursor", "mcp.json"), "utf8")).mcpServers.jynx.headers.Authorization,
+      "Bearer agt_existing_keep_9999",
+    );
+
+    const skippedOauth = configureTool("windsurf", { home, preserveExisting: true });
+    assert.equal(skippedOauth.action, "skipped");
+    assert.equal(skippedOauth.auth, "oauth");
+
+    const upgradedOauth = configureTool("windsurf", { home, key: "agt_upgrade_2222", preserveExisting: true });
+    assert.equal(upgradedOauth.action, "configured");
+    assert.equal(upgradedOauth.auth, "bearer");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("diagnoseSetup audits tools, hooks, masked secrets, and live MCP ping", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-doctor-"));
+  const fakeHook = join(home, "source-hook.mjs");
+  writeFileSync(fakeHook, "// hook\n");
+  try {
+    assert.equal(maskSecret("agt_1234567890abcdef"), "agt_...cdef");
+    assert.equal(maskSecret("short"), "***");
+
+    const parsed = parseArgs(["doctor", "--ping", "--json", "--preserve-existing"]);
+    assert.equal(parsed.command, "doctor");
+    assert.equal(parsed.ping, true);
+    assert.equal(parsed.json, true);
+    assert.equal(parsed.preserveExisting, true);
+
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    mkdirSync(join(home, ".cursor"), { recursive: true });
+    configureTool("claude", { home, key: "agt_claude_secret_7788", hookSource: fakeHook });
+    configureTool("codex", { home, key: "agt_codex_secret_4455", hookSource: fakeHook });
+    installSkill({ home });
+    installVoiceRules({ home });
+
+    const fakeMacApp = join(home, "Jynx Mac.app");
+    mkdirSync(fakeMacApp, { recursive: true });
+
+    const claudeInspected = inspectToolConfig("claude", home);
+    assert.equal(claudeInspected.configured, true);
+    assert.equal(claudeInspected.auth, "bearer");
+    assert.equal(claudeInspected.keyHint, "agt_...7788");
+
+    const codexInspected = inspectToolConfig("codex", home);
+    assert.equal(codexInspected.configured, true);
+    assert.equal(codexInspected.auth, "bearer");
+    assert.equal(codexInspected.keyHint, "agt_...4455");
+
+    const report = await diagnoseSetup({
+      home,
+      ping: true,
+      macAppPath: fakeMacApp,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { structuredContent: { phone_connected: true, phone_live: true } },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+
+    assert.equal(report.config.hasKey, true);
+    assert.equal(report.hooks.claude, true);
+    assert.equal(report.hooks.codex, true);
+    assert.ok(report.skills.length >= 2);
+    assert.ok(report.voiceRules.length >= 2);
+    assert.equal(report.macApp.installed, true);
+    assert.equal(report.ping.ok, true);
+    assert.equal(report.ping.phoneConnected, true);
+    assert.equal(report.ping.phoneLive, true);
+    assert.ok(report.recommendations.some((r) => r.includes("grok-build")));
+
+    const text = formatDoctorReport(report);
+    assert.ok(text.includes("Jynx Doctor"));
+    assert.ok(!text.includes("agt_claude_secret_7788"));
+    assert.ok(!text.includes("agt_codex_secret_4455"));
+    assert.ok(!text.includes("\u2014"));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

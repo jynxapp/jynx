@@ -1,23 +1,26 @@
 # getjynx
 
-Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code Copilot, Gemini CLI, Antigravity, OpenCode, and Claude Desktop to [Jynx](https://getjynx.app) in one command.
+Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code Copilot, Cline, Roo Code, Gemini CLI, Antigravity, OpenCode, and Claude Desktop to [Jynx](https://getjynx.app) in one command.
 
 ## Usage
 
 ```bash
 npx getjynx
+npx getjynx doctor --ping
 ```
 
 By default, `getjynx` auto-detects installed coding agents on your machine and configures zero-key OAuth 2.1 pairing against `https://api.getjynx.app/mcp`.
 
 ### Options
 
-- `--tools <list>`: Configure specific clients (`claude,grok-build,codex,windsurf,vscode,gemini,antigravity,opencode,claude-desktop`)
+- `--tools <list>`: Configure specific clients (`claude,grok-build,codex,windsurf,vscode,cline,roo,gemini,antigravity,opencode,claude-desktop`)
 - `--key <agent_key>`: Optional bearer key (also installs voice permission/notification hooks and the Antigravity live voice listener where supported)
+- `--preserve-existing`: Skip tools that already have a configured Jynx entry (prevents overwriting per-agent bearer keys)
 - `--skill`: Install the `jynx-setup` Agent Skill across detected agents (`~/.agents/skills`, `~/.claude/skills`, `~/.gemini/config/skills`, `~/.codex/skills`, `~/.cursor/skills`)
 - `--with-rules`: Also add a global "talk via Jynx when Live" rule to detected agents
 - `--dry-run`: Preview changes without modifying any files
 - `--uninstall`: Cleanly remove Jynx configuration from selected tools
+- `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, and optional live MCP `presence` latency
 
 ### Live Voice Listeners & Session Continuity
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.

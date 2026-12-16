@@ -17,7 +17,17 @@ Connect every coding agent on the user's machine to **Jynx** (`https://api.getjy
 ## Prerequisites
 - The user has the **Jynx** iOS app installed (iOS 18+, no account required).
 - Node.js 20+ for `npx` setup commands.
-- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, voice session launcher, and webhook auto-fix).
+- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, Option+Space Push-to-Talk, voice session launcher, and webhook auto-fix).
+
+## Step 0: Quick Cold-Start Check (Ask Before Mutating)
+
+Before editing configs on a fresh machine, check what the user already has ready:
+
+1. Ask whether the user already has the **Jynx** iPhone app installed and open. If not, direct them to `https://getjynx.app/setup` to install the iOS app first (takes 10 seconds, zero account needed).
+2. Ask how they want to pair (if they did not already paste a key):
+   - **Fastest 1-step key pairing:** Open **Jynx -> Settings -> Agents -> +** on iPhone, copy the agent key (`agt_...` or `jynx_...`), and paste it here.
+   - **Zero-key OAuth 2.1 pairing:** No key needed in chat; each agent will prompt for a one-time 8-letter pairing code from the iPhone app.
+   - **Per-agent distinct voices (optional Pro):** The user can create separate agent entries in **Settings -> Agents -> +** and pair each tool with its own key so Claude Code, Codex, and Antigravity speak in distinct voices.
 
 ## Step 1: Audit Existing Setup (Never Clobber Existing Keys)
 
@@ -40,13 +50,14 @@ npx -y getjynx doctor --ping
 
 - **Zero-key OAuth 2.1 pairing (when no key was provided):**
   ```bash
-  npx -y getjynx --tools <comma-separated-missing-tools> --preserve-existing --skill --with-rules
+  npx -y getjynx --preserve-existing --skill --with-rules
   ```
+  Or limit to specific missing tools with `--tools <comma-separated-missing-tools>`.
   Supported tool names: `claude`, `grok-build` (alias `cursor`), `codex`, `windsurf`, `vscode`, `cline`, `roo`, `gemini`, `antigravity`, `opencode`, `claude-desktop`.
   Then guide the user to open each newly configured agent (for example `/mcp` in Claude Code) and enter the 8-letter one-time pairing code shown in the Jynx iPhone app (**Settings -> Agents -> +**).
 
 - **Per-agent distinct voices (optional Pro upgrade):**
-  If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--key <AGENT_KEY>`.
+  If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--tools <tool> --key <AGENT_KEY>`.
 
 ## Step 3: Install Hooks & Always-On Voice Listeners
 
@@ -61,10 +72,14 @@ This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `Permissio
 
 ## Step 4: Install & Pair Jynx Mac Companion (macOS 14+)
 
-If `/Applications/Jynx Mac.app` is not installed on macOS, offer the user two paths:
+If `/Applications/Jynx Mac.app` is not installed on macOS, offer the user three paths:
 
-1. **Guided auto-pair from iPhone (easiest):** Open **Jynx -> Settings -> Mac Companion -> Send to Mac** and AirDrop the one-line install + pairing command to the Mac.
-2. **Direct Terminal install:**
+1. **Homebrew Cask (recommended):**
+   ```bash
+   brew install --cask jynxapp/tap/jynx
+   ```
+2. **Guided auto-pair from iPhone:** Open **Jynx -> Settings -> Mac Companion -> Send to Mac** and AirDrop the one-line install + pairing command to the Mac.
+3. **Direct shell installer:**
    ```bash
    curl -fsSL https://getjynx.app/install-mac.sh | sh
    ```
@@ -75,7 +90,7 @@ After `Jynx Mac.app` opens in the menu bar, remind the user to click its menu ba
 
 Connecting MCP gives agents the tools, but adding a short global rule ensures every agent *proactively* checks `jynx.presence` and speaks through Jynx whenever the user is Live.
 
-Ask the user for confirmation, then append this exact idempotent block (replace if markers already exist) to each applicable global rules file on their machine:
+If `--with-rules` was already run in Step 2, verify the files were written. Otherwise, ask the user for confirmation and append this exact idempotent block (replace if markers already exist) to each applicable global rules file on their machine:
 
 - **Claude Code:** `~/.claude/CLAUDE.md`
 - **Codex CLI:** `~/.codex/AGENTS.md`
@@ -104,15 +119,23 @@ If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet
 
 Verify every piece actually works before finishing:
 
-1. Confirm `jynx` MCP tools (`tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`) are available in the active agent session.
-2. Ask the user to pop in their AirPods and tap **Go live** in the Jynx iPhone app.
-3. Call `jynx.presence` to verify the phone is connected and Live.
-4. Send a brief test greeting via `jynx.tell` (for example: `"Jynx is all set up and every agent is ready to talk to you."`) and ask the user to confirm they heard it clearly.
-5. Summarize which agents are connected, which global rules were added, and any manual OAuth pairing step left (such as restarting Claude Desktop or running `/mcp`).
+1. **Immediate CLI verification & spoken test (works even before restarting this agent):**
+   ```bash
+   npx -y getjynx doctor --ping
+   npx -y getjynx test
+   ```
+   Confirm the configured tools show up and the live MCP relay ping succeeds. When paired with a key, ask the user to pop in their AirPods and tap **Go live** on iPhone so `npx -y getjynx test` speaks a test greeting right away!
+2. **In-session voice check (if `jynx` MCP tools are already loaded in this session):**
+   - Ask the user to pop in their AirPods and tap **Go live** in the Jynx iPhone app.
+   - Call `jynx.presence` to verify the phone is connected and Live.
+   - Send a brief test greeting via `jynx.tell` (for example: `"Jynx is all set up and every agent is ready to talk to you."`) and ask the user to confirm they heard it clearly.
+3. **If `jynx` MCP tools are not yet visible in this session:**
+   - Do not fail or retry missing tool calls. Use `npx -y getjynx test` above to send the test greeting immediately, then tell the user to restart/reload this agent (or run `/mcp` in Claude Code) so the new `jynx` tools load natively in-session.
+4. Summarize which agents are connected, whether hooks/sidecar/Mac Companion were installed, which global rules were added, and any manual OAuth pairing or restart step left.
 
 ## Troubleshooting Quick Reference
-- **Agent does not see `jynx` tools:** Restart the agent/IDE after editing its MCP config so it reloads servers.
+- **Agent does not see `jynx` tools:** Restart the agent/IDE after editing its MCP config so it reloads servers, then verify with `npx -y getjynx doctor --ping`.
 - **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Test AirPods & Voice**, and confirm the agent is paired to the same inbox as the phone.
 - **Music sounds muddy in car or AirPods:** Enable **Auto-Stereo A2DP** in Jynx Settings (keeps Spotify/YouTube Music in stereo A2DP while Jynx waits).
 - **Mac went to sleep mid-task:** Confirm **Jynx Mac Companion** is running in the macOS menu bar with Smart Keep-Awake enabled.
-- **Full docs:** `https://getjynx.app/llms-full.txt` and `https://getjynx.app/support`.
+- **Guides & Docs:** Human setup guide at `https://getjynx.app/setup`, agent guide at `https://getjynx.app/setup.md`, full spec at `https://getjynx.app/llms-full.txt`, and support at `https://getjynx.app/support`.

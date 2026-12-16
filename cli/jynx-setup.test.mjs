@@ -18,6 +18,7 @@ import {
   parseArgs,
   patchClaudeHooks,
   patchCodexToml,
+  sendTestGreeting,
   SUPPORTED_TOOLS,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
@@ -420,6 +421,48 @@ test("session alias tracking, transcript fallback, and distinct title derivation
       deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", title: "Daily CEO Briefing Generation" }, "Jynx server"),
       "Daily CEO Briefing Generation",
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("sendTestGreeting sends presence + spoken tell via ~/.jynx/config.json or client fallback", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-test-hello-"));
+  try {
+    // Missing key returns a clear error without calling fetch
+    const missing = await sendTestGreeting({ home, fetchImpl: async () => { throw new Error("should not call"); } });
+    assert.equal(missing.ok, false);
+    assert.match(missing.error, /No bearer key found/);
+
+    // Works via ~/.jynx/config.json and sends presence + tell
+    writeJynxConfig({ url: "https://api.getjynx.app/mcp", key: "jynx_test_secret_1234", home });
+    const calls = [];
+    const mockFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, auth: init.headers.Authorization, tool: body.params.name, args: body.params.arguments });
+      if (body.params.name === "presence") {
+        return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { phone_connected: true, phone_live: true } } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { id: "msg_hello_1" } } }) };
+    };
+
+    const res = await sendTestGreeting({ home, message: "Hello Nick!", fetchImpl: mockFetch });
+    assert.equal(res.ok, true);
+    assert.equal(res.phoneConnected, true);
+    assert.equal(res.phoneLive, true);
+    assert.equal(res.spoken, "Hello Nick!");
+    assert.equal(res.messageId, "msg_hello_1");
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].tool, "presence");
+    assert.equal(calls[1].tool, "tell");
+    assert.equal(calls[1].args.spoken, "Hello Nick!");
+    assert.equal(calls[1].auth, "Bearer jynx_test_secret_1234");
+
+    // CLI argument parsing for `test`
+    const parsed = parseArgs(["test", "Hi from CLI", "--json"]);
+    assert.equal(parsed.command, "test");
+    assert.equal(parsed.message, "Hi from CLI");
+    assert.equal(parsed.json, true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

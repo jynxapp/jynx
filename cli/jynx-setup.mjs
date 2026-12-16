@@ -22,6 +22,7 @@
  * Usage:
  *   npx getjynx [--tools claude,grok-build,codex,...] [--url https://api.getjynx.app/mcp] [--key agt_...] [--preserve-existing] [--dry-run] [--uninstall]
  *   npx getjynx doctor [--ping] [--json]
+ *   npx getjynx test [--message "Hello from Jynx"] [--key agt_...] [--json]
  */
 
 import { randomUUID } from "node:crypto";
@@ -746,6 +747,7 @@ export function parseArgs(argv) {
     tools: null,
     url: DEFAULT_MCP_URL,
     key: "",
+    message: "",
     dryRun: false,
     uninstall: false,
     preserveExisting: false,
@@ -759,6 +761,7 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
+    else if (arg === "test" || arg === "hello") opts.command = "test";
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--uninstall") opts.uninstall = true;
@@ -774,6 +777,9 @@ export function parseArgs(argv) {
     else if (arg === "--url" && argv[i + 1]) opts.url = argv[++i];
     else if (arg.startsWith("--key=")) opts.key = arg.slice(6);
     else if (arg === "--key" && argv[i + 1]) opts.key = argv[++i];
+    else if (arg.startsWith("--message=")) opts.message = arg.slice(10);
+    else if ((arg === "--message" || arg === "-m") && argv[i + 1]) opts.message = argv[++i];
+    else if (opts.command === "test" && !arg.startsWith("-") && !opts.message) opts.message = arg;
   }
   return opts;
 }
@@ -1005,6 +1011,129 @@ export function writeJynxConfig({ url = DEFAULT_MCP_URL, key = "", home = homedi
   return configPath;
 }
 
+const DEFAULT_TEST_GREETING = "Jynx is all set up and ready to talk to you.";
+
+/**
+ * Resolves a bearer key + MCP URL from explicit flags, ~/.jynx/config.json, or
+ * a paired agent config, then checks presence and sends a brief spoken test greeting
+ * via MCP `tell` so users hear Jynx immediately even before restarting their IDE.
+ */
+export async function sendTestGreeting({
+  home = homedir(),
+  url = "",
+  key = "",
+  message = DEFAULT_TEST_GREETING,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const spoken = (message || DEFAULT_TEST_GREETING).trim() || DEFAULT_TEST_GREETING;
+  let targetUrl = (url || "").trim();
+  let targetKey = (key || "").trim();
+  let source = targetKey ? "flag" : "";
+
+  if (!targetKey) {
+    const cfg = tryReadJson(join(home, ".jynx", "config.json")).data;
+    if (typeof cfg?.key === "string" && cfg.key.trim()) {
+      targetKey = cfg.key.trim();
+      if (!targetUrl && typeof cfg?.url === "string" && cfg.url.trim()) targetUrl = cfg.url.trim();
+      source = "~/.jynx/config.json";
+    }
+  }
+  if (!targetKey) {
+    // Fallback: inspect common JSON MCP configs for an existing Jynx bearer token.
+    const candidates = [
+      { path: join(home, ".claude.json"), label: "~/.claude.json" },
+      { path: join(home, ".gemini", "config", "mcp_config.json"), label: "~/.gemini/config/mcp_config.json" },
+      { path: join(home, ".cursor", "mcp.json"), label: "~/.cursor/mcp.json" },
+    ];
+    for (const c of candidates) {
+      const data = tryReadJson(c.path).data;
+      const entry = data?.mcpServers?.jynx;
+      const auth = String(entry?.headers?.Authorization ?? entry?.headers?.authorization ?? "");
+      if (auth.startsWith("Bearer ") && auth.slice(7).trim()) {
+        targetKey = auth.slice(7).trim();
+        if (!targetUrl && typeof (entry?.url || entry?.serverUrl) === "string") {
+          targetUrl = String(entry.url || entry.serverUrl).trim();
+        }
+        source = c.label;
+        break;
+      }
+    }
+  }
+  if (!targetUrl) targetUrl = DEFAULT_MCP_URL;
+
+  if (!targetKey) {
+    return {
+      ok: false,
+      url: targetUrl,
+      spoken,
+      error: "No bearer key found in ~/.jynx/config.json or paired client configs. Pass --key <agent_key> or test inside an OAuth-paired agent after restarting it.",
+    };
+  }
+
+  const started = Date.now();
+  let phoneConnected = false;
+  let phoneLive = false;
+  try {
+    const presRes = await fetchImpl(targetUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${targetKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "presence", arguments: {} } }),
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!presRes.ok) {
+      return { ok: false, url: targetUrl, source, status: presRes.status, latencyMs: Date.now() - started, spoken, error: `MCP HTTP ${presRes.status}` };
+    }
+    const presBody = await presRes.json();
+    if (presBody?.error?.message) {
+      return { ok: false, url: targetUrl, source, latencyMs: Date.now() - started, spoken, error: presBody.error.message };
+    }
+    const psc = presBody?.result?.structuredContent ?? {};
+    phoneConnected = Boolean(psc.phone_connected);
+    phoneLive = Boolean(psc.phone_live);
+
+    const tellRes = await fetchImpl(targetUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${targetKey}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "tell", arguments: { spoken, session: "Jynx Setup" } },
+      }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    const latencyMs = Date.now() - started;
+    if (!tellRes.ok) {
+      return { ok: false, url: targetUrl, source, status: tellRes.status, latencyMs, phoneConnected, phoneLive, spoken, error: `MCP tell HTTP ${tellRes.status}` };
+    }
+    const tellBody = await tellRes.json();
+    const errMsg = tellBody?.error?.message || (tellBody?.result?.isError ? "MCP tell error" : null);
+    if (errMsg) {
+      return { ok: false, url: targetUrl, source, latencyMs, phoneConnected, phoneLive, spoken, error: errMsg };
+    }
+    const tsc = tellBody?.result?.structuredContent ?? {};
+    return {
+      ok: true,
+      url: targetUrl,
+      source,
+      latencyMs,
+      phoneConnected,
+      phoneLive,
+      spoken,
+      messageId: tsc.id ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: targetUrl,
+      source,
+      latencyMs: Date.now() - started,
+      spoken,
+      error: err?.message || "MCP voice test failed",
+    };
+  }
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -1012,7 +1141,8 @@ async function main() {
       `getjynx: connect your coding agents to Jynx in one command\n\n` +
         `Usage:\n` +
         `  npx getjynx [options]\n` +
-        `  npx getjynx doctor [--ping] [--json]\n\n` +
+        `  npx getjynx doctor [--ping] [--json]\n` +
+        `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n\n` +
         `Options:\n` +
         `  --tools <list>       Subset of: ${SUPPORTED_TOOLS.join(", ")} (default: auto-detect)\n` +
         `  --url <mcp_url>      MCP endpoint (default: ${DEFAULT_MCP_URL})\n` +
@@ -1024,7 +1154,8 @@ async function main() {
         `  --dry-run            Preview changes without writing files\n` +
         `  --uninstall          Remove Jynx from selected tools\n` +
         `  --ping               (doctor) Test live MCP presence and round-trip latency\n` +
-        `  --json               (doctor) Output machine-readable JSON diagnostics\n`,
+        `  --message <text>     (test) Custom spoken test greeting to send to your AirPods\n` +
+        `  --json               (doctor/test) Output machine-readable JSON\n`,
     );
     return;
   }
@@ -1033,6 +1164,28 @@ async function main() {
     const report = await diagnoseSetup({ ping: opts.ping });
     if (opts.json) console.log(JSON.stringify(report, null, 2));
     else console.log(formatDoctorReport(report));
+    return;
+  }
+
+  if (opts.command === "test") {
+    const result = await sendTestGreeting({
+      url: opts.url === DEFAULT_MCP_URL ? "" : opts.url,
+      key: opts.key,
+      message: opts.message || undefined,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(result, null, 2));
+    } else if (result.ok) {
+      if (result.phoneLive) {
+        console.log(`  ok  Jynx voice check spoken in your AirPods (${result.latencyMs}ms): "${result.spoken}"`);
+      } else {
+        console.log(`  ok  Jynx relay connected (${result.latencyMs}ms) and queued: "${result.spoken}"`);
+        console.log(`      Pop in your AirPods and tap Go live in the Jynx iPhone app to hear it.`);
+      }
+    } else {
+      console.error(`  err Jynx voice check failed: ${result.error}`);
+      process.exitCode = 1;
+    }
     return;
   }
 

@@ -7,7 +7,10 @@ Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code Copilot, 
 ```bash
 npx getjynx
 npx getjynx doctor --ping
+npx getjynx test
 ```
+
+Prefer a walkthrough? See the [Human Setup Guide](https://getjynx.app/setup) or point your AI agent at [`https://getjynx.app/setup.md`](https://getjynx.app/setup.md).
 
 By default, `getjynx` auto-detects installed coding agents on your machine and configures zero-key OAuth 2.1 pairing against `https://api.getjynx.app/mcp`.
 
@@ -21,6 +24,7 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 - `--dry-run`: Preview changes without modifying any files
 - `--uninstall`: Cleanly remove Jynx configuration from selected tools
 - `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, and optional live MCP `presence` latency
+- `test [--message <text>] [--key <agent_key>] [--json]`: Check live presence and send a brief spoken test greeting to your AirPods (works immediately, even before restarting your IDE)
 
 ### Live Voice Listeners & Session Continuity
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.

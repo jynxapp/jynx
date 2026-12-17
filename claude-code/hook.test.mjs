@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, ruleFor, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
+import { answerMeaning, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -353,6 +353,143 @@ test("end-to-end: Stop escalates rate-limit errors urgently and PreToolUse alert
     assert.equal(tells[1].level, "urgent");
     assert.equal(tells[1].needs_user, true);
     assert.match(tells[1].spoken, /usage or rate limit/);
+  } finally {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("redactSecrets scrubs API keys, tokens, URL credentials, and PEM blocks", () => {
+  const apiKey = "sk_live_" + "a1b2c3d4".repeat(3);
+  const ghToken = "ghp_" + "z9y8x7w6".repeat(5);
+  const awsKey = "AKIA" + "1234567890ABCDEF";
+  const slackToken = "xoxb-" + "1234567890-abcdef123456";
+  const googleKey = "AIza" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r";
+  const jynxToken = "ac_agent_" + "0123456789abcdef_" + "fedcba9876543210".repeat(4);
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890";
+  const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----";
+
+  const raw = [
+    `Authorization: Bearer ${apiKey}`,
+    `GH=${ghToken}`,
+    `AWS=${awsKey}`,
+    `SLACK=${slackToken}`,
+    `GOOGLE=${googleKey}`,
+    `JYNX=${jynxToken}`,
+    `JWT=${jwt}`,
+    `DB=postgres://appuser:supersecretpass@db.internal:5432/prod`,
+    `URL=https://example.com/hook?token=my_secret_query_val&ok=1`,
+    `STRIPE_WEBHOOK_SECRET="whsec_customvalue123"`,
+    pem,
+  ].join("\n");
+
+  const scrubbed = redactSecrets(raw);
+  for (const secret of [apiKey, ghToken, awsKey, slackToken, googleKey, jynxToken, jwt, "supersecretpass", "my_secret_query_val", "whsec_customvalue123", "MIIEowIBAAKCAQEAtest"]) {
+    assert.ok(!scrubbed.includes(secret), `expected secret to be redacted: ${secret}`);
+  }
+  assert.ok(scrubbed.includes("[REDACTED:API_KEY]"));
+  assert.ok(scrubbed.includes("[REDACTED:GITHUB_TOKEN]"));
+  assert.ok(scrubbed.includes("[REDACTED:AWS_KEY]"));
+  assert.ok(scrubbed.includes("[REDACTED:SLACK_TOKEN]"));
+  assert.ok(scrubbed.includes("[REDACTED:GOOGLE_KEY]"));
+  assert.ok(scrubbed.includes("[REDACTED:JYNX_TOKEN]"));
+  assert.ok(scrubbed.includes("[REDACTED:JWT]"));
+  assert.ok(scrubbed.includes("postgres://appuser:[REDACTED:PASSWORD]@db.internal:5432/prod"));
+  assert.ok(scrubbed.includes("?token=[REDACTED:QUERY_SECRET]&ok=1"));
+  assert.ok(scrubbed.includes('STRIPE_WEBHOOK_SECRET="[REDACTED:ENV_SECRET]"'));
+  assert.ok(scrubbed.includes("[REDACTED:PRIVATE_KEY]"));
+});
+
+test("describeRequest withholds sensitive-file diffs and sanitizeDiffText strips .env hunks", () => {
+  const apiKey = "sk-proj-" + "AbCdEfGh12345678".repeat(2);
+  const envReq = describeRequest("Edit", {
+    file_path: "/repo/.env.production",
+    old_string: "API_KEY=old",
+    new_string: `API_KEY=${apiKey}`,
+  }, "/repo");
+  assert.equal(envReq.context?.diff, undefined);
+  assert.equal(envReq.context?.file_path, "/repo/.env.production");
+  assert.match(envReq.text, /diff withheld for sensitive file/);
+  assert.ok(!envReq.text.includes(apiKey));
+
+  const bashReq = describeRequest("Bash", {
+    command: `curl -H "Authorization: Bearer ${apiKey}" https://api.example.com/v1?api_key=querysecret99`,
+  }, "/repo");
+  assert.ok(!bashReq.text.includes(apiKey));
+  assert.ok(!bashReq.text.includes("querysecret99"));
+  assert.ok(!bashReq.context.command.includes(apiKey));
+  assert.ok(bashReq.context.command.includes("[REDACTED:API_KEY]"));
+  assert.ok(bashReq.context.command.includes("[REDACTED:QUERY_SECRET]"));
+
+  const multiDiff = [
+    "diff --git a/.env b/.env",
+    "--- a/.env",
+    "+++ b/.env",
+    `+SECRET_TOKEN=topsecret123`,
+    "diff --git a/src/app.ts b/src/app.ts",
+    "--- a/src/app.ts",
+    "+++ b/src/app.ts",
+    `+const k = "${apiKey}";`,
+  ].join("\n");
+  const cleanDiff = sanitizeDiffText(multiDiff);
+  assert.ok(!cleanDiff.includes("topsecret123"));
+  assert.ok(!cleanDiff.includes(apiKey));
+  assert.match(cleanDiff, /\[diff withheld for sensitive file\]/);
+  assert.ok(cleanDiff.includes('const k = "[REDACTED:API_KEY]";'));
+});
+
+test("PermissionRequest redacts secrets in context.command and text even without E2EE", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-hook-redact-"));
+  const hookCopy = join(dir, "hook.mjs");
+  const configPath = join(dir, "config.json");
+  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+
+  const asks = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const rpc = JSON.parse(raw);
+      const toolName = rpc.params.name;
+      let structured = {};
+      if (toolName === "presence") {
+        structured = { phone_connected: true, phone_live: true, stopped: false };
+      } else if (toolName === "ask") {
+        asks.push(rpc.params.arguments);
+        structured = { id: "q_1", status: "answered", answer: "yes" };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [], structuredContent: structured, isError: false } }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeFileSync(configPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "test-key" }));
+
+  const fakeSecret = "ghp_" + "a1b2c3d4e5f6g7h8".repeat(2);
+  try {
+    const res = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [hookCopy, "PermissionRequest"], {
+        env: { ...process.env, JYNX_CONFIG: configPath, JYNX_IGNORE_IDLE: "1" },
+      });
+      let stdout = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout }));
+      child.stdin.end(
+        JSON.stringify({
+          session_id: "sess-redact",
+          cwd: "/tmp/my-app",
+          tool_name: "Bash",
+          tool_input: { command: `GITHUB_TOKEN=${fakeSecret} gh pr list` },
+        }),
+      );
+    });
+    assert.equal(res.status, 0);
+    assert.equal(asks.length, 1);
+    assert.ok(!asks[0].text.includes(fakeSecret));
+    assert.ok(!asks[0].context.command.includes(fakeSecret));
+    assert.ok(asks[0].context.command.includes("[REDACTED:GITHUB_TOKEN]"));
   } finally {
     server.close();
     rmSync(dir, { recursive: true, force: true });

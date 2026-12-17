@@ -60,8 +60,8 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | **Human Setup Guide** | `https://getjynx.app/setup` (also serves Markdown via `Accept: text/markdown`) | Live |
 | **Agent Setup Guide (Markdown)** | `https://getjynx.app/setup.md` (interactive setup prompt for any AI agent) | Live |
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
-| **Auto-Setup CLI (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx doctor --ping`, `npx -y getjynx test` (`https://www.npmjs.com/package/getjynx`) | Live (`1.4.3`) |
-| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.3.0`) |
+| **Auto-Setup CLI (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>` (`https://www.npmjs.com/package/getjynx`) | Live (`1.5.0`) |
+| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.4.0`) |
 | **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
 | **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |
@@ -102,3 +102,4 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 - **On-Device Conversational Intelligence:** Apple Intelligence Foundation Models with deterministic local fallbacks.
 - **Optional BYOK Cloud Voices (Pro, direct device-to-provider):** ElevenLabs, OpenAI TTS.
 - **Optional End-to-End Encryption (Pro):** `X25519 + HKDF-SHA256 + AES-256-GCM` between Mac and iPhone.
+- **Zero-Leak Secret Redaction (Default On):** Local hooks (`claude-code/hook.mjs` / `cli/hook.mjs`) and server webhook normalizers (`server/src/webhooks.ts`) scrub API keys, JWTs, bearer headers, private keys, and URL credentials (`[REDACTED:...]`), and withhold `context.diff` for `.env`, `.ssh`, `credentials`, and `secrets.*` files before payloads leave the machine or enter the inbox.

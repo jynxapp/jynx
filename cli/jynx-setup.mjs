@@ -27,9 +27,12 @@
 
 import { randomUUID } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, platform } from "node:os";
+import { homedir, hostname, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { encodeQrMatrix, renderQrUnicode } from "./qr.mjs";
+
+export { encodeQrMatrix, renderQrUnicode };
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MCP_URL = "https://api.getjynx.app/mcp";
@@ -491,8 +494,8 @@ function toolConfigDescriptor(tool, home) {
   }
 }
 
-/** Inspects a single tool's Jynx MCP configuration without modifying any files. */
-export function inspectToolConfig(rawTool, home = homedir()) {
+/** Internal reader returning raw token details for local profile snapshots (never log raw keys). */
+function readToolConfigRaw(rawTool, home = homedir()) {
   const tool = normalizeTool(rawTool);
   const spec = toolConfigDescriptor(tool, home);
   if (!spec) throw new Error(`Unknown tool: ${rawTool}. Supported: ${SUPPORTED_TOOLS.join(", ")}`);
@@ -500,12 +503,12 @@ export function inspectToolConfig(rawTool, home = homedir()) {
 
   if (spec.toml) {
     if (!existsSync(spec.path)) {
-      return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+      return { tool, installed, configured: false, auth: "none", url: null, key: "", configPath: spec.path };
     }
     const raw = readFileSync(spec.path, "utf8");
     const blockMatch = raw.match(/\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/);
     if (!blockMatch) {
-      return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+      return { tool, installed, configured: false, auth: "none", url: null, key: "", configPath: spec.path };
     }
     const block = blockMatch[0];
     const urlMatch = block.match(/^\s*url\s*=\s*"([^"]+)"/m);
@@ -517,18 +520,18 @@ export function inspectToolConfig(rawTool, home = homedir()) {
       configured: true,
       auth: token ? "bearer" : "oauth",
       url: urlMatch ? urlMatch[1] : null,
-      keyHint: maskSecret(token),
+      key: token,
       configPath: spec.path,
     };
   }
 
   const read = tryReadJson(spec.path);
   if (read.error) {
-    return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path, error: read.error };
+    return { tool, installed, configured: false, auth: "none", url: null, key: "", configPath: spec.path, error: read.error };
   }
   const entry = read.data?.[spec.section]?.jynx;
   if (!entry || typeof entry !== "object") {
-    return { tool, installed, configured: false, auth: "none", url: null, keyHint: null, configPath: spec.path };
+    return { tool, installed, configured: false, auth: "none", url: null, key: "", configPath: spec.path };
   }
   const url = spec.urlKeys.map((k) => entry[k]).find((v) => typeof v === "string" && v.trim()) || null;
   const token = extractBearerFromHeaders(entry.headers);
@@ -538,8 +541,23 @@ export function inspectToolConfig(rawTool, home = homedir()) {
     configured: true,
     auth: token ? "bearer" : "oauth",
     url,
-    keyHint: maskSecret(token),
+    key: token,
     configPath: spec.path,
+  };
+}
+
+/** Inspects a single tool's Jynx MCP configuration without modifying any files. */
+export function inspectToolConfig(rawTool, home = homedir()) {
+  const raw = readToolConfigRaw(rawTool, home);
+  return {
+    tool: raw.tool,
+    installed: raw.installed,
+    configured: raw.configured,
+    auth: raw.auth,
+    url: raw.url,
+    keyHint: maskSecret(raw.key),
+    configPath: raw.configPath,
+    ...(raw.error ? { error: raw.error } : {}),
   };
 }
 
@@ -744,10 +762,16 @@ export function configureTool(
 export function parseArgs(argv) {
   const opts = {
     command: "setup",
+    profileAction: "",
+    profileName: "",
+    pairCode: "",
+    name: "",
     tools: null,
     url: DEFAULT_MCP_URL,
     key: "",
     message: "",
+    timeoutSeconds: 180,
+    noTest: false,
     dryRun: false,
     uninstall: false,
     preserveExisting: false,
@@ -762,6 +786,10 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
     else if (arg === "test" || arg === "hello") opts.command = "test";
+    else if (arg === "profile" || arg === "profiles") {
+      opts.command = "profile";
+      if (arg === "profiles") opts.profileAction = "list";
+    } else if (arg === "pair") opts.command = "pair";
     else if (arg === "--help" || arg === "-h") opts.help = true;
     else if (arg === "--dry-run") opts.dryRun = true;
     else if (arg === "--uninstall") opts.uninstall = true;
@@ -770,6 +798,7 @@ export function parseArgs(argv) {
     else if (arg === "--rules" || arg === "--with-rules") opts.rules = true;
     else if (arg === "--sidecar") opts.sidecar = true;
     else if (arg === "--ping") opts.ping = true;
+    else if (arg === "--no-test") opts.noTest = true;
     else if (arg === "--json") opts.json = true;
     else if (arg.startsWith("--tools=")) opts.tools = arg.slice(8).split(",").filter(Boolean).map(normalizeTool);
     else if (arg === "--tools" && argv[i + 1]) opts.tools = argv[++i].split(",").filter(Boolean).map(normalizeTool);
@@ -777,10 +806,21 @@ export function parseArgs(argv) {
     else if (arg === "--url" && argv[i + 1]) opts.url = argv[++i];
     else if (arg.startsWith("--key=")) opts.key = arg.slice(6);
     else if (arg === "--key" && argv[i + 1]) opts.key = argv[++i];
+    else if (arg.startsWith("--code=")) opts.pairCode = arg.slice(7);
+    else if (arg === "--code" && argv[i + 1]) opts.pairCode = argv[++i];
+    else if (arg.startsWith("--name=")) opts.name = arg.slice(7);
+    else if (arg === "--name" && argv[i + 1]) opts.name = argv[++i];
+    else if (arg.startsWith("--timeout=")) opts.timeoutSeconds = Math.max(5, Number(arg.slice(10)) || 180);
+    else if (arg === "--timeout" && argv[i + 1]) opts.timeoutSeconds = Math.max(5, Number(argv[++i]) || 180);
     else if (arg.startsWith("--message=")) opts.message = arg.slice(10);
     else if ((arg === "--message" || arg === "-m") && argv[i + 1]) opts.message = argv[++i];
     else if (opts.command === "test" && !arg.startsWith("-") && !opts.message) opts.message = arg;
+    else if (opts.command === "profile" && !arg.startsWith("-")) {
+      if (!opts.profileAction) opts.profileAction = arg.toLowerCase();
+      else if (!opts.profileName) opts.profileName = arg;
+    } else if (opts.command === "pair" && !arg.startsWith("-") && !opts.pairCode) opts.pairCode = arg;
   }
+  if (opts.command === "profile" && !opts.profileAction) opts.profileAction = "list";
   return opts;
 }
 
@@ -864,6 +904,7 @@ export async function diagnoseSetup({
   const voiceRules = ruleCandidates.filter((p) => existsSync(p) && readFileSync(p, "utf8").includes("BEGIN JYNX VOICE RULE"));
 
   const macApp = { path: macAppPath, installed: existsSync(macAppPath) };
+  const profileSummary = listProfiles({ home });
 
   let pingResult = null;
   if (ping) {
@@ -943,6 +984,11 @@ export async function diagnoseSetup({
     skills,
     voiceRules,
     macApp,
+    profiles: {
+      active: profileSummary.active,
+      count: profileSummary.profiles.length,
+      names: profileSummary.profiles.map((p) => p.name),
+    },
     ping: pingResult,
     recommendations,
   };
@@ -980,6 +1026,11 @@ export function formatDoctorReport(report) {
   );
   lines.push(`Skills installed: ${report.skills.length} | Voice rules installed: ${report.voiceRules.length}`);
   lines.push(`Jynx Mac Companion: ${report.macApp.installed ? "installed" : "not installed"} (${report.macApp.path})`);
+  if (report.profiles && report.profiles.count > 0) {
+    lines.push(
+      `Profiles: active=${report.profiles.active || "none"} (${report.profiles.count} saved: ${report.profiles.names.join(", ")})`,
+    );
+  }
   if (report.ping) {
     if (!report.ping.attempted) {
       lines.push(`Live MCP ping: skipped (${report.ping.error})`);
@@ -1000,15 +1051,255 @@ export function formatDoctorReport(report) {
 }
 
 /** Writes ~/.jynx/config.json with strict 0600 permissions so Jynx Mac Companion & hooks pair cleanly. */
-export function writeJynxConfig({ url = DEFAULT_MCP_URL, key = "", home = homedir(), dryRun = false } = {}) {
+export function writeJynxConfig({ url = DEFAULT_MCP_URL, key = "", e2eePublicKey = "", home = homedir(), dryRun = false } = {}) {
   if (!key) return null;
   const jynxDir = join(home, ".jynx");
   const configPath = join(jynxDir, "config.json");
   if (!dryRun) {
     mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
-    writeJsonSafe(configPath, { url, key }, 0o600);
+    const existing = tryReadJson(configPath).data ?? {};
+    const next = { url, key };
+    const pub = e2eePublicKey || (typeof existing?.e2eePublicKey === "string" ? existing.e2eePublicKey.trim() : "");
+    if (pub) next.e2eePublicKey = pub;
+    writeJsonSafe(configPath, next, 0o600);
   }
   return configPath;
+}
+
+function profilesFilePath(home = homedir()) {
+  return join(home, ".jynx", "profiles.json");
+}
+
+function readProfilesStore(home = homedir()) {
+  const path = profilesFilePath(home);
+  const res = tryReadJson(path);
+  if (!res.exists || !res.data || typeof res.data !== "object") {
+    return { path, store: { version: 1, active: null, profiles: {} } };
+  }
+  const active = typeof res.data.active === "string" && res.data.active.trim() ? res.data.active.trim() : null;
+  const profiles = res.data.profiles && typeof res.data.profiles === "object" && !Array.isArray(res.data.profiles) ? res.data.profiles : {};
+  return { path, store: { version: 1, active, profiles } };
+}
+
+function writeProfilesStore(path, store) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeJsonSafe(path, store, 0o600);
+}
+
+/** Validates and normalizes a profile name (e.g. "work", "personal", "client-acme"). */
+export function normalizeProfileName(raw) {
+  const name = String(raw ?? "").trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9._-]{0,31}$/.test(name)) {
+    throw new Error(`Invalid profile name "${raw}". Use 1-32 lowercase letters, numbers, dots, hyphens, or underscores.`);
+  }
+  return name;
+}
+
+/** Snapshots the current ~/.jynx/config.json and configured per-tool keys into a named profile. */
+export function saveProfile(
+  rawName,
+  { home = homedir(), url = "", key = "", tools = null, dryRun = false } = {},
+) {
+  const name = normalizeProfileName(rawName);
+  const { path, store } = readProfilesStore(home);
+  const currentCfg = tryReadJson(join(home, ".jynx", "config.json")).data ?? {};
+
+  const resolvedUrl = (url || (typeof currentCfg.url === "string" ? currentCfg.url : "") || DEFAULT_MCP_URL).trim();
+  const resolvedKey = (key || (typeof currentCfg.key === "string" ? currentCfg.key : "")).trim();
+  const e2eePublicKey = typeof currentCfg.e2eePublicKey === "string" ? currentCfg.e2eePublicKey.trim() : "";
+
+  const toolMap = {};
+  const targetTools = Array.isArray(tools) && tools.length > 0 ? [...new Set(tools.map(normalizeTool))] : SUPPORTED_TOOLS;
+  for (const t of targetTools) {
+    if (key) {
+      if (Array.isArray(tools) && tools.length > 0 || detectTools(home).includes(t)) {
+        toolMap[t] = { url: resolvedUrl, key: resolvedKey, auth: "bearer" };
+      }
+      continue;
+    }
+    const raw = readToolConfigRaw(t, home);
+    if (raw.configured) {
+      toolMap[t] = {
+        url: raw.url || resolvedUrl,
+        key: raw.key || "",
+        auth: raw.auth,
+      };
+    }
+  }
+
+  if (!resolvedKey && Object.keys(toolMap).length === 0) {
+    throw new Error("Nothing to save: no ~/.jynx/config.json key or configured tools found. Pass --key <agent_key> or configure Jynx first.");
+  }
+
+  const record = {
+    updatedAt: new Date().toISOString(),
+    config: {
+      url: resolvedUrl,
+      key: resolvedKey,
+      ...(e2eePublicKey ? { e2eePublicKey } : {}),
+    },
+    tools: toolMap,
+  };
+
+  if (!dryRun) {
+    store.profiles[name] = record;
+    store.active = name;
+    writeProfilesStore(path, store);
+  }
+
+  return {
+    name,
+    active: name,
+    path,
+    dryRun,
+    url: resolvedUrl,
+    keyHint: maskSecret(resolvedKey),
+    hasE2ee: Boolean(e2eePublicKey),
+    toolCount: Object.keys(toolMap).length,
+    tools: Object.entries(toolMap).map(([tool, entry]) => ({
+      tool,
+      auth: entry.auth,
+      keyHint: maskSecret(entry.key),
+    })),
+  };
+}
+
+/** Switches ~/.jynx/config.json and all saved tools to the named profile, preserving distinct per-agent keys. */
+export function useProfile(rawName, { home = homedir(), dryRun = false, hookSource } = {}) {
+  const name = normalizeProfileName(rawName);
+  const { path, store } = readProfilesStore(home);
+  const profile = store.profiles[name];
+  if (!profile) {
+    const names = Object.keys(store.profiles);
+    const hint = names.length > 0 ? ` Available profiles: ${names.join(", ")}.` : " No profiles saved yet.";
+    throw new Error(`Unknown profile "${name}".${hint}`);
+  }
+
+  const cfg = profile.config ?? {};
+  const cfgUrl = String(cfg.url || DEFAULT_MCP_URL).trim();
+  const cfgKey = String(cfg.key || "").trim();
+  const cfgE2ee = typeof cfg.e2eePublicKey === "string" ? cfg.e2eePublicKey.trim() : "";
+
+  let configPath = null;
+  if (cfgKey) {
+    configPath = join(home, ".jynx", "config.json");
+    if (!dryRun) {
+      const next = { url: cfgUrl, key: cfgKey };
+      if (cfgE2ee) next.e2eePublicKey = cfgE2ee;
+      mkdirSync(dirname(configPath), { recursive: true, mode: 0o700 });
+      writeJsonSafe(configPath, next, 0o600);
+    }
+  }
+
+  const applied = [];
+  const savedTools = profile.tools && typeof profile.tools === "object" ? profile.tools : {};
+  for (const [tool, entry] of Object.entries(savedTools)) {
+    if (!SUPPORTED_TOOLS.includes(tool)) continue;
+    const entryUrl = String(entry?.url || cfgUrl || DEFAULT_MCP_URL).trim();
+    const entryKey = entry?.auth === "oauth" ? "" : String(entry?.key || "").trim();
+    const res = configureTool(tool, {
+      url: entryUrl,
+      key: entryKey,
+      home,
+      dryRun,
+      hookSource,
+    });
+    applied.push({
+      tool: res.tool,
+      auth: res.auth,
+      keyHint: maskSecret(entryKey),
+      files: res.files,
+    });
+  }
+
+  // Re-write ~/.jynx/config.json last so hooks/sidecar keep the profile's shared key and E2EE key even if a tool used a distinct per-agent key.
+  if (cfgKey && !dryRun) {
+    const next = { url: cfgUrl, key: cfgKey };
+    if (cfgE2ee) next.e2eePublicKey = cfgE2ee;
+    writeJsonSafe(configPath, next, 0o600);
+  }
+
+  if (!dryRun) {
+    store.active = name;
+    writeProfilesStore(path, store);
+  }
+
+  return {
+    name,
+    active: name,
+    dryRun,
+    configPath,
+    keyHint: maskSecret(cfgKey),
+    hasE2ee: Boolean(cfgE2ee),
+    applied,
+  };
+}
+
+/** Lists saved profiles with masked key hints (never exposes raw secrets). */
+export function listProfiles({ home = homedir() } = {}) {
+  const { path, store } = readProfilesStore(home);
+  const profiles = Object.entries(store.profiles)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, rec]) => {
+      const cfg = rec?.config ?? {};
+      const toolsObj = rec?.tools && typeof rec.tools === "object" ? rec.tools : {};
+      return {
+        name,
+        active: store.active === name,
+        updatedAt: rec?.updatedAt || null,
+        url: cfg.url || DEFAULT_MCP_URL,
+        keyHint: maskSecret(cfg.key),
+        hasE2ee: Boolean(typeof cfg.e2eePublicKey === "string" && cfg.e2eePublicKey.trim()),
+        toolCount: Object.keys(toolsObj).length,
+        tools: Object.entries(toolsObj).map(([tool, entry]) => ({
+          tool,
+          auth: entry?.auth || (entry?.key ? "bearer" : "oauth"),
+          keyHint: maskSecret(entry?.key),
+        })),
+      };
+    });
+  return { path, active: store.active, profiles };
+}
+
+/** Removes a saved profile cleanly from ~/.jynx/profiles.json. */
+export function deleteProfile(rawName, { home = homedir(), dryRun = false } = {}) {
+  const name = normalizeProfileName(rawName);
+  const { path, store } = readProfilesStore(home);
+  if (!store.profiles[name]) {
+    throw new Error(`Unknown profile "${name}".`);
+  }
+  if (!dryRun) {
+    delete store.profiles[name];
+    if (store.active === name) store.active = null;
+    writeProfilesStore(path, store);
+  }
+  return {
+    deleted: true,
+    name,
+    dryRun,
+    remaining: Object.keys(store.profiles).filter((n) => !dryRun || n !== name),
+  };
+}
+
+/** Formats saved profiles as clean terminal output without secrets or em-dashes. */
+export function formatProfileList(list) {
+  const lines = ["Jynx Profiles", ""];
+  if (!list.profiles.length) {
+    lines.push("No saved profiles yet.");
+    lines.push("Run `npx getjynx profile save work` to snapshot your current keys and tool setup.");
+    return lines.join("\n");
+  }
+  for (const p of list.profiles) {
+    const marker = p.active ? "*" : " ";
+    const keyPart = p.keyHint ? `key=${p.keyHint}` : "oauth";
+    const e2eePart = p.hasE2ee ? ", e2ee=on" : "";
+    lines.push(`${marker} ${p.name} (${keyPart}${e2eePart}, ${p.toolCount} tools)`);
+    if (p.tools.length > 0) {
+      const summary = p.tools.map((t) => `${t.tool}:${t.auth}${t.keyHint ? `(${t.keyHint})` : ""}`).join(", ");
+      lines.push(`    tools: ${summary}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 const DEFAULT_TEST_GREETING = "Jynx is all set up and ready to talk to you.";
@@ -1134,6 +1425,126 @@ export async function sendTestGreeting({
   }
 }
 
+function defaultMachineLabel() {
+  const host = String(hostname() || "Mac").replace(/\.local$/i, "").trim();
+  return (host || "Mac Terminal").slice(0, 40);
+}
+
+function apiOriginFromMcpUrl(url) {
+  return new URL(url || DEFAULT_MCP_URL).origin;
+}
+
+/** Exchanges an 8-letter Jynx pairing code directly for a scoped agent key. */
+export async function pairWithCode({
+  code,
+  url = DEFAULT_MCP_URL,
+  name = defaultMachineLabel(),
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const cleaned = String(code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (cleaned.length !== 8) {
+    return { ok: false, error: "Enter the 8-letter pairing code from Jynx iOS (Settings -> Agents -> + -> Pair by code)." };
+  }
+  const origin = apiOriginFromMcpUrl(url);
+  try {
+    const res = await fetchImpl(`${origin}/v1/pair/redeem`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: cleaned, name }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !body?.agent_token) {
+      return { ok: false, status: res.status, error: body?.message || body?.error || `Pairing HTTP ${res.status}` };
+    }
+    return {
+      ok: true,
+      agentToken: String(body.agent_token),
+      mcpUrl: String(body.mcp_url || `${origin}/mcp`),
+      agentName: String(body.agent_name || name),
+    };
+  } catch (err) {
+    return { ok: false, error: err?.message || "Pairing request failed" };
+  }
+}
+
+/**
+ * Starts a QR terminal pairing session, renders a Unicode QR code, and polls until approved on iPhone.
+ */
+export async function pairWithQr({
+  url = DEFAULT_MCP_URL,
+  name = defaultMachineLabel(),
+  timeoutMs = 180_000,
+  pollIntervalMs = 2_000,
+  fetchImpl = globalThis.fetch,
+  sleepImpl = (ms) => new Promise((r) => setTimeout(r, ms)),
+  onSession,
+} = {}) {
+  const origin = apiOriginFromMcpUrl(url);
+  let startBody;
+  try {
+    const startRes = await fetchImpl(`${origin}/v1/pair/sessions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    startBody = await startRes.json().catch(() => ({}));
+    if (!startRes.ok || !startBody?.session_id || !startBody?.poll_token || !startBody?.approve_url) {
+      return {
+        ok: false,
+        status: startRes.status,
+        error: startBody?.message || startBody?.error || `Failed to start pairing session (HTTP ${startRes.status})`,
+      };
+    }
+  } catch (err) {
+    return { ok: false, error: err?.message || "Failed to start pairing session" };
+  }
+
+  const sessionId = String(startBody.session_id);
+  const pollToken = String(startBody.poll_token);
+  const approveUrl = String(startBody.approve_url);
+  const expiresAt = Number(startBody.expires_at || Date.now() + timeoutMs);
+  const qr = renderQrUnicode(approveUrl);
+
+  if (typeof onSession === "function") {
+    onSession({ sessionId, approveUrl, qr, expiresAt, label: String(startBody.label || name) });
+  }
+
+  const deadline = Math.min(Date.now() + timeoutMs, expiresAt);
+  while (Date.now() < deadline) {
+    try {
+      const pollRes = await fetchImpl(`${origin}/v1/pair/sessions/${sessionId}`, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${pollToken}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (pollRes.status === 404 || pollRes.status === 401) {
+        return { ok: false, status: pollRes.status, approveUrl, qr, error: "Pairing session expired or was cancelled." };
+      }
+      if (pollRes.ok) {
+        const pollBody = await pollRes.json().catch(() => ({}));
+        if (pollBody?.status === "approved" && pollBody?.agent_token) {
+          return {
+            ok: true,
+            agentToken: String(pollBody.agent_token),
+            mcpUrl: String(pollBody.mcp_url || `${origin}/mcp`),
+            agentName: String(pollBody.agent_name || name),
+            approveUrl,
+            qr,
+          };
+        }
+      }
+    } catch {
+      // Transient network hiccup; keep polling until deadline.
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) break;
+    await sleepImpl(Math.min(pollIntervalMs, left));
+  }
+  return { ok: false, approveUrl, qr, error: "Timed out waiting for iPhone approval. Run `npx getjynx pair` to try again." };
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -1141,8 +1552,10 @@ async function main() {
       `getjynx: connect your coding agents to Jynx in one command\n\n` +
         `Usage:\n` +
         `  npx getjynx [options]\n` +
+        `  npx getjynx pair [CODE] [--name <label>] [--tools <list>] [--preserve-existing] [--skill] [--with-rules] [--no-test]\n` +
         `  npx getjynx doctor [--ping] [--json]\n` +
-        `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n\n` +
+        `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n` +
+        `  npx getjynx profile <list|save|use|delete> [name] [options]\n\n` +
         `Options:\n` +
         `  --tools <list>       Subset of: ${SUPPORTED_TOOLS.join(", ")} (default: auto-detect)\n` +
         `  --url <mcp_url>      MCP endpoint (default: ${DEFAULT_MCP_URL})\n` +
@@ -1164,6 +1577,131 @@ async function main() {
     const report = await diagnoseSetup({ ping: opts.ping });
     if (opts.json) console.log(JSON.stringify(report, null, 2));
     else console.log(formatDoctorReport(report));
+    return;
+  }
+
+  if (opts.command === "profile") {
+    const action = opts.profileAction;
+    if (action === "list" || action === "ls") {
+      const list = listProfiles();
+      if (opts.json) console.log(JSON.stringify(list, null, 2));
+      else console.log(formatProfileList(list));
+      return;
+    }
+    if (action === "save") {
+      if (!opts.profileName) throw new Error("Usage: npx getjynx profile save <name>");
+      const res = saveProfile(opts.profileName, {
+        url: opts.url === DEFAULT_MCP_URL ? "" : opts.url,
+        key: opts.key,
+        tools: opts.tools,
+        dryRun: opts.dryRun,
+      });
+      if (opts.json) console.log(JSON.stringify(res, null, 2));
+      else {
+        const tag = opts.dryRun ? "[dry-run] would save" : "saved";
+        console.log(`  ok  profile "${res.name}": ${tag} (${res.toolCount} tools, key=${res.keyHint || "oauth"})`);
+      }
+      return;
+    }
+    if (action === "use" || action === "switch") {
+      if (!opts.profileName) throw new Error("Usage: npx getjynx profile use <name>");
+      const res = useProfile(opts.profileName, { dryRun: opts.dryRun });
+      if (opts.json) console.log(JSON.stringify(res, null, 2));
+      else {
+        const tag = opts.dryRun ? "[dry-run] would activate" : "activated";
+        console.log(`  ok  profile "${res.name}": ${tag} (${res.applied.length} tools updated, key=${res.keyHint || "oauth"})`);
+      }
+      return;
+    }
+    if (action === "delete" || action === "rm" || action === "remove") {
+      if (!opts.profileName) throw new Error("Usage: npx getjynx profile delete <name>");
+      const res = deleteProfile(opts.profileName, { dryRun: opts.dryRun });
+      if (opts.json) console.log(JSON.stringify(res, null, 2));
+      else {
+        const tag = opts.dryRun ? "[dry-run] would delete" : "deleted";
+        console.log(`  ok  profile "${res.name}": ${tag}`);
+      }
+      return;
+    }
+    throw new Error(`Unknown profile action "${action}". Use: list, save <name>, use <name>, or delete <name>.`);
+  }
+
+  if (opts.command === "pair") {
+    const label = opts.name || defaultMachineLabel();
+    const pairResult = opts.pairCode
+      ? await pairWithCode({ code: opts.pairCode, url: opts.url, name: label })
+      : await pairWithQr({
+          url: opts.url,
+          name: label,
+          timeoutMs: opts.timeoutSeconds * 1000,
+          onSession: ({ approveUrl, qr }) => {
+            if (opts.json) return;
+            console.log(`Scan this QR code with your iPhone camera to pair "${label}" with Jynx:\n`);
+            console.log(qr);
+            console.log(`\nOr open: ${approveUrl}`);
+            console.log(`Then enter your 8-letter code from Jynx iOS (Settings -> Agents -> + -> Pair by code).`);
+            console.log(`Waiting for approval...`);
+          },
+        });
+
+    if (!pairResult.ok) {
+      if (opts.json) console.log(JSON.stringify(pairResult, null, 2));
+      else console.error(`  err Jynx pairing failed: ${pairResult.error}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    const cfgPath = writeJynxConfig({ url: pairResult.mcpUrl, key: pairResult.agentToken, dryRun: opts.dryRun });
+    const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();
+    const configuredTools = [];
+    for (const tool of tools) {
+      const res = configureTool(tool, {
+        url: pairResult.mcpUrl,
+        key: pairResult.agentToken,
+        dryRun: opts.dryRun,
+        preserveExisting: opts.preserveExisting,
+      });
+      configuredTools.push(res);
+    }
+    if (opts.skill) installSkill({ dryRun: opts.dryRun });
+    if (opts.rules) installVoiceRules({ dryRun: opts.dryRun });
+
+    const greeting =
+      !opts.noTest && !opts.dryRun
+        ? await sendTestGreeting({
+            url: pairResult.mcpUrl,
+            key: pairResult.agentToken,
+            message: "Jynx is paired from your terminal and ready to talk.",
+          })
+        : null;
+
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            agentName: pairResult.agentName,
+            mcpUrl: pairResult.mcpUrl,
+            keyHint: maskSecret(pairResult.agentToken),
+            configPath: cfgPath,
+            tools: configuredTools,
+            greeting,
+          },
+          null,
+          2,
+        ),
+      );
+    } else {
+      console.log(`\n  ok  Paired "${pairResult.agentName}" (${maskSecret(pairResult.agentToken)})`);
+      if (cfgPath) console.log(`  ok  jynx: ${opts.dryRun ? "[dry-run] would write" : "saved"} (${cfgPath})`);
+      for (const res of configuredTools) {
+        if (res.action === "skipped") console.log(`  skip ${res.tool}: already configured (${res.auth}, preserved)`);
+        else console.log(`  ok  ${res.tool}: ${opts.dryRun ? "[dry-run] would configure" : res.action} (${res.files.join(", ")})`);
+      }
+      if (greeting?.ok) {
+        console.log(`  ok  Voice check ${greeting.phoneLive ? "spoken in AirPods" : "queued on iPhone"} (${greeting.latencyMs}ms).`);
+      }
+    }
     return;
   }
 

@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "description": "Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code, Cline, Roo Code, Gemini CLI, OpenCode, and Antigravity to Jynx in one command",
   "type": "module",
   "license": "MIT",
@@ -16,6 +16,7 @@
   },
   "files": [
     "jynx-setup.mjs",
+    "qr.mjs",
     "jynx-antigravity-sidecar.mjs",
     "jynx-antigravity-hook.mjs",
     "hook.mjs",

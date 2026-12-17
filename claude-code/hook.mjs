@@ -26,9 +26,38 @@ const ANSWER_SECONDS = 90;
 /** How long a finished session keeps listening for something said to it. */
 const LISTEN_SECONDS = 560;
 
-/** Paths that should never be silently auto-approved by voice. */
+/** Paths that should never be silently auto-approved or have diffs sent to the cloud. */
 const SENSITIVE_PATH =
   /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
+
+const SECRET_PATTERNS = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED:PRIVATE_KEY]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
+  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:SLACK_TOKEN]"],
+  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:GOOGLE_KEY]"],
+  [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b|\bjynx_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:JYNX_TOKEN]"],
+  [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
+  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^:\s/@]+):(?!\[REDACTED:)([^@\s/]+)@/gi, "$1:[REDACTED:PASSWORD]@"],
+  [/([?&](?:access_token|api_key|apikey|auth|client_secret|key|password|secret|sig|signature|token)=)(?!\[REDACTED:)([^&\s"']+)/gi, "$1[REDACTED:QUERY_SECRET]"],
+  [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
+  [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
+  [
+    /(\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_KEY|WEBHOOK_SECRET|SIGNING_KEY)[A-Z0-9_]*\s*[=:]\s*["']?)(?!\[REDACTED:)([^\s"'`]{6,})/g,
+    "$1[REDACTED:ENV_SECRET]",
+  ],
+];
+
+/** Scrubs API keys, tokens, private keys, and credentials before anything leaves the machine. */
+export function redactSecrets(value) {
+  let out = String(value ?? "");
+  if (!out || process.env.JYNX_REDACT_SECRETS === "0") return out;
+  for (const [pattern, replacement] of SECRET_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
 
 /** Shell chaining, redirection, or inline-code execution that should not be auto-allowed by prefix. */
 const COMPLEX_SHELL = /&&|\|\||[;|`<>]|\$\(|^\s*(?:[A-Z_]+=\S+\s+)*(?:(?:ba|z)?sh|node|python3?|ruby|perl)\s+-[ce]\b/i;
@@ -186,44 +215,63 @@ export function describeRequest(toolName, input = {}, cwd) {
   if (toolName === "Bash") {
     const said = typeof input.description === "string" ? input.description.trim() : "";
     wants = said ? `run a command: ${said.replace(/\.$/, "")}` : "run a command";
-    detail = String(input.command ?? "");
+    detail = redactSecrets(String(input.command ?? ""));
     if (detail.trim()) context = { command: detail.slice(0, 2000), language: "bash" };
   } else if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
     wants = file ? `change the file ${file}` : "change a file";
-    detail = String(input.file_path ?? "");
-    const diff =
-      toolName === "Edit" && (input.old_string !== undefined || input.new_string !== undefined)
-        ? buildEditDiff(detail, input.old_string, input.new_string)
+    const filePath = String(input.file_path ?? "");
+    const sensitive = SENSITIVE_PATH.test(filePath);
+    detail = sensitive ? `${filePath} (diff withheld for sensitive file)` : filePath;
+    const rawDiff = sensitive
+      ? undefined
+      : toolName === "Edit" && (input.old_string !== undefined || input.new_string !== undefined)
+        ? buildEditDiff(filePath, input.old_string, input.new_string)
         : toolName === "Write" && typeof input.content === "string"
-          ? buildEditDiff(detail, "", input.content)
+          ? buildEditDiff(filePath, "", input.content)
           : undefined;
+    const diff = rawDiff ? redactSecrets(rawDiff) : undefined;
     context = {
-      ...(detail ? { file_path: detail.slice(0, 400) } : {}),
+      ...(filePath ? { file_path: filePath.slice(0, 400) } : {}),
       ...(diff ? { diff } : {}),
     };
   } else if (toolName === "WebFetch" || toolName === "WebSearch") {
     wants = toolName === "WebFetch" ? "open a web page" : "search the web";
-    detail = String(input.url ?? input.query ?? "");
+    detail = redactSecrets(String(input.url ?? input.query ?? ""));
   } else if (toolName.startsWith("mcp__")) {
     const [, server, tool] = toolName.split("__");
     wants = `use ${(tool ?? "a tool").replace(/[-_]+/g, " ")} from ${(server ?? "a connector").replace(/[-_]+/g, " ")}`;
-    detail = JSON.stringify(input).slice(0, 1500);
+    detail = redactSecrets(JSON.stringify(input)).slice(0, 1500);
   } else {
     wants = `use ${toolName}`;
-    detail = JSON.stringify(input).slice(0, 1500);
+    detail = redactSecrets(JSON.stringify(input)).slice(0, 1500);
   }
   return {
-    spoken: `Can I ${wants}?`.slice(0, 600),
-    text: `Claude Code wants to ${wants} in ${project}.\n\n${detail}`.slice(0, 4000),
+    spoken: redactSecrets(`Can I ${wants}?`).slice(0, 600),
+    text: redactSecrets(`Claude Code wants to ${wants} in ${project}.\n\n${detail}`).slice(0, 4000),
     ...(context && Object.keys(context).length > 0 ? { context } : {}),
   };
 }
 
-/** Optional short git diff snippet for Stop summaries so the user can glance at what changed. */
+/** Optional short git diff snippet for Stop summaries, with sensitive files withheld and secrets scrubbed. */
+export function sanitizeDiffText(rawDiff) {
+  const raw = String(rawDiff ?? "").trim();
+  if (!raw) return "";
+  const sections = raw.split(/(?=^diff --git )/m);
+  const kept = sections.map((section) => {
+    const header = section.match(/^diff --git a\/([^\s]+) b\/([^\s]+)/);
+    if (header && (SENSITIVE_PATH.test(header[1]) || SENSITIVE_PATH.test(header[2]))) {
+      return `diff --git a/${header[1]} b/${header[2]}\n[diff withheld for sensitive file]\n`;
+    }
+    return section;
+  });
+  return redactSecrets(kept.join("")).trim();
+}
+
 function gitDiffContext(cwd) {
   if (!cwd) return undefined;
   try {
-    const diff = execFileSync("git", ["-C", cwd, "diff", "--no-color", "-U2"], { encoding: "utf8", timeout: 700 }).trim();
+    const raw = execFileSync("git", ["-C", cwd, "diff", "--no-color", "-U2"], { encoding: "utf8", timeout: 700 }).trim();
+    const diff = sanitizeDiffText(raw);
     if (!diff) return undefined;
     return { diff: diff.slice(0, 8000) };
   } catch {
@@ -419,15 +467,26 @@ function stateKey(sessionId, session) {
 async function call(name, args, timeoutMs = 35_000, sessionId = "") {
   const { url, key, e2eePublicKey } = config();
   let wireArgs = args;
-  if (e2eePublicKey && (name === "ask" || name === "tell") && args) {
+  if ((name === "ask" || name === "tell") && args) {
     wireArgs = { ...args };
-    if (typeof wireArgs.spoken === "string") {
-      const sealed = encryptForPhone(wireArgs.spoken, e2eePublicKey);
-      if (sealed.length <= 600) wireArgs.spoken = sealed;
+    if (typeof wireArgs.spoken === "string") wireArgs.spoken = redactSecrets(wireArgs.spoken).slice(0, 600);
+    if (typeof wireArgs.text === "string") wireArgs.text = redactSecrets(wireArgs.text).slice(0, 4000);
+    if (wireArgs.context && typeof wireArgs.context === "object") {
+      const ctx = { ...wireArgs.context };
+      if (typeof ctx.diff === "string") ctx.diff = redactSecrets(ctx.diff).slice(0, 12_000);
+      if (typeof ctx.command === "string") ctx.command = redactSecrets(ctx.command).slice(0, 2_000);
+      if (typeof ctx.file_path === "string") ctx.file_path = redactSecrets(ctx.file_path).slice(0, 400);
+      wireArgs.context = ctx;
     }
-    if (typeof wireArgs.text === "string") {
-      const sealed = encryptForPhone(wireArgs.text, e2eePublicKey);
-      if (sealed.length <= 4000) wireArgs.text = sealed;
+    if (e2eePublicKey) {
+      if (typeof wireArgs.spoken === "string") {
+        const sealed = encryptForPhone(wireArgs.spoken, e2eePublicKey);
+        if (sealed.length <= 600) wireArgs.spoken = sealed;
+      }
+      if (typeof wireArgs.text === "string") {
+        const sealed = encryptForPhone(wireArgs.text, e2eePublicKey);
+        if (sealed.length <= 4000) wireArgs.text = sealed;
+      }
     }
   }
   const response = await fetch(url, {

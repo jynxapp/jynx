@@ -6,8 +6,11 @@ Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code Copilot, 
 
 ```bash
 npx getjynx
+npx getjynx pair
 npx getjynx doctor --ping
 npx getjynx test
+npx getjynx profile save work
+npx getjynx profile use personal
 ```
 
 Prefer a walkthrough? See the [Human Setup Guide](https://getjynx.app/setup) or point your AI agent at [`https://getjynx.app/setup.md`](https://getjynx.app/setup.md).
@@ -23,8 +26,10 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 - `--with-rules`: Also add a global "talk via Jynx when Live" rule to detected agents
 - `--dry-run`: Preview changes without modifying any files
 - `--uninstall`: Cleanly remove Jynx configuration from selected tools
-- `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, and optional live MCP `presence` latency
+- `pair [CODE] [--name <label>] [--tools <list>] [--preserve-existing] [--skill] [--with-rules] [--no-test]`: Scan a terminal QR code from your iPhone camera (or pass your 8-letter Jynx pairing code directly) to mint a scoped agent key, configure all detected tools, and run an AirPods voice test
+- `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, saved profiles, and optional live MCP `presence` latency
 - `test [--message <text>] [--key <agent_key>] [--json]`: Check live presence and send a brief spoken test greeting to your AirPods (works immediately, even before restarting your IDE)
+- `profile <list|save|use|delete> [name] [--dry-run] [--json]`: Snapshot and switch named Work/Personal profiles in `~/.jynx/profiles.json` while preserving distinct per-agent Pro keys and E2EE config
 
 ### Live Voice Listeners & Session Continuity
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.

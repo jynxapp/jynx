@@ -6,20 +6,30 @@ import { test } from "node:test";
 import {
   configureTool,
   DEFAULT_MCP_URL,
+  deleteProfile,
   detectTools,
   diagnoseSetup,
+  encodeQrMatrix,
   formatDoctorReport,
+  formatProfileList,
   inspectToolConfig,
   installAntigravitySidecar,
   installSkill,
   installVoiceRules,
+  listProfiles,
   maskSecret,
+  normalizeProfileName,
   normalizeTool,
+  pairWithCode,
+  pairWithQr,
   parseArgs,
   patchClaudeHooks,
   patchCodexToml,
+  renderQrUnicode,
+  saveProfile,
   sendTestGreeting,
   SUPPORTED_TOOLS,
+  useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
 import { buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
@@ -466,4 +476,213 @@ test("sendTestGreeting sends presence + spoken tell via ~/.jynx/config.json or c
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("multi-profile save, list, use, delete, and doctor visibility preserve distinct per-agent keys", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-profiles-"));
+  const fakeHook = join(home, "src-hook.mjs");
+  writeFileSync(fakeHook, "// hook\n");
+  try {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(home, ".codex"), { recursive: true });
+    mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+
+    // Configure Work setup with distinct per-agent keys + E2EE key
+    const workSharedKey = "agt_work_shared_1111";
+    const workClaudeKey = "agt_work_claude_2222";
+    const workCodexKey = "agt_work_codex_3333";
+    writeJynxConfig({ url: DEFAULT_MCP_URL, key: workSharedKey, e2eePublicKey: "WORK_PUBKEY_BASE64", home });
+    configureTool("claude", { home, key: workClaudeKey, hookSource: fakeHook });
+    configureTool("codex", { home, key: workCodexKey, hookSource: fakeHook });
+    configureTool("opencode", { home, key: "" }); // OAuth mode
+    // Restore shared work key + E2EE in ~/.jynx/config.json before snapshotting
+    writeJynxConfig({ url: DEFAULT_MCP_URL, key: workSharedKey, e2eePublicKey: "WORK_PUBKEY_BASE64", home });
+
+    const savedWork = saveProfile("Work", { home });
+    assert.equal(savedWork.name, "work");
+    assert.equal(savedWork.active, "work");
+    assert.equal(savedWork.hasE2ee, true);
+    assert.equal(savedWork.toolCount, 3);
+    assert.equal(savedWork.keyHint, maskSecret(workSharedKey));
+
+    // Configure Personal setup with different keys
+    const personalSharedKey = "agt_pers_shared_9999";
+    const personalClaudeKey = "agt_pers_claude_8888";
+    const personalCodexKey = "agt_pers_codex_7777";
+    configureTool("claude", { home, key: personalClaudeKey, hookSource: fakeHook });
+    configureTool("codex", { home, key: personalCodexKey, hookSource: fakeHook });
+    writeJynxConfig({ url: DEFAULT_MCP_URL, key: personalSharedKey, home });
+    // Clear E2EE for personal profile
+    writeFileSync(join(home, ".jynx", "config.json"), JSON.stringify({ url: DEFAULT_MCP_URL, key: personalSharedKey }));
+
+    const savedPersonal = saveProfile("personal", { home });
+    assert.equal(savedPersonal.name, "personal");
+    assert.equal(savedPersonal.hasE2ee, false);
+
+    // List profiles masks every secret
+    const listed = listProfiles({ home });
+    assert.equal(listed.active, "personal");
+    assert.equal(listed.profiles.length, 2);
+    const formatted = formatProfileList(listed);
+    assert.match(formatted, /\* personal/);
+    assert.match(formatted, /  work/);
+    for (const rawSecret of [workSharedKey, workClaudeKey, workCodexKey, personalSharedKey, personalClaudeKey, personalCodexKey]) {
+      assert.ok(!formatted.includes(rawSecret), `must not leak secret ${rawSecret}`);
+    }
+
+    // Dry-run switch to work does not mutate files
+    const dryRes = useProfile("work", { home, dryRun: true, hookSource: fakeHook });
+    assert.equal(dryRes.dryRun, true);
+    assert.equal(inspectToolConfig("claude", home).keyHint, maskSecret(personalClaudeKey));
+
+    // Switch back to work and verify every tool & ~/.jynx/config.json restored cleanly
+    const usedWork = useProfile("work", { home, hookSource: fakeHook });
+    assert.equal(usedWork.active, "work");
+    assert.equal(usedWork.applied.length, 3);
+    assert.equal(inspectToolConfig("claude", home).keyHint, maskSecret(workClaudeKey));
+    assert.equal(inspectToolConfig("codex", home).keyHint, maskSecret(workCodexKey));
+    assert.equal(inspectToolConfig("opencode", home).auth, "oauth");
+    const restoredCfg = JSON.parse(readFileSync(join(home, ".jynx", "config.json"), "utf8"));
+    assert.equal(restoredCfg.key, workSharedKey);
+    assert.equal(restoredCfg.e2eePublicKey, "WORK_PUBKEY_BASE64");
+
+    // Doctor surfaces active profile
+    const report = await diagnoseSetup({ home, macAppPath: join(home, "NoMac.app") });
+    assert.equal(report.profiles.active, "work");
+    assert.equal(report.profiles.count, 2);
+    assert.match(formatDoctorReport(report), /Profiles: active=work \(2 saved: personal, work\)/);
+
+    // Delete personal profile and reject invalid profile names
+    const delRes = deleteProfile("personal", { home });
+    assert.equal(delRes.deleted, true);
+    assert.deepEqual(delRes.remaining, ["work"]);
+    assert.throws(() => normalizeProfileName("bad name!"), /Invalid profile name/);
+    assert.throws(() => useProfile("missing", { home }), /Unknown profile/);
+
+    // CLI argument parsing
+    assert.deepEqual(
+      { command: parseArgs(["profiles"]).command, action: parseArgs(["profiles"]).profileAction },
+      { command: "profile", action: "list" },
+    );
+    const saveArgs = parseArgs(["profile", "save", "work", "--dry-run", "--json"]);
+    assert.equal(saveArgs.command, "profile");
+    assert.equal(saveArgs.profileAction, "save");
+    assert.equal(saveArgs.profileName, "work");
+    assert.equal(saveArgs.dryRun, true);
+    assert.equal(saveArgs.json, true);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("QR encoder generates valid finder/timing/dark modules and compact Unicode terminal art", () => {
+  const url = "https://api.getjynx.app/pair/ps_0123456789abcdef";
+  const m = encodeQrMatrix(url);
+  // 48 bytes fits Version 3 (29x29)
+  assert.equal(m.length, 29);
+  assert.equal(m[0].length, 29);
+  // Top-left 7x7 finder outer border and 3x3 core
+  assert.equal(m[0][0], 1);
+  assert.equal(m[0][6], 1);
+  assert.equal(m[1][1], 0);
+  assert.equal(m[3][3], 1);
+  // Top-right and bottom-left finders
+  assert.equal(m[0][28], 1);
+  assert.equal(m[28][0], 1);
+  // Fixed dark module at (4*version + 9, 8) = (21, 8)
+  assert.equal(m[21][8], 1);
+  // Timing pattern alternates on row 6
+  assert.equal(m[6][8], 1);
+  assert.equal(m[6][9], 0);
+
+  const ascii = renderQrUnicode(url);
+  const lines = ascii.split("\n");
+  assert.ok(lines.length >= 16 && lines.length <= 20);
+  assert.match(ascii, /[\u2588\u2580\u2584 ]/);
+  assert.throws(() => encodeQrMatrix("x".repeat(120)), /QR payload too long/);
+});
+
+test("pairWithCode and pairWithQr exchange pairing sessions cleanly and parse pair CLI flags", async () => {
+  const calls = [];
+  const fakeAgentKey = "agt_" + "0123456789abcdef_" + "a1b2c3d4".repeat(4);
+
+  // 1. Direct 8-letter code redemption
+  const codeRes = await pairWithCode({
+    code: "ab cd-2345",
+    url: "https://api.getjynx.app/mcp",
+    name: "Nick MacBook",
+    fetchImpl: async (url, init) => {
+      calls.push({ url, method: init.method, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true, agent_token: fakeAgentKey, mcp_url: "https://api.getjynx.app/mcp", agent_name: "Nick MacBook" }),
+      };
+    },
+  });
+  assert.equal(codeRes.ok, true);
+  assert.equal(codeRes.agentToken, fakeAgentKey);
+  assert.equal(calls[0].url, "https://api.getjynx.app/v1/pair/redeem");
+  assert.equal(calls[0].body.code, "ABCD2345");
+
+  // Rejects invalid code length locally without calling network
+  const badCode = await pairWithCode({ code: "123", fetchImpl: async () => { throw new Error("should not call"); } });
+  assert.equal(badCode.ok, false);
+  assert.match(badCode.error, /8-letter/);
+
+  // 2. QR pairing session -> pending -> approved
+  let pollCount = 0;
+  let seenSession = null;
+  const qrRes = await pairWithQr({
+    url: "https://api.getjynx.app/mcp",
+    name: "Studio Mac",
+    pollIntervalMs: 1,
+    sleepImpl: async () => {},
+    onSession: (s) => {
+      seenSession = s;
+    },
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/v1/pair/sessions") && init.method === "POST") {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            session_id: "ps_0123456789abcdef",
+            poll_token: "pt_secret_poll_tok",
+            approve_url: "https://api.getjynx.app/pair/ps_0123456789abcdef",
+            expires_at: Date.now() + 60_000,
+            label: "Studio Mac",
+          }),
+        };
+      }
+      assert.equal(init.headers.Authorization, "Bearer pt_secret_poll_tok");
+      pollCount++;
+      if (pollCount === 1) {
+        return { ok: true, status: 200, json: async () => ({ status: "pending", expires_at: Date.now() + 60_000 }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          status: "approved",
+          agent_token: fakeAgentKey,
+          mcp_url: "https://api.getjynx.app/mcp",
+          agent_name: "Studio Mac",
+        }),
+      };
+    },
+  });
+  assert.equal(qrRes.ok, true);
+  assert.equal(qrRes.agentToken, fakeAgentKey);
+  assert.equal(pollCount, 2);
+  assert.equal(seenSession?.approveUrl, "https://api.getjynx.app/pair/ps_0123456789abcdef");
+  assert.ok(seenSession?.qr.includes("\u2588"));
+
+  // 3. CLI arg parsing for `pair`
+  const parsed = parseArgs(["pair", "ABCD2345", "--name", "Work Mac", "--no-test", "--json"]);
+  assert.equal(parsed.command, "pair");
+  assert.equal(parsed.pairCode, "ABCD2345");
+  assert.equal(parsed.name, "Work Mac");
+  assert.equal(parsed.noTest, true);
+  assert.equal(parsed.json, true);
 });

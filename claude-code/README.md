@@ -30,11 +30,11 @@ npx jynx-claude-code --remove
 | The request is hard to undo (a delete, a force push, a deploy, `sudo`, sending a message) | It is asked as a serious question: only "yes, do it" approves, never a nod, and "don't ask again" does not apply. |
 | You send Claude Code a prompt | Jynx shows the project as working on the opening words of what you asked. |
 | You say "Jynx, stop (project)" | Every tool that session tries is refused and it is told to stop, within about fifteen seconds. It ends when you say "Jynx, carry on", speak to it, or type a new prompt, and by itself after an hour. |
-| Claude Code finishes | You hear the opening sentence or two of its last message, if you are live. Say "Jynx, read me the details" for all of it. |
-| You say "Jynx, tell (project) to also fix the tests" | For ten minutes after it finishes, that becomes its next instruction and it carries on. "Jynx, tell it to..." speaks to whichever spoke last. |
+| Claude Code finishes | You hear a clean, speech-scrubbed summary of its last message with matching chime tone, if you are live. Say "tell me more" right away (no wake word needed) for the deeper spoken rundown. |
+| You say "Jynx, tell (project) to also fix the tests" | For ten minutes after it finishes, that becomes its next instruction and it carries on. "Jynx, also fix the tests" speaks to whichever session spoke last. |
 | Claude Code needs you at the screen | You hear that, if you are live. |
 | You touched the keyboard or mouse in the last 20 seconds (Mac) | Nothing is spoken: you are at the screen, so the dialog and the reply are in front of you. |
 
-Apart from what you said "don't ask again" to, it never approves anything by itself. An error, a timeout or an unclear answer all leave the decision to the dialog on screen, and a rule in your settings that denies a tool still denies it.
+Apart from what you said "don't ask again" to, it never approves anything by itself. API keys, tokens, JWTs, private keys, and `.env` / `.ssh` / `secrets.*` diffs are automatically redacted before leaving your Mac. An error, a timeout or an unclear answer all leave the decision to the dialog on screen, and a rule in your settings that denies a tool still denies it.
 
 Each Claude Code window is its own session, named after its project's folder (or the name you gave it with `/rename`), so two windows are told apart by ear.

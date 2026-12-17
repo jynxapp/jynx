@@ -1303,7 +1303,7 @@ export function formatProfileList(list) {
   return lines.join("\n");
 }
 
-const DEFAULT_TEST_GREETING = "Jynx is all set up and ready to talk to you.";
+const DEFAULT_TEST_GREETING = "You're paired and ready to go! Say sounds good anytime if you want to test talking back.";
 
 /**
  * Resolves a bearer key + MCP URL from explicit flags, ~/.jynx/config.json, or
@@ -1390,7 +1390,17 @@ export async function sendTestGreeting({
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "tell", arguments: { spoken, session: "Jynx Setup" } },
+        params: {
+          name: "tell",
+          arguments: {
+            spoken,
+            session: "Jynx Setup",
+            tone: "celebrate",
+            skip_intro: true,
+            expect_reply: true,
+            listen_seconds: 8,
+          },
+        },
       }),
       signal: AbortSignal.timeout(8_000),
     });

@@ -358,13 +358,9 @@ export function ruleFor(toolName, input = {}) {
   return `Bash:${words.slice(0, 2).join(" ")}`;
 }
 
-/**
- * What to say when Claude Code finishes: the opening of its last message, a
- * sentence or two. Never only "I've finished".
- */
-export function summaryLine(markdown) {
-  // Headings, code, UUIDs, commit SHAs, raw branch slugs, and long ticket/PR numbers are for the screen, not the ear.
-  const text = plainText(String(markdown ?? "").replace(/```[\s\S]*?```/g, " ").replace(/^#+\s.*$/gm, " "))
+/** Strips code blocks, UUIDs, commit SHAs, raw branch slugs, URLs, and long ticket/PR numbers for clean speech. */
+export function scrubForSpeech(markdown) {
+  return plainText(String(markdown ?? "").replace(/```[\s\S]*?```/g, " ").replace(/^#+\s.*$/gm, " "))
     .replace(/\(code\)/g, " ")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
     .replace(/\(\s*(?:origin\/[A-Za-z0-9._/-]+|version\s+[0-9a-f-]{6,}|[0-9a-f]{6,40}|[1-5]\d\d)\s*\)/gi, "")
@@ -382,6 +378,14 @@ export function summaryLine(markdown) {
     .replace(/\s+([.,!?;:])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * What to say when Claude Code finishes: the opening of its last message, a
+ * sentence or two. Never only "I've finished".
+ */
+export function summaryLine(markdown) {
+  const text = scrubForSpeech(markdown);
   if (!text) return "I\u2019ve finished.";
   const sentences = text.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) ?? [text];
   let line = "";
@@ -766,6 +770,71 @@ async function guard(event) {
   );
 }
 
+/** Extracts concise domain/tool/filename terms to boost on-device speech recognition. */
+export function extractVoiceTerms(toolName, toolInput = {}, context = null) {
+  const found = [];
+  const add = (raw) => {
+    const clean = String(raw ?? "").trim();
+    if (!clean || clean.length < 2 || clean.length > 36) return;
+    if (!found.some((x) => x.toLowerCase() === clean.toLowerCase())) found.push(clean);
+  };
+  if (typeof toolInput?.file_path === "string" && toolInput.file_path) {
+    add(basename(toolInput.file_path));
+  }
+  if (typeof toolInput?.command === "string" && toolInput.command) {
+    const first = toolInput.command.trim().split(/\s+/)[0];
+    if (first && /^[A-Za-z][A-Za-z0-9._-]{1,24}$/.test(first)) add(first);
+  }
+  if (context?.file_path) add(basename(context.file_path));
+  if (toolName && !["Bash", "Edit", "Write", "Read"].includes(toolName)) {
+    add(toolName.replace(/^mcp__[^_]+__/, "").replace(/_/g, " "));
+  }
+  return found.slice(0, 8);
+}
+
+/** Builds rich schema v9 voice control fields for automatic PermissionRequest hooks. */
+export function buildPermissionVoiceFields(toolName, toolInput = {}, risky = false, rule = null, context = null) {
+  const terms = extractVoiceTerms(toolName, toolInput, context);
+  const fields = {
+    tone: risky ? "heads_up" : "question",
+    acks: {
+      yes: risky ? "Got it, running that now." : "On it, allowing that.",
+      no: "Okay, blocking that.",
+      default: "Passing that along.",
+    },
+    choice_aliases: {
+      yes: ["allow", "go ahead", "run it", "approve", "do it", "always allow"],
+      no: ["deny", "block", "skip", "stop", "hold off", "cancel"],
+    },
+    reprompt: risky ? "Say yes, do it to allow, or no to block." : "Say yes to allow, or no to block.",
+  };
+  if (!risky && rule !== null) fields.recommend = "yes";
+  if (terms.length > 0) fields.terms = terms;
+  return fields;
+}
+
+/** Builds rich schema v9 voice fields for automatic Stop completion hooks. */
+export function buildStopVoiceFields(lastMessage, project, usageAlert = null) {
+  const spoken = usageAlert ? usageAlert.spoken : summaryLine(lastMessage);
+  const plain = plainText(lastMessage);
+  let tone = "celebrate";
+  if (usageAlert) tone = "blocked";
+  else if (/\b(fail(?:ed|ure)?|error|broken|blocked|stuck|couldn't|could not)\b/i.test(spoken)) tone = "heads_up";
+
+  let spoken_details;
+  if (!usageAlert && plain.length > spoken.length + 60) {
+    const cleaned = scrubForSpeech(plain).slice(0, 420).trim();
+    if (cleaned.length > spoken.length + 30) spoken_details = cleaned;
+  }
+
+  return {
+    spoken,
+    tone,
+    ...(spoken_details ? { spoken_details } : {}),
+    expect_reply: Boolean(usageAlert || spoken_details),
+  };
+}
+
 async function permissionRequest(event) {
   const toolName = event.tool_name ?? "a tool";
   const risky = isRisky(toolName, event.tool_input);
@@ -781,6 +850,7 @@ async function permissionRequest(event) {
   if (!(await isLive())) return;
   const session = sessionName(event);
   const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
+  const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
   const deadline = Date.now() + ANSWER_SECONDS * 1000;
   let result = await call(
     "ask",
@@ -788,6 +858,7 @@ async function permissionRequest(event) {
       spoken,
       text,
       ...(context ? { context } : {}),
+      ...voiceFields,
       choices: ["yes", "no"],
       confirm: risky,
       expires_in: ANSWER_SECONDS,
@@ -959,11 +1030,12 @@ async function main() {
       if (!(await isLive())) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
       const usageAlert = detectUsageAlert(event.last_assistant_message, project);
+      const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert);
       const context = gitDiffContext(event.cwd);
       await call(
         "tell",
         {
-          spoken: usageAlert ? usageAlert.spoken : summaryLine(event.last_assistant_message),
+          ...stopFields,
           text: detail || (usageAlert ? usageAlert.text : `Claude Code has finished in ${project}.`),
           ...(usageAlert ? { level: usageAlert.level, needs_user: true } : {}),
           ...(context ? { context } : {}),
@@ -982,6 +1054,8 @@ async function main() {
         {
           spoken: compactionNotice(project, event.trigger),
           text: `Claude Code is compacting conversation context in ${project} (trigger: ${event.trigger || "auto"}).`,
+          tone: "heads_up",
+          expect_reply: false,
           session,
         },
         5_000,

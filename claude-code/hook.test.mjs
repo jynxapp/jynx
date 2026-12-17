@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
+import { answerMeaning, buildPermissionVoiceFields, buildStopVoiceFields, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -507,4 +507,27 @@ test("summaryLine strips UUIDs, SHAs, branch prefixes, package versions, and lon
   assert.ok(!spoken.includes("@1.5.0"));
   assert.match(spoken, /auth token refresh/);
   assert.match(spoken, /the pull request/);
+});
+
+test("buildPermissionVoiceFields and buildStopVoiceFields emit schema v9 smart voice controls", () => {
+  const safePerm = buildPermissionVoiceFields("Bash", { command: "pnpm test" }, false, "Bash:pnpm test");
+  assert.equal(safePerm.tone, "question");
+  assert.equal(safePerm.recommend, "yes");
+  assert.ok(safePerm.acks?.yes && safePerm.acks?.no);
+  assert.ok(safePerm.choice_aliases?.yes?.includes("go ahead"));
+  assert.ok(safePerm.terms?.includes("pnpm"));
+
+  const riskyPerm = buildPermissionVoiceFields("Bash", { command: "git push --force" }, true, null);
+  assert.equal(riskyPerm.tone, "heads_up");
+  assert.equal(riskyPerm.recommend, undefined);
+  assert.match(riskyPerm.reprompt, /yes, do it/i);
+
+  const longSuccess = "All 48 unit tests passed cleanly. The Session Chat redesign is complete. We also updated the floating header gradient scrim, replaced the horizontal pills with a native bottom sheet switcher, and verified zero regressions on iPhone 18 Pro Simulator with full 120Hz scrolling.";
+  const stopOk = buildStopVoiceFields(longSuccess, "jynx-server", null);
+  assert.equal(stopOk.tone, "celebrate");
+  assert.ok(stopOk.spoken_details && stopOk.spoken_details.length > stopOk.spoken.length);
+  assert.equal(stopOk.expect_reply, true);
+
+  const stopErr = buildStopVoiceFields("Build failed with two Swift compiler errors.", "jynx-server", null);
+  assert.equal(stopErr.tone, "heads_up");
 });

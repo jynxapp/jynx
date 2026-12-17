@@ -1,6 +1,6 @@
 # Jynx Integrations & Connection Map
 
-Master inventory of everything **Jynx** (`app.getjynx`, `https://getjynx.app`) layers on top of, connects to, is discovered through, or can be triggered by. Jynx complements every coding harness rather than replacing them, uniting parallel sessions behind concise voice summaries, two-way per-session control, and 20 personalities.
+Master inventory of everything **Jynx** (`app.getjynx`, `https://getjynx.app`) layers on top of, connects to, is discovered through, or can be triggered by. Jynx complements every coding harness rather than replacing them, uniting parallel sessions behind concise voice summaries, two-way per-session control, and multiple personalities.
 
 ---
 

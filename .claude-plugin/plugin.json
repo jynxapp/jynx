@@ -2,7 +2,7 @@
   "name": "jynx",
   "displayName": "Jynx: Voice for AI Coding Agents",
   "version": "1.0.0",
-  "description": "Layer hands-free voice summaries, two-way per-session control, and 20 personalities on top of Claude Code over official MCP + OAuth 2.1, 100% on-device.",
+  "description": "Layer hands-free voice summaries, two-way per-session control, and multiple personalities on top of Claude Code over official MCP + OAuth 2.1, 100% on-device.",
   "author": {
     "name": "Periwinkle & Co Pty Ltd",
     "email": "support@getjynx.app"

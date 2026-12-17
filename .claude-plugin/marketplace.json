@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "jynx",
-      "description": "Layer concise voice summaries, two-way per-session control, and 20 personalities on top of Claude Code over official MCP + OAuth 2.1, 100% on-device.",
+      "description": "Layer concise voice summaries, two-way per-session control, and multiple personalities on top of Claude Code over official MCP + OAuth 2.1, 100% on-device.",
       "version": "1.0.0",
       "author": {
         "name": "Periwinkle & Co Pty Ltd",

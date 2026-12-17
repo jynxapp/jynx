@@ -12,7 +12,7 @@ description: >-
 
 # Jynx Setup & Voice Companion Skill
 
-Connect every coding agent on the user's machine to **Jynx** (`https://api.getjynx.app/mcp`) so agents automatically speak updates and ask for approvals in the user's AirPods, Apple Watch, or CarPlay whenever the user is Live.
+Connect every coding agent on the user's machine to **Jynx** (`https://api.getjynx.app/mcp`), the hands-free voice and summary-first chat layer that sits on top of existing harnesses (never replacing them) so parallel sessions stay calm, concise, and manageable away from the desk or beside it.
 
 ## Prerequisites
 - The user has the **Jynx** iOS app installed (iOS 18+, no account required).

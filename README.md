@@ -1,8 +1,8 @@
 # Jynx
 
-**Your coding agents, in your AirPods.**
+**The hands-free interface for the agentic computer.**
 
-Pop your AirPods in Transparency mode and go live your life. Run, walk the dog, drive, or grab coffee while Claude Code, Codex, Grok Build (Cursor), Antigravity, Windsurf, VS Code Copilot, Gemini CLI, and OpenCode keep shipping. Answer mid-stride by voice, AirPods head nod/shake, Apple Watch, Lock Screen, or CarPlay.
+Leave your desk while your AI coding agents keep working, without the tab-hopping, context overwhelm, or burnout. Jynx is a calm voice and summary-first chat layer that sits on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code Copilot, Gemini CLI, and OpenCode (never replacing them). Get concise plain-English summaries by default (drill down anytime), talk two-way with every single session individually, give each agent one of 20 fun personalities, and run seamlessly away from your Mac or right beside it.
 
 - **Website:** [getjynx.app](https://getjynx.app)
 - **MCP Endpoint (Streamable HTTP + OAuth 2.1):** `https://api.getjynx.app/mcp`

@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "jynxapp",
-  "description": "Official Jynx plugins for hands-free AirPods, Apple Watch, and CarPlay voice control of AI coding agents.",
+  "description": "Official Jynx plugins: the hands-free voice and summary-first chat layer for managing parallel AI coding agents without desk tethering or context overwhelm.",
   "owner": {
     "name": "Periwinkle & Co Pty Ltd",
     "email": "support@getjynx.app"
@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "jynx",
-      "description": "Hands-free, 100% on-device AirPods, Watch, and CarPlay voice control for Claude Code over official MCP + OAuth 2.1, including the jynx-setup skill.",
+      "description": "Layer concise voice summaries, two-way per-session control, and 20 personalities on top of Claude Code over official MCP + OAuth 2.1, 100% on-device.",
       "version": "1.0.0",
       "author": {
         "name": "Periwinkle & Co Pty Ltd",

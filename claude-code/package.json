@@ -1,7 +1,7 @@
 {
   "name": "jynx-claude-code",
-  "version": "0.5.1",
-  "description": "Hear Claude Code's permission prompts in your AirPods and answer by voice, through Jynx.",
+  "version": "0.5.2",
+  "description": "Layer concise AirPods voice summaries and hands-free permission prompts on top of Claude Code through Jynx.",
   "type": "module",
   "bin": { "jynx-claude-code": "install.mjs" },
   "files": ["install.mjs", "hook.mjs", "README.md"],

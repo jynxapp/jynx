@@ -1,6 +1,6 @@
 # Jynx for Claude Code
 
-While you are live in Jynx, Claude Code's "allow this?" prompts are asked in your AirPods. Say yes or no and it carries on. You also hear when it has finished, and Jynx shows which project it is working in.
+Layer [Jynx](https://getjynx.app) on top of Claude Code so you can leave your desk while your sessions keep working, or keep Jynx beside you without tab-hopping across windows. While you are live in Jynx, Claude Code speaks concise plain-English summaries when tasks wrap up (say "tell me more" for details) and asks permission prompts out loud in your AirPods. Say yes or no and it carries on.
 
 When you are not live, nothing changes: Claude Code asks on screen as it always has.
 

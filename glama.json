@@ -1,6 +1,13 @@
 {
   "$schema": "https://glama.ai/mcp/schemas/server.json",
-  "maintainers": [
-    "nickmccomb"
-  ]
+  "maintainers": ["nickmccomb"],
+  "name": "Jynx",
+  "description": "The hands-free interface for the agentic computer: concise voice summaries, two-way per-session control, and 20 personalities layered on top of all your AI coding agents, 100% on-device.",
+  "homepage": "https://getjynx.app",
+  "documentation": "https://getjynx.app/llms-full.txt",
+  "remote": {
+    "transport": "streamable-http",
+    "url": "https://api.getjynx.app/mcp",
+    "authentication": "oauth2.1"
+  }
 }

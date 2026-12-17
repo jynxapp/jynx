@@ -1,6 +1,6 @@
 # getjynx
 
-Connect Claude Code, Grok Build (Cursor), Codex CLI, Windsurf, VS Code Copilot, Cline, Roo Code, Gemini CLI, Antigravity, OpenCode, and Claude Desktop to [Jynx](https://getjynx.app) in one command.
+Layer [Jynx](https://getjynx.app) (the hands-free voice and summary-first chat interface for the agentic computer) on top of Claude Code, Grok Build (Cursor), Codex CLI, Antigravity, Windsurf, VS Code Copilot, Cline, Roo Code, Gemini CLI, OpenCode, and Claude Desktop in one command. Replaces nothing; ends multi-agent context overwhelm and desk tethering.
 
 ## Usage
 

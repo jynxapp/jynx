@@ -1,6 +1,6 @@
 # Installing Jynx MCP Server for Cline & AI Coding Agents
 
-Jynx gives AI coding agents hands-free voice communication over AirPods, Apple Watch, CarPlay, and Mac using standard MCP Streamable HTTP + OAuth 2.1 (`https://api.getjynx.app/mcp`).
+Jynx is the hands-free voice and summary-first chat layer that sits on top of your AI coding harnesses (never replacing them), ending multi-agent context overwhelm and desk tethering over standard MCP Streamable HTTP + OAuth 2.1 (`https://api.getjynx.app/mcp`).
 
 ## Fastest Install (Recommended for Cline)
 

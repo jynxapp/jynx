@@ -107,10 +107,11 @@ Rule block to install:
 ## Jynx Voice Companion
 Before asking a question, requesting approval, or finishing a long task, call `jynx.presence`.
 If the user is Live (or away from their desk):
-- Call `jynx.status` with a short 3 to 5 word label while working on multi-step tasks.
-- Call `jynx.ask` followed by `jynx.get_answer` for decisions or approvals instead of waiting silently on screen. Keep spoken prompts to 1 to 2 natural sentences; pass code diffs or details in structured context rather than reading them aloud.
-- Call `jynx.tell` with a brief 1 to 2 sentence spoken update when a task finishes, tests fail, or a PR is ready.
-- Never read raw markdown, backticks, or full file paths aloud.
+- Always pass a short, speakable 2 to 4 word plain-English `session` name (e.g. `"Keep calls alive"`, `"Auth login fix"`) on every Jynx call instead of raw PR titles, issue IDs, or repo slugs.
+- Call `jynx.status` with a short 3 to 5 word label (plus optional `progress` 0..1 and `step` like `"Step 2 of 4"`) while working on multi-step tasks.
+- Craft `spoken` like a smart teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put git branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or raw symbols (like `$-15`) in `spoken`; put all technical details in `text` (or `context`) for the screen, and optional 2 to 4 sentence spoken deep-dives in `spoken_details` for "tell me more".
+- Call `jynx.ask` followed by `jynx.get_answer` for decisions or approvals instead of waiting silently on screen. Drive the turn explicitly from your side: pass tailored `acks`, `recommend`, `choice_aliases`, `reprompt`, `terms`, `skip_intro: true` when `spoken` introduces itself, and `listen_seconds`/`pause_seconds` sized to the question.
+- Call `jynx.tell` with a brief 1 to 2 sentence spoken update (optional `tone`: `"celebrate"`, `"heads_up"`, or `"blocked"`, plus `expect_reply: true` when inviting a reply or `false` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->
 ```
@@ -135,7 +136,7 @@ Verify every piece actually works before finishing:
 
 ## Troubleshooting Quick Reference
 - **Agent does not see `jynx` tools:** Restart the agent/IDE after editing its MCP config so it reloads servers, then verify with `npx -y getjynx doctor --ping`.
-- **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Test AirPods & Voice**, and confirm the agent is paired to the same inbox as the phone.
-- **Music sounds muddy in car or AirPods:** Enable **Auto-Stereo A2DP** in Jynx Settings (keeps Spotify/YouTube Music in stereo A2DP while Jynx waits).
+- **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Audio & Listening -> Speak test line**, and confirm the agent is paired to the same inbox as the phone.
+- **Music sounds muddy in car or AirPods:** AirPods and CarPlay stay in stereo A2DP automatically. Under **Jynx -> Settings -> Audio & Listening -> During music**, choose **Wake word on** or **Duck music**.
 - **Mac went to sleep mid-task:** Confirm **Jynx Mac Companion** is running in the macOS menu bar with Smart Keep-Awake enabled.
 - **Guides & Docs:** Human setup guide at `https://getjynx.app/setup`, agent guide at `https://getjynx.app/setup.md`, full spec at `https://getjynx.app/llms-full.txt`, and support at `https://getjynx.app/support`.

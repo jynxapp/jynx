@@ -363,9 +363,23 @@ export function ruleFor(toolName, input = {}) {
  * sentence or two. Never only "I've finished".
  */
 export function summaryLine(markdown) {
-  // Headings and code are for the screen, not the ear.
+  // Headings, code, UUIDs, commit SHAs, raw branch slugs, and long ticket/PR numbers are for the screen, not the ear.
   const text = plainText(String(markdown ?? "").replace(/```[\s\S]*?```/g, " ").replace(/^#+\s.*$/gm, " "))
     .replace(/\(code\)/g, " ")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
+    .replace(/\(\s*(?:origin\/[A-Za-z0-9._/-]+|version\s+[0-9a-f-]{6,}|[0-9a-f]{6,40}|[1-5]\d\d)\s*\)/gi, "")
+    .replace(/\b(?:origin|upstream)\/([A-Za-z0-9._-]+)\b/g, "$1")
+    .replace(/\b(?:feat|fix|chore|refactor|docs|test|ci|build|perf|hotfix)\/([A-Za-z0-9._-]+)\b/gi, (_, slug) =>
+      slug.replace(/[-_]+/g, " "),
+    )
+    .replace(/\b(?:PR|pull request)\s*#?\d{4,}\b/gi, "the pull request")
+    .replace(/\b[A-Z]{2,8}-\d{2,}\b/g, "")
+    .replace(/(?<![A-Za-z0-9])(?=[a-f0-9]*\d)(?=[a-f0-9]*[a-f])[a-f0-9]{7,40}(?![A-Za-z0-9])/gi, "")
+    .replace(/([A-Za-z0-9._-]+)@\d+(?:\.\d+)+/g, "$1")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/\b(?:GET|POST|PUT|PATCH|DELETE)\s+\/\S+/g, "")
+    .replace(/\s+\(\s*\)/g, "")
+    .replace(/\s+([.,!?;:])/g, "$1")
     .replace(/\s+/g, " ")
     .trim();
   if (!text) return "I\u2019ve finished.";

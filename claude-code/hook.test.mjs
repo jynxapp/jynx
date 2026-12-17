@@ -495,3 +495,16 @@ test("PermissionRequest redacts secrets in context.command and text even without
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("summaryLine strips UUIDs, SHAs, branch prefixes, package versions, and long PR numbers for clean speech", () => {
+  const messy =
+    "Release train complete (origin/main c961bc3): deployed Version 79ddebf0-7c47-40dd-9c33-202ced57d396 on feat/auth-token-refresh for PR #13448 and published getjynx@1.5.0.";
+  const spoken = summaryLine(messy);
+  assert.ok(!spoken.includes("c961bc3"));
+  assert.ok(!spoken.includes("79ddebf0"));
+  assert.ok(!spoken.includes("feat/"));
+  assert.ok(!spoken.includes("13448"));
+  assert.ok(!spoken.includes("@1.5.0"));
+  assert.match(spoken, /auth token refresh/);
+  assert.match(spoken, /the pull request/);
+});

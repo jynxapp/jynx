@@ -55,6 +55,46 @@ function mergeAliases(existing, added) {
   return out;
 }
 
+/** Turns noisy PR/branch/chat titles into a crisp 2-4 word speakable session name for AirPods. */
+export function friendlySessionName(raw) {
+  let s = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!s) return "Antigravity Chat";
+  // Strip trailing ellipsis / truncation artifacts
+  s = s.replace(/(\.\.\.|…)+$/g, "").trim();
+  // Strip leading "Voice:" or "PR #12345" / "#12345" / "KIN-123" / "(monorepo)" / "[wip]" / "feat(scope):" prefixes
+  for (let i = 0; i < 5; i++) {
+    const before = s;
+    s = s
+      .replace(/^voice\s*:\s*/i, "")
+      .replace(/^(?:pr|pull request|issue)\s*#?\d+\s*[:\-–—]?\s*/i, "")
+      .replace(/^#\d+\s*[:\-–—]?\s*/i, "")
+      .replace(/^[A-Z]{2,8}-\d+\s*[:\-–—]?\s*/, "")
+      .replace(/^\([^)]{1,30}\)\s*[:\-–—]?\s*/, "")
+      .replace(/^\[[^\]]{1,30}\]\s*[:\-–—]?\s*/, "")
+      .replace(/^(?:feat|fix|chore|refactor|docs|test|ci|build|perf|style|revert)(?:\([^)]+\))?\s*[:/]\s*/i, "")
+      .replace(/^[a-z0-9_-]+(?:\s*,\s*[a-z0-9_-]+){0,3}\s*:\s*/i, "")
+      .trim();
+    if (s === before) break;
+  }
+  // Convert branch/file slugs (auth-token-fix -> auth token fix)
+  if (!s.includes(" ") && /[-_/]/.test(s)) {
+    s = s.replace(/^[^/]+\//, "").replace(/[-_/]+/g, " ").trim();
+  }
+  // Drop trailing conjunctions/prepositions if we trim to 4 words
+  let words = s.split(/\s+/).filter(Boolean);
+  if (words.length > 4) {
+    words = words.slice(0, 4);
+    const trailingStop = new Set(["and", "or", "for", "to", "in", "on", "of", "the", "a", "an", "with", "across", "from", "into"]);
+    while (words.length > 2 && trailingStop.has(words[words.length - 1].toLowerCase().replace(/[^a-z]/g, ""))) {
+      words.pop();
+    }
+  }
+  let clean = words.join(" ").replace(/[:,\-–—]+$/, "").trim();
+  if (!clean) return "Antigravity Chat";
+  clean = clean[0].toUpperCase() + clean.slice(1);
+  return clean.slice(0, 32).trim();
+}
+
 export function deriveSessionName(event, existingName = "") {
   const cwd = String(event?.cwd || (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : "") || "").trim();
   const folderName = cwd ? basename(cwd).replace(/[-_]+/g, " ").trim() : "";
@@ -178,12 +218,13 @@ export async function fetchLiveAntigravityConversations(env = process.env) {
       .filter((c) => c && c.id && c.annotations?.archived !== true)
       .map((c) => {
         const rawTitle = String(c.annotations?.title || c.state?.summary || "").replace(/\s+/g, " ").trim();
-        const name = (rawTitle || "Antigravity Chat").slice(0, 40);
+        const name = friendlySessionName(rawTitle || "Antigravity Chat");
         const updatedMs = Date.parse(String(c.state?.updateTime || c.metadata?.createTime || "")) || Date.now();
         const running = c.state?.runState === "RUN_STATE_RUNNING";
         return {
           id: String(c.metadata?.rootConversationId || c.id),
           name,
+          rawTitle: rawTitle.slice(0, 40),
           updatedAt: updatedMs,
           running,
         };
@@ -216,11 +257,16 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
   }
   for (const conv of live) {
     const prev = doc.sessions[`antigravity:${conv.id}`];
-    const aliases = mergeAliases(prev?.aliases, "");
+    // Prefer an agent-chosen friendly session name (captured from jynx.* calls) over the raw chat title.
+    const agentChosen = prev?.agentNamed && prev?.name ? prev.name : null;
+    const displayName = agentChosen || conv.name;
+    let aliases = mergeAliases(prev?.aliases, conv.rawTitle && conv.rawTitle !== displayName ? conv.rawTitle : "");
+    if (conv.name !== displayName) aliases = mergeAliases(aliases, conv.name);
     nextSessions[`antigravity:${conv.id}`] = {
       tool: "antigravity",
       id: conv.id,
-      name: conv.name,
+      name: displayName,
+      ...(agentChosen ? { agentNamed: true } : {}),
       cwd: prev?.cwd || "",
       ...(aliases.length > 0 ? { aliases } : {}),
       updatedAt: conv.updatedAt,
@@ -237,10 +283,12 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
     const seen = new Set();
     const payload = [];
     for (const conv of live) {
-      if (seen.has(conv.name)) continue;
-      seen.add(conv.name);
+      const entry = nextSessions[`antigravity:${conv.id}`];
+      const syncName = entry?.name || conv.name;
+      if (seen.has(syncName)) continue;
+      seen.add(syncName);
       payload.push({
-        name: conv.name,
+        name: syncName,
         seen_at: conv.updatedAt,
         ...(conv.running ? {} : { status: null }),
       });
@@ -310,8 +358,19 @@ async function main() {
         // Ignore.
       }
       const cwd = String(event.cwd || (Array.isArray(event.workspacePaths) ? event.workspacePaths[0] : "") || "");
-      const name = deriveSessionName(event, existingName);
-      upsertSessionRegistry({ tool: "antigravity", id: convId, name, cwd, alias, home });
+      const friendly = friendlySessionName(alias);
+      const updated = upsertSessionRegistry({ tool: "antigravity", id: convId, name: friendly, cwd, alias: existingName || alias, home });
+      if (updated) {
+        try {
+          const doc = JSON.parse(readFileSync(path, "utf8"));
+          if (doc?.sessions?.[`antigravity:${convId}`]) {
+            doc.sessions[`antigravity:${convId}`].agentNamed = true;
+            writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+          }
+        } catch {
+          // Non-fatal.
+        }
+      }
     }
     process.stdout.write("{}");
     return;

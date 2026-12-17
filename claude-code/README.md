@@ -6,7 +6,7 @@ When you are not live, nothing changes: Claude Code asks on screen as it always 
 
 ## Set up
 
-Connect Claude Code to Jynx first (in the app: Settings, Agents, +). Then, on your Mac:
+Connect Claude Code to Jynx first (in Jynx: Settings, Agents, +). Then, on your Mac:
 
 ```bash
 npx jynx-claude-code

@@ -177,10 +177,11 @@ export const JYNX_VOICE_RULE_BLOCK = `<!-- BEGIN JYNX VOICE RULE -->
 ## Jynx Voice Companion
 Before asking a question, requesting approval, or finishing a long task, call \`jynx.presence\`.
 If the user is Live (or away from their desk):
-- Call \`jynx.status\` with a short 3 to 5 word label while working on multi-step tasks.
-- Call \`jynx.ask\` followed by \`jynx.get_answer\` for decisions or approvals instead of waiting silently on screen. Keep spoken prompts to 1 to 2 natural sentences; pass code diffs or details in structured context rather than reading them aloud.
-- Call \`jynx.tell\` with a brief 1 to 2 sentence spoken update when a task finishes, tests fail, or a PR is ready.
-- Never read raw markdown, backticks, or full file paths aloud.
+- Always pass a short, speakable 2 to 4 word plain-English \`session\` name (e.g. \`"Keep calls alive"\`, \`"Auth login fix"\`) on every Jynx call instead of raw PR titles, issue IDs, or repo slugs.
+- Call \`jynx.status\` with a short 3 to 5 word label (plus optional \`progress\` 0..1 and \`step\` like \`"Step 2 of 4"\`) while working on multi-step tasks.
+- Craft \`spoken\` like a teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or code symbols in \`spoken\`; put all technical details in \`text\` (or \`context\`) for the screen, and optional 2 to 4 sentence spoken deep-dives in \`spoken_details\` for when the user says "tell me more".
+- Call \`jynx.ask\` followed by \`jynx.get_answer\` for decisions or approvals instead of waiting silently on screen. Drive the turn explicitly from your side: pass tailored \`acks\`, \`recommend\` when you have a clear pick, \`choice_aliases\` for natural speech synonyms, \`reprompt\` for a natural retry line, \`terms\` for project/tool names, \`skip_intro: true\` when \`spoken\` already introduces itself, and \`listen_seconds\`/\`pause_seconds\` sized to the question (e.g. 8s/1.0s for yes/no, 25s/3.5s for open answers).
+- Call \`jynx.tell\` with a brief 1 to 2 sentence spoken update (optional \`tone\`: \`"celebrate"\`, \`"heads_up"\`, or \`"blocked"\`, plus \`expect_reply: true\` when inviting a response or \`false\` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->`;
 

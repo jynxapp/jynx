@@ -9,6 +9,7 @@ Leave your desk while your AI coding agents keep working, without the tab-hoppin
 - **MCP Directories:** [![Jynx MCP connector](https://glama.ai/mcp/connectors/app.getjynx/jynx/badges/score.svg)](https://glama.ai/mcp/connectors/app.getjynx/jynx) [![mcptry](https://mcptry.com/badge/app.getjynx/jynx)](https://mcptry.com/servers/app.getjynx/jynx)
 - **Agent Setup Skill:** [getjynx.app/skill.md](https://getjynx.app/skill.md)
 - **Mac Companion:** [getjynx.app/mac](https://getjynx.app/mac) (`brew install --cask jynxapp/tap/jynx`)
+- **Windows, WSL2 & Linux Bridge:** [getjynx.app/windows](https://getjynx.app/windows) (`irm https://getjynx.app/install-windows.ps1 | iex` or `npx -y getjynx bridge`)
 - **Agent Guides:** [Claude Code](https://getjynx.app/claude-code) · [Codex](https://getjynx.app/codex) · [Antigravity](https://getjynx.app/antigravity) · [Grok Build](https://getjynx.app/grok-build) · [vs Wispr Flow](https://getjynx.app/vs-wispr-flow)
 - **Full Technical Docs:** [getjynx.app/llms-full.txt](https://getjynx.app/llms-full.txt)
 
@@ -59,7 +60,7 @@ This public repository contains Jynx's auditable open-source developer tools, ho
 | Folder | Description |
 | --- | --- |
 | [`.claude-plugin/`](.claude-plugin/) | Native Claude Code Plugin & marketplace manifest (`/plugin marketplace add jynxapp/jynx` + `/plugin install jynx`) |
-| [`cli/`](cli/) | [`getjynx`](https://www.npmjs.com/package/getjynx) npm CLI: one-command auto-installer, skill installer, and proactive voice rule manager |
+| [`cli/`](cli/) | [`getjynx`](https://www.npmjs.com/package/getjynx) npm CLI: one-command auto-installer, QR pairing, profiles, doctor, skill/voice-rule manager, and cross-platform Windows/WSL2/Linux Desktop Bridge (`npx getjynx bridge`) |
 | [`claude-code/`](claude-code/) | [`jynx-claude-code`](https://www.npmjs.com/package/jynx-claude-code) npm package: Claude Code voice permission, completion, and `PreCompact` compaction hooks with optional X25519 + AES-256-GCM E2EE |
 | [`skills/jynx-setup/`](skills/jynx-setup/SKILL.md) | Cross-agent `SKILL.md` compatible with Claude Code, Antigravity, Codex, Cursor/Grok Build, Gemini CLI, and `~/.agents/skills` |
 | [`mcp-registry/`](mcp-registry/) | Official MCP Registry (`server.json`), Glama (`glama.json`), and Smithery (`smithery.yaml`) manifests |
@@ -68,7 +69,7 @@ This public repository contains Jynx's auditable open-source developer tools, ho
 ## Highlights
 - **20 Personalities & Per-Agent Personas:** Set a distinct voice, sound chime, custom "Call me" name, and one of 20 personalities for every individual agent (Claude Code, Antigravity, Grok Build, Codex, Mac), completely independent of Your Jynx. Each agent receives its persona over MCP and speaks in character.
 - **Live Multi-Session Switching:** Switch between open Antigravity, Claude Code, Codex, and Grok Build conversations from the Talk to Session sheet or by voice ("Jynx, switch to...", "Jynx, new chat...") with automatic `--resume` session continuity and archived-chat sync.
-- **Zero-Token Live Voice Listeners:** Native Antigravity Voice Listener sidecar and [Jynx Mac Companion](https://getjynx.app/mac) keep live listeners online with zero idle LLM tokens, 1-click setup, desk-side quick approve, and smart Mac keep-awake.
+- **Zero-Token Live Voice Listeners & Cross-Platform Companions:** Native Antigravity Voice Listener sidecar, [Jynx Mac Companion](https://getjynx.app/mac) (macOS 14+), and [Jynx Desktop Bridge](https://getjynx.app/windows) (`npx getjynx bridge` for Windows 10/11, WSL2 & Linux) provide smart keep-awake, voice session launching in approved repos, headless `--resume` tasks, 3-minute stall alerts, and webhook auto-fix.
 - **100% On-Device Voice & Privacy:** Speech recognition, neural TTS (Kokoro, PocketTTS, Supertonic 3), wake-word detection, AirPods head gestures, and Apple Intelligence run locally on your iPhone. Zero accounts, zero analytics SDKs, and optional `X25519 + HKDF-SHA256 + AES-256-GCM` E2EE.
 
 ## Support & Issues

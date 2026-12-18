@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.6.2",
+  "version": "1.7.0",
   "description": "Layer Jynx hands-free voice summaries and per-session control on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code, Gemini CLI, and OpenCode in one command",
   "type": "module",
   "license": "MIT",
@@ -16,6 +16,7 @@
   },
   "files": [
     "jynx-setup.mjs",
+    "bridge.mjs",
     "qr.mjs",
     "jynx-antigravity-sidecar.mjs",
     "jynx-antigravity-hook.mjs",
@@ -34,7 +35,7 @@
     "voice"
   ],
   "scripts": {
-    "test": "node --test jynx-setup.test.mjs"
+    "test": "node --test jynx-setup.test.mjs bridge.test.mjs"
   },
   "engines": {
     "node": ">=20"

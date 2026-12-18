@@ -7,6 +7,9 @@ Layer [Jynx](https://getjynx.app) (the hands-free voice and summary-first chat i
 ```bash
 npx getjynx
 npx getjynx pair
+npx getjynx bridge add ./my-app
+npx getjynx bridge install
+npx getjynx bridge
 npx getjynx doctor --ping
 npx getjynx test
 npx getjynx profile save work
@@ -27,12 +30,13 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 - `--dry-run`: Preview changes without modifying any files
 - `--uninstall`: Cleanly remove Jynx configuration from selected tools
 - `pair [CODE] [--name <label>] [--tools <list>] [--preserve-existing] [--skill] [--with-rules] [--no-test]`: Scan a terminal QR code from your iPhone camera (or pass your 8-letter Jynx pairing code directly) to mint a scoped agent key, configure all detected tools, and run an AirPods voice test
-- `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, saved profiles, and optional live MCP `presence` latency
+- `bridge [start|add <dir>|remove <name>|list|install|uninstall|status] [--tool <agent>] [--name <label>] [--no-keep-awake] [--always-awake] [--dry-run] [--json]`: Cross-platform Desktop Bridge for Windows 10/11, WSL2, and Linux (voice session launching in Windows Terminal/PowerShell/tmux, headless `--resume` voice tasks, smart keep-awake via Win32 `SetThreadExecutionState` or `systemd-inhibit`, 3-minute stall alerts, webhook auto-fix, and silent login auto-start)
+- `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, Desktop Bridge, saved profiles, and optional live MCP `presence` latency
 - `test [--message <text>] [--key <agent_key>] [--json]`: Check live presence and send a brief spoken test greeting to your AirPods (works immediately, even before restarting your IDE)
 - `profile <list|save|use|delete> [name] [--dry-run] [--json]`: Snapshot and switch named Work/Personal profiles in `~/.jynx/profiles.json` while preserving distinct per-agent Pro keys and E2EE config
 
 ### Live Voice Listeners & Session Continuity
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.
-- **Claude Code / Codex / Grok Build / Gemini CLI / OpenCode:** Works with [Jynx Mac Companion](https://getjynx.app/mac) for `--resume` session continuity, desk-side quick approve, and smart keep-awake.
+- **Claude Code / Codex / Grok Build / Gemini CLI / OpenCode:** Works with [Jynx Mac Companion](https://getjynx.app/mac) on macOS or [Jynx Desktop Bridge](https://getjynx.app/windows) (`npx getjynx bridge`) on Windows, WSL2, and Linux for `--resume` session continuity, voice session launching, and smart keep-awake.
 
 Learn more at [getjynx.app](https://getjynx.app).

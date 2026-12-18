@@ -70,21 +70,31 @@ npx -y jynx-claude-code
 
 This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, completions, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Tell the user to start a new Claude Code session for updated hooks to take effect.
 
-## Step 4: Install & Pair Jynx Mac Companion (macOS 14+)
+## Step 4: Install & Pair Desktop Companion (macOS, Windows, WSL2 & Linux)
 
-If `/Applications/Jynx Mac.app` is not installed on macOS, offer the user three paths:
+**On macOS 14+:** If `/Applications/Jynx Mac.app` is not installed, offer the user three paths:
 
 1. **Homebrew Cask (recommended):**
    ```bash
    brew install --cask jynxapp/tap/jynx
    ```
-2. **Guided auto-pair from iPhone:** Open **Jynx -> Settings -> Mac Companion -> Send to Mac** and AirDrop the one-line install + pairing command to the Mac.
+2. **Guided auto-pair from iPhone:** Open **Jynx -> Settings -> Desktop Companion -> Send to Mac** and AirDrop the one-line install + pairing command to the Mac.
 3. **Direct shell installer:**
    ```bash
    curl -fsSL https://getjynx.app/install-mac.sh | sh
    ```
 
 After `Jynx Mac.app` opens in the menu bar, remind the user to click its menu bar icon and approve the specific local project folders they want voice-launching and webhook auto-fix to access.
+
+**On Windows 10/11, WSL2, or Linux:** Use the built-in **Jynx Desktop Bridge** (smart keep-awake via Win32 `SetThreadExecutionState` or `systemd-inhibit`, voice session launcher in Windows Terminal / PowerShell / `tmux`, headless `--resume` tasks, 3-minute stall alerts, and webhook auto-fix):
+
+```powershell
+npx -y getjynx bridge add C:\path\to\repo --tool claude
+npx -y getjynx bridge install
+npx -y getjynx bridge
+```
+
+Windows users can also run `irm https://getjynx.app/install-windows.ps1 | iex` in PowerShell (full guide at `https://getjynx.app/windows`).
 
 ## Step 5: Add the Proactive "Talk Through Jynx When Live" Global Rule
 

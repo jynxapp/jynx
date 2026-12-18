@@ -31,6 +31,17 @@ import { homedir, hostname, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { encodeQrMatrix, renderQrUnicode } from "./qr.mjs";
+import {
+  addApprovedProject,
+  agentDisplayName,
+  defaultCompanionLabel,
+  detectInstalledTools,
+  installBridgeService,
+  isBridgeServiceInstalled,
+  loadApprovedProjects,
+  removeApprovedProject,
+  runBridgeLoop,
+} from "./bridge.mjs";
 
 export { encodeQrMatrix, renderQrUnicode };
 
@@ -765,6 +776,11 @@ export function parseArgs(argv) {
     command: "setup",
     profileAction: "",
     profileName: "",
+    bridgeAction: "",
+    bridgeTarget: "",
+    bridgeTool: "claude",
+    keepAwake: true,
+    keepAwakeOnlyWhileActive: true,
     pairCode: "",
     name: "",
     tools: null,
@@ -787,6 +803,7 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
     else if (arg === "test" || arg === "hello") opts.command = "test";
+    else if (arg === "bridge" || arg === "companion") opts.command = "bridge";
     else if (arg === "profile" || arg === "profiles") {
       opts.command = "profile";
       if (arg === "profiles") opts.profileAction = "list";
@@ -800,7 +817,11 @@ export function parseArgs(argv) {
     else if (arg === "--sidecar") opts.sidecar = true;
     else if (arg === "--ping") opts.ping = true;
     else if (arg === "--no-test") opts.noTest = true;
+    else if (arg === "--no-keep-awake") opts.keepAwake = false;
+    else if (arg === "--always-awake") opts.keepAwakeOnlyWhileActive = false;
     else if (arg === "--json") opts.json = true;
+    else if (arg.startsWith("--tool=")) opts.bridgeTool = normalizeTool(arg.slice(7));
+    else if (arg === "--tool" && argv[i + 1]) opts.bridgeTool = normalizeTool(argv[++i]);
     else if (arg.startsWith("--tools=")) opts.tools = arg.slice(8).split(",").filter(Boolean).map(normalizeTool);
     else if (arg === "--tools" && argv[i + 1]) opts.tools = argv[++i].split(",").filter(Boolean).map(normalizeTool);
     else if (arg.startsWith("--url=")) opts.url = arg.slice(6);
@@ -816,12 +837,16 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--message=")) opts.message = arg.slice(10);
     else if ((arg === "--message" || arg === "-m") && argv[i + 1]) opts.message = argv[++i];
     else if (opts.command === "test" && !arg.startsWith("-") && !opts.message) opts.message = arg;
-    else if (opts.command === "profile" && !arg.startsWith("-")) {
+    else if (opts.command === "bridge" && !arg.startsWith("-")) {
+      if (!opts.bridgeAction) opts.bridgeAction = arg.toLowerCase();
+      else if (!opts.bridgeTarget) opts.bridgeTarget = arg;
+    } else if (opts.command === "profile" && !arg.startsWith("-")) {
       if (!opts.profileAction) opts.profileAction = arg.toLowerCase();
       else if (!opts.profileName) opts.profileName = arg;
     } else if (opts.command === "pair" && !arg.startsWith("-") && !opts.pairCode) opts.pairCode = arg;
   }
   if (opts.command === "profile" && !opts.profileAction) opts.profileAction = "list";
+  if (opts.command === "bridge" && !opts.bridgeAction) opts.bridgeAction = "start";
   return opts;
 }
 
@@ -905,6 +930,10 @@ export async function diagnoseSetup({
   const voiceRules = ruleCandidates.filter((p) => existsSync(p) && readFileSync(p, "utf8").includes("BEGIN JYNX VOICE RULE"));
 
   const macApp = { path: macAppPath, installed: existsSync(macAppPath) };
+  const desktopBridge = {
+    installed: isBridgeServiceInstalled({ home }),
+    approvedProjects: loadApprovedProjects({ home }).length,
+  };
   const profileSummary = listProfiles({ home });
 
   let pingResult = null;
@@ -971,6 +1000,9 @@ export async function diagnoseSetup({
   if (platform() === "darwin" && !macApp.installed) {
     recommendations.push("Install Jynx Mac Companion for keep-awake and session resume: curl -fsSL https://getjynx.app/install-mac.sh | sh");
   }
+  if (platform() !== "darwin" && !desktopBridge.installed) {
+    recommendations.push("Install Jynx Desktop Bridge for keep-awake, voice launching, and session resume: npx getjynx bridge install");
+  }
 
   return {
     config,
@@ -985,6 +1017,7 @@ export async function diagnoseSetup({
     skills,
     voiceRules,
     macApp,
+    desktopBridge,
     profiles: {
       active: profileSummary.active,
       count: profileSummary.profiles.length,
@@ -1027,6 +1060,11 @@ export function formatDoctorReport(report) {
   );
   lines.push(`Skills installed: ${report.skills.length} | Voice rules installed: ${report.voiceRules.length}`);
   lines.push(`Jynx Mac Companion: ${report.macApp.installed ? "installed" : "not installed"} (${report.macApp.path})`);
+  if (report.desktopBridge) {
+    lines.push(
+      `Jynx Desktop Bridge: auto-start=${report.desktopBridge.installed ? "installed" : "not installed"}, approved-folders=${report.desktopBridge.approvedProjects}`,
+    );
+  }
   if (report.profiles && report.profiles.count > 0) {
     lines.push(
       `Profiles: active=${report.profiles.active || "none"} (${report.profiles.count} saved: ${report.profiles.names.join(", ")})`,
@@ -1564,6 +1602,7 @@ async function main() {
         `Usage:\n` +
         `  npx getjynx [options]\n` +
         `  npx getjynx pair [CODE] [--name <label>] [--tools <list>] [--preserve-existing] [--skill] [--with-rules] [--no-test]\n` +
+        `  npx getjynx bridge [start|add <dir>|remove <name>|list|install|uninstall|status] [options]\n` +
         `  npx getjynx doctor [--ping] [--json]\n` +
         `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n` +
         `  npx getjynx profile <list|save|use|delete> [name] [options]\n\n` +
@@ -1582,6 +1621,99 @@ async function main() {
         `  --json               (doctor/test) Output machine-readable JSON\n`,
     );
     return;
+  }
+
+  if (opts.command === "bridge") {
+    const action = opts.bridgeAction;
+    if (action === "list" || action === "ls") {
+      const projects = loadApprovedProjects();
+      if (opts.json) {
+        console.log(JSON.stringify({ projects }, null, 2));
+      } else if (projects.length === 0) {
+        console.log("No approved project folders yet. Run: npx getjynx bridge add <folder>");
+      } else {
+        console.log("Approved Project Folders:");
+        for (const p of projects) {
+          console.log(`  - ${p.name} (${agentDisplayName(p.defaultTool)}) -> ${p.path}`);
+        }
+      }
+      return;
+    }
+    if (action === "add" || action === "allow") {
+      const target = opts.bridgeTarget || process.cwd();
+      const res = addApprovedProject(target, { name: opts.name || undefined, defaultTool: opts.bridgeTool });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `  ok  ${res.added ? "approved" : "updated"} "${res.project.name}" (${agentDisplayName(res.project.defaultTool)}) -> ${res.project.path}`,
+        );
+      }
+      return;
+    }
+    if (action === "remove" || action === "rm") {
+      if (!opts.bridgeTarget) throw new Error("Usage: npx getjynx bridge remove <project-name-or-path>");
+      const res = removeApprovedProject(opts.bridgeTarget);
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.removed > 0) {
+        console.log(`  ok  removed ${res.removed} approved folder(s) matching "${opts.bridgeTarget}"`);
+      } else {
+        console.log(`  skip no approved folder matched "${opts.bridgeTarget}"`);
+      }
+      return;
+    }
+    if (action === "install") {
+      const res = installBridgeService({ dryRun: opts.dryRun, uninstall: false });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `  ok  bridge auto-start: ${opts.dryRun ? "[dry-run] would install" : "installed"} (${res.platform}, ${res.files.join(", ")})`,
+        );
+      }
+      return;
+    }
+    if (action === "uninstall") {
+      const res = installBridgeService({ dryRun: opts.dryRun, uninstall: true });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `  ok  bridge auto-start: ${opts.dryRun ? "[dry-run] would remove" : "removed"} (${res.platform})`,
+        );
+      }
+      return;
+    }
+    if (action === "status") {
+      const status = {
+        platform: platform(),
+        companionLabel: opts.name || defaultCompanionLabel(),
+        autoStartInstalled: isBridgeServiceInstalled(),
+        installedTools: detectInstalledTools(),
+        approvedProjects: loadApprovedProjects(),
+      };
+      if (opts.json) {
+        console.log(JSON.stringify(status, null, 2));
+      } else {
+        console.log(`Jynx Desktop Bridge (${status.companionLabel}, ${status.platform})`);
+        console.log(`  Auto-start: ${status.autoStartInstalled ? "installed" : "not installed"}`);
+        console.log(
+          `  Installed agents: ${status.installedTools.length ? status.installedTools.map(agentDisplayName).join(", ") : "none"}`,
+        );
+        console.log(`  Approved folders: ${status.approvedProjects.length}`);
+      }
+      return;
+    }
+    if (action === "start" || action === "run") {
+      await runBridgeLoop({
+        sessionName: opts.name || defaultCompanionLabel(),
+        keepAwake: opts.keepAwake,
+        keepAwakeOnlyWhileActive: opts.keepAwakeOnlyWhileActive,
+      });
+      return;
+    }
+    throw new Error(`Unknown bridge action "${action}". Use: start, add <dir>, remove <name>, list, install, uninstall, or status.`);
   }
 
   if (opts.command === "doctor") {

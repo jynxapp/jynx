@@ -128,9 +128,10 @@ test("installSkill and installVoiceRules install and uninstall cleanly without t
     writeFileSync(join(home, ".claude", "CLAUDE.md"), "# Existing Rule\nKeep this.\n");
 
     const skillRes = installSkill({ home });
-    assert.ok(skillRes.files.some((f) => f.endsWith("/.agents/skills/jynx-setup/SKILL.md")));
-    assert.ok(skillRes.files.some((f) => f.endsWith("/.claude/skills/jynx-setup/SKILL.md")));
-    assert.ok(skillRes.files.some((f) => f.endsWith("/.gemini/config/skills/jynx-setup/SKILL.md")));
+    const normFiles = skillRes.files.map((f) => f.replace(/\\/g, "/"));
+    assert.ok(normFiles.some((f) => f.endsWith("/.agents/skills/jynx-setup/SKILL.md")));
+    assert.ok(normFiles.some((f) => f.endsWith("/.claude/skills/jynx-setup/SKILL.md")));
+    assert.ok(normFiles.some((f) => f.endsWith("/.gemini/config/skills/jynx-setup/SKILL.md")));
     for (const file of skillRes.files) assert.ok(existsSync(file), file);
 
     const ruleRes = installVoiceRules({ home });

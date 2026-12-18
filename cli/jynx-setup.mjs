@@ -896,7 +896,7 @@ export async function diagnoseSetup({
       ),
   );
   const codexTomlPath = join(home, ".codex", "config.toml");
-  const codexHooksInstalled = existsSync(codexTomlPath) && readFileSync(codexTomlPath, "utf8").includes(".jynx/hook.mjs");
+  const codexHooksInstalled = existsSync(codexTomlPath) && /\.jynx[\\/]+hook\.mjs/i.test(readFileSync(codexTomlPath, "utf8"));
 
   const agDir = join(home, ".gemini", "config");
   const agSidecarDir = join(agDir, "sidecars", "jynx-voice-listener");

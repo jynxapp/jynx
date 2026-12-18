@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cli-and-hooks:
+    name: CLI & Hooks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run getjynx CLI & Desktop Bridge tests
+        working-directory: cli
+        run: npm test
+      - name: Run claude-code hook tests (POSIX)
+        if: runner.os != 'Windows'
+        working-directory: claude-code
+        run: npm test
+      - name: Smoke test bridge CLI on native OS
+        run: |
+          node cli/jynx-setup.mjs bridge status --json
+          node cli/jynx-setup.mjs bridge install --dry-run --json

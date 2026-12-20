@@ -1521,8 +1521,31 @@ export function createBridgeController({
       activeSocket = socket;
       let settled = false;
       let sawHello = false;
+      let phoneConnected = false;
       let lastActivity = Date.now();
+      let lastPresenceWrite = 0;
       let queue = Promise.resolve();
+
+      const writePresenceCache = () => {
+        try {
+          const dir = dirname(configPath);
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          writeFileSync(
+            join(dir, "presence-cache.json"),
+            JSON.stringify({
+              url: String(cfg.url || ""),
+              phone_live: phoneLive === true,
+              phone_connected: phoneConnected === true,
+              at: Date.now(),
+              source: "desktop-bridge",
+            }),
+            { mode: 0o600 },
+          );
+          lastPresenceWrite = Date.now();
+        } catch {
+          // Non-fatal.
+        }
+      };
 
       const localTimer = setInterval(() => {
         activeLocalTools = detectActiveToolsImpl();
@@ -1586,7 +1609,13 @@ export function createBridgeController({
 
       socket.addEventListener("message", (event) => {
         lastActivity = Date.now();
-        if (typeof event.data !== "string" || event.data === "pong") return;
+        if (typeof event.data !== "string") return;
+        if (event.data === "pong") {
+          if (sawHello && Date.now() - lastPresenceWrite > 40_000) {
+            writePresenceCache();
+          }
+          return;
+        }
         let frame;
         try {
           frame = JSON.parse(event.data);
@@ -1597,6 +1626,8 @@ export function createBridgeController({
         if (frame.type === "hello") {
           sawHello = true;
           phoneLive = frame.phone_live === true;
+          phoneConnected = frame.phone_connected === true;
+          writePresenceCache();
           activeLocalTools = detectActiveToolsImpl();
           syncSleepGuard();
           latestPending = parsePendingQuestions(frame);
@@ -1609,6 +1640,8 @@ export function createBridgeController({
           });
         } else if (frame.type === "presence") {
           phoneLive = frame.phone_live === true;
+          phoneConnected = frame.phone_connected === true;
+          writePresenceCache();
           syncSleepGuard();
         } else if (frame.type === "pending") {
           latestPending = parsePendingQuestions(frame);

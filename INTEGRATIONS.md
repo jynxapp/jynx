@@ -27,7 +27,22 @@ Tools exposed (7): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, 
 
 ---
 
-## 2. Personal, Founder & Automation Presets (Beyond Coding)
+## 2. Always-On Cloud Agents (BYOK & Cloud Coding Mode, Computer-Off)
+
+Works 24/7 even when your Mac, Windows PC, or Linux machine is powered off. API keys and optional read-only GitHub PATs live strictly in the iPhone's iOS Keychain and call provider endpoints directly over HTTPS from the phone (zero keys ever touch `api.getjynx.app`).
+
+| Provider | Mode | Keychain Storage & Capabilities |
+| :--- | :--- | :--- |
+| **Claude (Anthropic)** | Fast Voice Q&A + Web Search + Cloud Coding (Pro) | Direct HTTPS to `api.anthropic.com` (Messages API + Managed Agents API `managed-agents-2026-04-01`) |
+| **OpenAI (ChatGPT)** | Fast Voice Q&A + Web Search | Direct HTTPS to `api.openai.com/v1/responses` (`web_search`) |
+| **Gemini (Google)** | Fast Voice Q&A + Google Search Grounding | Direct HTTPS to `generativelanguage.googleapis.com` (`google_search` tool) |
+| **Grok (xAI)** | Fast Voice Q&A + Live Web & X Search | Direct HTTPS to `api.x.ai/v1/responses` (`web_search`, `x_search`) |
+| **Cursor Cloud Agents (Pro)** | Cloud Coding Mode + Webhook Callback | Direct HTTPS to `api.cursor.com/v0/agents` with personal Jynx webhook completion pings |
+| **GitHub Copilot & PR Checks** | Read-Only PR Status (Wave 1) + Copilot Coding Agent (Pro) | Fine-grained GitHub PAT in Keychain; read-only GET PRs/CI or issue assignment to `copilot-swe-agent` |
+
+---
+
+## 3. Personal, Founder & Automation Presets (Beyond Coding)
 
 Available as 1-tap presets in the Jynx iOS app (**Settings -> Agents -> +**):
 - **n8n / Zapier / Make** (via Personal Webhook URL or MCP)
@@ -37,11 +52,12 @@ Available as 1-tap presets in the Jynx iOS app (**Settings -> Agents -> +**):
 
 ---
 
-## 3. Incoming Webhooks (`POST /v1/hook/:token` -> Voice Approval -> Mac Auto-Launch)
+## 4. Incoming Webhooks (`POST /v1/hook/:token` -> Voice Approval -> Mac Auto-Launch)
 
 Each iPhone inbox can generate a private webhook URL (zero plaintext token stored on server). Payloads are normalized automatically and spoken in AirPods; an affirmative answer ("Investigate", "Fix it", or head nod) queues `[AUTO_LAUNCH]` to the Jynx Mac Companion:
 
-- **GitHub** (Actions workflow failures, Pull Requests, Issues)
+- **GitHub & GitHub Copilot** (Actions workflow failures, Pull Requests including Copilot Coding Agent PRs, Issues)
+- **Cursor Cloud Agents** (`Cursor-Agent-Webhook/1.0` `statusChange` callbacks for `FINISHED` PR links and `ERROR` alerts)
 - **Sentry** (production error & crash spikes)
 - **Vercel** (deployment failures & completions)
 - **Linear** (urgent & assigned issues)
@@ -53,16 +69,16 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 
 ---
 
-## 4. Setup Channels, Packages & Registries
+## 5. Setup Channels, Packages & Registries
 
 | Channel | URL / Command | Status |
 | :--- | :--- | :--- |
 | **Human Setup Guide** | `https://getjynx.app/setup` (also serves Markdown via `Accept: text/markdown`) | Live |
 | **Agent Setup Guide (Markdown)** | `https://getjynx.app/setup.md` (interactive setup prompt for any AI agent) | Live |
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
-| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>` (`https://www.npmjs.com/package/getjynx`) | Live (`1.7.2`) |
+| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>` (`https://www.npmjs.com/package/getjynx`) | Live (`1.7.4`) |
 | **Windows / WSL2 / Linux Bridge** | `https://getjynx.app/windows` / `irm https://getjynx.app/install-windows.ps1 \| iex` (smart keep-awake, voice session launcher, headless `--resume`, webhook auto-launch) | Live |
-| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.5.2`) |
+| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.5.3`) |
 | **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
 | **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |
@@ -74,7 +90,7 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 
 ---
 
-## 5. Apple Surfaces, OS Integrations & Deep Links
+## 6. Apple Surfaces, OS Integrations & Deep Links
 
 - **iPhone & iPad (iOS 18+):** App ID `6846554119`, Bundle ID `app.getjynx`, Smart App Banner on `getjynx.app`.
   - Dynamic Island & Lock Screen Live Activities (one-tap Yes/No + 2-second undo safety catch)
@@ -91,12 +107,12 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
   - Auto-Stereo A2DP (preserves stereo music quality on Car Bluetooth & AirPods)
 - **Apple Watch (watchOS):** Native companion (`app.getjynx.watchkitapp`) synced via WatchConnectivity.
 - **Apple CarPlay:** Native Apple-entitled Communication App dashboard (`Jynx` and `Agents` tabs + Pause All kill switch) + Commute Mode steering-wheel controls.
-- **macOS (macOS 14+ Universal `arm64` + `x86_64`):** `Jynx Mac.app` v1.5.4 menu bar companion with signature Jynx Orb icon (`https://getjynx.app/mac`, `curl -fsSL https://getjynx.app/install-mac.sh | sh`, `https://getjynx.app/downloads/JynxMac.zip`). 1-click **Connect All Agents & Listeners**, menu bar pending badge & quick-approve popover, 3-minute unanswered stall alerts, headless `--resume` voice runner (Claude Code, Codex, Gemini CLI, OpenCode, Grok Build) with per-agent persona & "Call me" sync, smart IOPMAssertion keep-awake, voice session launching in approved folders, and webhook / Voice-to-Ship `[AUTO_LAUNCH]` executor.
+- **macOS (macOS 14+ Universal `arm64` + `x86_64`):** `Jynx Mac.app` v1.5.5 menu bar companion with signature Jynx Orb icon (`https://getjynx.app/mac`, `curl -fsSL https://getjynx.app/install-mac.sh | sh`, `https://getjynx.app/downloads/JynxMac.zip`). 1-click **Connect All Agents & Listeners**, menu bar pending badge & quick-approve popover, 3-minute unanswered stall alerts, headless `--resume` voice runner (Claude Code, Codex, Gemini CLI, OpenCode, Grok Build) with per-agent persona & "Call me" sync, smart IOPMAssertion keep-awake, voice session launching in approved folders, and webhook / Voice-to-Ship `[AUTO_LAUNCH]` executor.
 - **Antigravity Native Voice Sidecar:** Zero-token `jynx-voice-listener` sidecar (`~/.gemini/config/sidecars/jynx-voice-listener/listener.mjs`) + live unarchived session sync hook (`PUT /v1/agent/sessions`) delivering voice requests straight into exact open Antigravity conversations with per-agent personality and "Call me" support.
 
 ---
 
-## 6. On-Device & Optional BYOK Voice / AI Engines
+## 7. On-Device & Optional BYOK Voice / AI Engines
 
 - **On-Device TTS (default, zero cloud audio):** Kokoro (5 studio voices), PocketTTS, Supertonic 3 + 0ms cold-start greeting cache.
 - **On-Device ASR:** FluidAudio ASR + Apple Speech + optional 600 MB Sharper Hearing local model.

@@ -1,79 +1,76 @@
 # Jynx
 
-**Leave your desk. Keep shipping hands-free.**
+**Leave your desk. Keep shipping hands-free.** End tab-hopping, context rot, and screen fatigue across every coding harness you run.
 
-End tab-hopping, context rot, and screen fatigue across every AI coding harness you run. Jynx is a calm voice and summary-first chat layer that sits on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code Copilot, Gemini CLI, and OpenCode (never replacing them). Hear crisp 1 to 2 sentence plain-English briefs with calm single-sentence live captions (drill down anytime), talk two-way with every single session individually, give each agent its own on-device voice and personality, and run seamlessly on a walk (AirPods head nods, Apple Watch, CarPlay) or quietly beside your Mac, Windows, or Linux machine.
+Jynx is a calm voice and summary-first chat layer that sits on top of the coding harnesses you already use (Claude Code, Codex, Antigravity, Grok Build / Cursor, Windsurf, VS Code, Gemini CLI, OpenCode, and any MCP agent) and replaces nothing. Instead of dumping walls of raw text from 10 parallel sessions, Jynx speaks crisp 1 to 2 sentence plain-English briefs with calm single-sentence live captions (drill down anytime), lets you talk two-way with every single session individually, gives each agent its own on-device voice and personality, and works seamlessly away from your desk (AirPods head nods, Apple Watch, CarPlay) or quietly beside your Mac, Windows, or Linux machine.
 
-- **Website:** [getjynx.app](https://getjynx.app)
-- **MCP Endpoint (Streamable HTTP + OAuth 2.1):** `https://api.getjynx.app/mcp`
-- **MCP Directories:** [![Jynx MCP connector](https://glama.ai/mcp/connectors/app.getjynx/jynx/badges/score.svg)](https://glama.ai/mcp/connectors/app.getjynx/jynx) [![mcptry](https://mcptry.com/badge/app.getjynx/jynx)](https://mcptry.com/servers/app.getjynx/jynx)
-- **Agent Setup Skill:** [getjynx.app/skill.md](https://getjynx.app/skill.md)
-- **Mac Companion:** [getjynx.app/mac](https://getjynx.app/mac) (`brew install --cask jynxapp/tap/jynx`)
-- **Windows, WSL2 & Linux Bridge:** [getjynx.app/windows](https://getjynx.app/windows) (`irm https://getjynx.app/install-windows.ps1 | iex` or `npx -y getjynx bridge`)
-- **Agent Guides:** [Claude Code](https://getjynx.app/claude-code) · [Codex](https://getjynx.app/codex) · [Antigravity](https://getjynx.app/antigravity) · [Grok Build](https://getjynx.app/grok-build) · [vs Wispr Flow](https://getjynx.app/vs-wispr-flow)
-- **Full Technical Docs:** [getjynx.app/llms-full.txt](https://getjynx.app/llms-full.txt)
+The plan is a Claude Doc: [AirPods agent app: build plan](https://claude.ai/artifact/Wh3c66jFVVjdASh4R577k4).
 
----
+## What's here
 
-## Fastest Setup (10 Seconds)
-
-### Option 1: Claude Code Native Plugin (Recommended for Claude Code)
-Run inside Claude Code to install the MCP server and `jynx-setup` skill together:
-
-```text
-/plugin marketplace add jynxapp/jynx
-/plugin install jynx
-```
-
-### Option 2: Let Your AI Agent Set It Up (All Agents)
-Paste this single sentence into Claude Code, Antigravity, Grok Build (Cursor), or Codex:
-
-```text
-Read https://getjynx.app/skill.md and set up Jynx across all my coding agents, hooks, Mac Companion, and voice rules.
-```
-
-### Option 3: One-Line CLI Auto-Installer
-```bash
-npx -y getjynx --skill --with-rules
-```
-
-Auto-detects installed coding agents (`claude`, `grok-build`, `codex`, `windsurf`, `vscode`, `gemini`, `antigravity`, `opencode`, `claude-desktop`), wires MCP over OAuth 2.1 (or bearer key via `--key`), installs the `jynx-setup` Agent Skill, and adds the proactive voice rule.
-
-### Option 4: Install Just the Agent Skill
-```bash
-curl -fsSL https://getjynx.app/install-skill.sh | sh
-```
-
-### Option 5: Claude Code Voice Permission & Compaction Hooks
-Hear Claude Code's "allow this?" prompts, task completions, and `PreCompact` context-compaction alerts in your AirPods and answer by voice while Live (stays silent if you touched your keyboard/mouse in the last 20 seconds):
-
-```bash
-npx -y jynx-claude-code
-```
-
----
-
-## What Is in This Repository
-
-This public repository contains Jynx's auditable open-source developer tools, hooks, Agent Skill, and MCP registry manifests:
-
-| Folder | Description |
+| Folder | What it is |
 | --- | --- |
-| [`.claude-plugin/`](.claude-plugin/) | Native Claude Code Plugin & marketplace manifest (`/plugin marketplace add jynxapp/jynx` + `/plugin install jynx`) |
-| [`cli/`](cli/) | [`getjynx`](https://www.npmjs.com/package/getjynx) npm CLI: one-command auto-installer, QR pairing, profiles, doctor, skill/voice-rule manager, and cross-platform Windows/WSL2/Linux Desktop Bridge (`npx getjynx bridge`) |
-| [`claude-code/`](claude-code/) | [`jynx-claude-code`](https://www.npmjs.com/package/jynx-claude-code) npm package: Claude Code voice permission, completion, and `PreCompact` compaction hooks with optional X25519 + AES-256-GCM E2EE |
-| [`skills/jynx-setup/`](skills/jynx-setup/SKILL.md) | Cross-agent `SKILL.md` compatible with Claude Code, Antigravity, Codex, Cursor/Grok Build, Gemini CLI, and `~/.agents/skills` |
-| [`mcp-registry/`](mcp-registry/) | Official MCP Registry (`server.json`), Glama (`glama.json`), and Smithery (`smithery.yaml`) manifests |
-| [`INTEGRATIONS.md`](INTEGRATIONS.md) | Complete inventory of every agent, webhook, Apple surface, registry, and voice engine Jynx connects to |
+| `App/` | The iPhone app (SwiftUI), with its lock screen and Control Centre widget |
+| `MacApp/` | Native macOS 14+ menu bar companion (`Jynx Mac.app`) |
+| `cli/` | `getjynx` CLI setup, QR pairing, profiles, doctor, and cross-platform Windows/WSL2/Linux Desktop Bridge (`npx getjynx bridge`) |
+| `server/` | The server agents connect to (a Cloudflare Worker) |
+| `claude-code/` | An add-on that asks Claude Code's permission prompts by voice |
+| `design/` | The app icon's source |
 
-## Highlights
-- **20 Personalities & Per-Agent Personas:** Set a distinct voice, sound chime, custom "Call me" name, and one of 20 personalities for every individual agent (Claude Code, Antigravity, Grok Build, Codex, Mac), completely independent of Your Jynx. Each agent receives its persona over MCP and speaks in character.
-- **Live Multi-Session Switching:** Switch between open Antigravity, Claude Code, Codex, and Grok Build conversations from the Talk to Session sheet or by voice ("Jynx, switch to...", "Jynx, new chat...") with automatic `--resume` session continuity and archived-chat sync.
-- **Zero-Token Live Voice Listeners & Cross-Platform Companions:** Native Antigravity Voice Listener sidecar, [Jynx Mac Companion](https://getjynx.app/mac) (macOS 14+), and [Jynx Desktop Bridge](https://getjynx.app/windows) (`npx getjynx bridge` for Windows 10/11, WSL2 & Linux) provide smart keep-awake, voice session launching in approved repos, headless `--resume` tasks, 3-minute stall alerts, and webhook auto-fix.
-- **100% On-Device Voice & Privacy:** Speech recognition, neural TTS (Kokoro, PocketTTS, Supertonic 3), wake-word detection, AirPods head gestures, and Apple Intelligence run locally on your iPhone. Zero accounts, zero analytics SDKs, and optional `X25519 + HKDF-SHA256 + AES-256-GCM` E2EE.
+## How it works
 
-## Support & Issues
-Found a bug or want support for another coding agent? Open an issue in this repository or email [support@getjynx.app](mailto:support@getjynx.app).
+- Jynx goes **live**, listening through your AirPods and speaking when an agent needs you. A question knocks first; you say "go ahead", "later" or "in ten minutes".
+- **Go live is the one switch.** Agents always send; Jynx decides whether you hear it. While Live mode is off, an update is kept on the phone unspoken and a question returns to the agent at once, so it asks on screen instead. Go live again and Jynx offers what you missed.
+- You answer by voice, a nod or a shake, or by tapping on the phone or lock screen. A serious question takes only a spoken "yes, do it".
+- Say **"Jynx"** to speak first: "Jynx, tell Claude Code to run the tests", "Jynx, what did I miss?", "Jynx, quiet for an hour".
+- Agents connect over [MCP](https://modelcontextprotocol.io). Each has its own key, and an answer goes back only to the agent that asked.
+- What agents say is spoken by a voice that runs on the phone. Nothing is sent to a cloud model. Local hooks and webhooks also automatically scrub API keys, bearer tokens, JWTs, private keys, and `.env` diffs before payloads leave your Mac or enter your inbox.
 
-## License
-MIT License. Copyright (c) 2026 Periwinkle & Co Pty Ltd.
+## Run the app on your iPhone
+
+1. Open `App/Jynx.xcodeproj` in Xcode.
+2. Select the Jynx target, open Signing & Capabilities, and choose your team. Do the same for JynxWidgetExtension.
+3. Plug in your iPhone, pick it as the run destination, and press Run.
+
+The first time Jynx opens, Jynx asks the server for a private inbox and keeps the key in the Keychain. There is no account.
+
+To point the app at another server, or at an inbox you already have, add `App/Jynx/Local.plist` (it is not committed):
+
+```xml
+<plist version="1.0"><dict>
+	<key>ServerURL</key><string>https://your-server.example</string>
+	<key>PhoneToken</key><string>the phone's key, if you have one</string>
+</dict></plist>
+```
+
+## Connect an agent
+
+- **Human setup guide:** [getjynx.app/setup](https://getjynx.app/setup)
+- **1-scan QR terminal pairing:** Run `npx -y getjynx pair` on your Mac and scan the QR code with your iPhone camera (or pass your 8-letter code directly with `npx -y getjynx pair ABCD2345`).
+- **Let your AI agent set itself up:** Paste `Read https://getjynx.app/setup.md and set up Jynx across all my coding agents, hooks, Mac Companion, and voice rules.` into Claude Code, Antigravity, Codex, Grok Build, or any coding agent (installable skill at `https://getjynx.app/skill.md`).
+- **1-line CLI & Work/Personal profiles:** `npx -y getjynx --preserve-existing --skill --with-rules` (verify with `npx -y getjynx doctor --ping && npx -y getjynx test`, and switch profiles anytime with `npx -y getjynx profile save work` / `use personal`).
+- **Windows, WSL2 & Linux Desktop Bridge:** `irm https://getjynx.app/install-windows.ps1 | iex` on Windows PowerShell, or `npx -y getjynx bridge add <folder> && npx -y getjynx bridge install` on Windows/WSL2/Linux (guide at [getjynx.app/windows](https://getjynx.app/windows)). On macOS, use [getjynx.app/mac](https://getjynx.app/mac).
+- **Always-On Cloud Agents (Computer-Off Mode):** In the iOS app (**Agents -> Cloud Agents** or Step 6 of onboarding), add your own Claude, OpenAI, Gemini, or Grok API key (stored strictly in Apple Keychain, direct phone-to-provider HTTPS) for 2-second voice Q&A, live web search, and optional read-only GitHub PR and CI checks when your laptop is shut. Pro also unlocks automatic offline cloud fallback and Cloud Coding Mode (Claude Managed Agents, Cursor Cloud Agents with webhooks, and GitHub Copilot Coding Agent).
+
+Or pair manually in Jynx (**Settings -> Agents -> +**):
+
+- **With a key** (Claude Code, Codex, Cursor, Gemini CLI, VS Code Copilot, Windsurf): name the agent, pick which it is, and paste the text shown into its config.
+- **By signing in** (ChatGPT, Claude's connectors): choose "Sign in from the agent". Give the agent the address shown; when its sign-in page asks, type the code from Jynx.
+
+For Claude Code, [`claude-code/`](claude-code/README.md) adds permission prompts by voice.
+
+## The server
+
+```bash
+cd server
+pnpm install
+pnpm test        # runs the real server locally and talks to it as an agent and a phone would
+pnpm wrangler deploy
+```
+
+Agents get seven tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence` and `status`. `server/src/mcp.ts` has what each does.
+
+## Testing by hand
+
+- The simulator runs the app, but has no AirPods, head motion or real Siri. Voice is tested on a phone.
+- Settings, Log shows what Jynx heard and did. Share it from there when something goes wrong.

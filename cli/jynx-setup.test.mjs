@@ -32,8 +32,8 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildAgentSocketUrl, buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
-import { deriveSessionName, extractJynxSessionAlias, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
+import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -220,11 +220,28 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
       "ws://127.0.0.1:8799/v1/agent/socket?session=Voice&all_sessions=1",
     );
     assert.equal(shortTitle("Look up news.com.au (or maybe: news dot com)"), "Voice: Look up news.com.au");
-    assert.ok(buildVoicePrompt("Check news.com.au").includes("jynx.tell"));
+    // New voice sessions omit --title so Antigravity's own agent generates a smart summary title,
+    // and prompt the agent to choose a crisp 2-4 word topic name for Jynx tool calls.
+    const newPrompt = buildVoicePrompt("can you tell me how much it would cost to have one user for one month");
+    assert.ok(newPrompt.includes("jynx.tell"));
+    assert.ok(newPrompt.includes("2 to 4 word topic title"));
+    assert.ok(!newPrompt.includes('session: "can you tell'));
+    assert.deepEqual(buildNewConversationArgs(newPrompt), ["new-conversation", "--", newPrompt]);
+    // Continuing an existing named session keeps its chosen session name
+    assert.ok(buildVoicePrompt("what about Pro tier", "Monthly User Cost").includes('session: "Monthly User Cost"'));
+    // Placeholder "Voice Chat" upgrades cleanly once a real name arrives
+    registerVoiceSession({ id: "conv-agent-title", name: "", home });
+    assert.equal(findRegisteredSessionById("conv-agent-title", home)?.name, "Voice Chat");
+    registerVoiceSession({ id: "conv-agent-title", name: "Monthly User Cost", home });
+    assert.equal(findRegisteredSessionById("conv-agent-title", home)?.name, "Monthly User Cost");
     assert.equal(extractConversationId('{"conversation":{"id":"11111111-2222-3333-4444-555555555555"}}'), "11111111-2222-3333-4444-555555555555");
     assert.equal(shouldContinueConversation("also check Hacker News", { convId: "c1", at: 1000 }, 2000), true);
+    assert.equal(shouldContinueConversation("build it", { convId: "c1", at: 1000 }, 2000), true);
+    assert.equal(shouldContinueConversation("should we do that", { convId: "c1", at: 1000 }, 10 * 60 * 1000), true);
+    assert.equal(shouldContinueConversation("Merge it and publish", { convId: "c1", at: 1000 }, 16 * 60 * 1000), false);
     assert.equal(shouldContinueConversation("start a new chat about billing", { convId: "c1", at: 1000 }, 2000), false);
-    assert.equal(shouldContinueConversation("Check news.com.au", { convId: "c1", at: 1000 }, 2000), false);
+    assert.equal(shouldContinueConversation("[NEW_SESSION] Check news.com.au", { convId: "c1", at: 1000 }, 2000), false);
+    assert.equal(shouldContinueConversation("start fresh", { convId: "c1", at: 1000 }, 2000), false);
 
     // Uninstall removes sidecar dir, hook entry, and config entry while keeping unrelated sidecars
     installAntigravitySidecar({ home, uninstall: true });
@@ -694,4 +711,92 @@ test("pairWithCode and pairWithQr exchange pairing sessions cleanly and parse pa
   assert.equal(parsed.name, "Work Mac");
   assert.equal(parsed.noTest, true);
   assert.equal(parsed.json, true);
+});
+
+test("Antigravity hook and sidecar skip raw prompt presence pings and prune archived conversations", async () => {
+  // 1. Raw prompt fragments must never trigger fallback presence pings
+  assert.equal(shouldPingPresenceName({ lastUserInput: "review this PR and fix anything you find" }, null), false);
+  assert.equal(shouldPingPresenceName({ cwd: "/Users/nick/Apps/jynx" }, null), false);
+  assert.equal(shouldPingPresenceName({ title: "Cloud Agents Mode" }, null), true);
+  assert.equal(shouldPingPresenceName({ lastUserInput: "follow up" }, { name: "Cloud Agents Mode", agentNamed: true }), true);
+
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-archive-"));
+  try {
+    const activeId = "4c214720-42d1-4c16-86f3-ee0fbdc4fc38";
+    const archivedId = "e65eedd8-e035-46a5-9862-aa519e1c9d8d";
+
+    // Seed both an active and an archived conversation in sessions.json + transcripts
+    upsertSessionRegistry({ tool: "antigravity", id: activeId, name: "Cloud Agents Mode", alias: "Cloud Agents Mode", home });
+    upsertSessionRegistry({ tool: "antigravity", id: archivedId, name: "Snooze PR review", alias: "Review this PR and fix anything", home });
+    const regPath = join(home, ".jynx", "sessions.json");
+    const doc = JSON.parse(readFileSync(regPath, "utf8"));
+    doc.sessions[`antigravity:${activeId}`].agentNamed = true;
+    doc.sessions[`antigravity:${archivedId}`].agentNamed = true;
+    writeFileSync(regPath, JSON.stringify(doc, null, 2));
+
+    const archivedLogDir = join(home, ".gemini", "antigravity", "brain", archivedId, ".system_generated", "logs");
+    mkdirSync(archivedLogDir, { recursive: true });
+    writeFileSync(join(archivedLogDir, "transcript.jsonl"), JSON.stringify({ tool: "jynx.tell", session: "Snooze PR review" }) + "\n");
+
+    // 2. allowedIds blocks archived conversations in both registry and transcript lookups
+    const allowedIds = new Set([activeId]);
+    assert.equal(findRegisteredSession("Review this PR and fix anything", home)?.id, archivedId);
+    assert.equal(findRegisteredSession("Review this PR and fix anything", home, { allowedIds }), null);
+    assert.equal(findConversationByTranscriptSession("Snooze PR review", home, { allowedIds }), null);
+    assert.equal(findRegisteredSession("Cloud Agents Mode", home, { allowedIds })?.id, activeId);
+
+    // 3. syncLiveAntigravitySessions prunes archived conversations locally and PUTs only active ones to server
+    let syncedPayload = null;
+    const fakeFetch = async (url, opts) => {
+      if (String(url).includes("ListConversations")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversations: [
+              {
+                id: activeId,
+                metadata: { rootConversationId: activeId, createTime: "2026-12-20T09:00:00Z" },
+                annotations: { title: "Jynx", archived: false },
+                state: { updateTime: "2026-12-20T09:54:00Z", runState: "RUN_STATE_IDLE" },
+              },
+              {
+                id: archivedId,
+                metadata: { rootConversationId: archivedId, createTime: "2026-12-20T05:08:00Z" },
+                annotations: { title: "PR Review and Bug Fix", archived: true },
+                state: { updateTime: "2026-12-20T05:16:00Z", runState: "RUN_STATE_IDLE" },
+              },
+            ],
+          }),
+        };
+      }
+      if (String(url).endsWith("/v1/agent/sessions") && opts?.method === "PUT") {
+        syncedPayload = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    const res = await syncLiveAntigravitySessions(
+      { url: "https://api.getjynx.app/mcp", key: "ac_agent_test" },
+      {
+        home,
+        env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:55555", ANTIGRAVITY_CSRF_TOKEN: "tok" },
+        force: true,
+        fetchImpl: fakeFetch,
+      },
+    );
+    assert.equal(res.synced, true);
+    assert.equal(res.live.length, 1);
+    const after = JSON.parse(readFileSync(regPath, "utf8"));
+    assert.ok(after.sessions[`antigravity:${activeId}`]);
+    assert.equal(after.sessions[`antigravity:${activeId}`].name, "Cloud Agents Mode");
+    assert.equal(after.sessions[`antigravity:${archivedId}`], undefined);
+    assert.deepEqual(
+      syncedPayload?.sessions?.map((s) => s.name),
+      ["Cloud Agents Mode"],
+    );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

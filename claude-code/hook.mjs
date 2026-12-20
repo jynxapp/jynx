@@ -26,6 +26,13 @@ const ANSWER_SECONDS = 90;
 /** How long a finished session keeps listening for something said to it. */
 const LISTEN_SECONDS = 560;
 
+/** Max age for a local WebSocket-backed presence cache (~/.jynx/presence-cache.json). */
+const PRESENCE_CACHE_TTL_MS = 75_000;
+
+/** Cache TTL for PreToolUse stop/presence checks when Live (or stopped) vs offline. */
+const GUARD_ONLINE_TTL_MS = 15_000;
+const GUARD_OFFLINE_TTL_MS = 60_000;
+
 /** Paths that should never be silently auto-approved or have diffs sent to the cloud. */
 const SENSITIVE_PATH =
   /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
@@ -568,8 +575,387 @@ function stopPreviousListener(key) {
   }
 }
 
+function presenceCachePath() {
+  return join(stateDir(), "presence-cache.json");
+}
+
+/** Reads a fresh local presence cache written by a live WebSocket client or recent presence call. */
+export function readPresenceCache(expectedUrl, now = Date.now()) {
+  if (!expectedUrl) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(presenceCachePath(), "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    if (String(parsed.url || "") !== String(expectedUrl)) return null;
+    const at = Number(parsed.at || 0);
+    if (!Number.isFinite(at) || at <= 0 || now - at >= PRESENCE_CACHE_TTL_MS || at - now > 10_000) return null;
+    return {
+      phone_live: parsed.phone_live === true,
+      phone_connected: parsed.phone_connected === true,
+      at,
+      source: String(parsed.source || ""),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Persists the latest phone presence locally so short-lived hooks can skip redundant HTTP calls. */
+export function writePresenceCache(url, phoneLive, phoneConnected = phoneLive, source = "hook", now = Date.now()) {
+  if (!url) return;
+  try {
+    mkdirSync(stateDir(), { recursive: true });
+    writeFileSync(
+      presenceCachePath(),
+      JSON.stringify({
+        url: String(url),
+        phone_live: phoneLive === true,
+        phone_connected: phoneConnected === true,
+        at: now,
+        source,
+      }),
+      { mode: 0o600 },
+    );
+  } catch {
+    // Non-fatal.
+  }
+}
+
+/** Builds the hibernatable `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
+export function buildAgentSocketUrl(mcpUrl, { session = "", allSessions = false, clientId = "" } = {}) {
+  const url = new URL(mcpUrl);
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+  url.pathname = "/v1/agent/socket";
+  url.search = "";
+  if (session) url.searchParams.set("session", session);
+  if (allSessions) url.searchParams.set("all_sessions", "1");
+  if (clientId) url.searchParams.set("client", clientId);
+  return url.toString();
+}
+
+/**
+ * Opens a hibernatable `/v1/agent/socket` connection and waits for the initial `"hello"` frame.
+ * Returns null if WebSocket is unavailable or the handshake fails, so callers fall back to HTTP.
+ */
+function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 2_500 } = {}) {
+  if (typeof globalThis.WebSocket !== "function") return Promise.resolve(null);
+  let wsUrl;
+  try {
+    wsUrl = buildAgentSocketUrl(cfg.url, { session, allSessions: false, clientId });
+  } catch {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    let socket;
+    try {
+      socket = new globalThis.WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${cfg.key}` },
+      });
+    } catch {
+      resolve(null);
+      return;
+    }
+
+    let settled = false;
+    let closed = false;
+    let phoneLive = false;
+    let phoneConnected = false;
+    let lastActivity = Date.now();
+    let lastCacheRefresh = 0;
+    const answers = new Map();
+    const watchers = new Set();
+
+    const notifyWatchers = (event) => {
+      for (const fn of [...watchers]) fn(event);
+    };
+
+    const connectTimer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        socket.close(1000, "connect_timeout");
+      } catch {
+        // Ignore.
+      }
+      resolve(null);
+    }, connectTimeoutMs);
+    connectTimer.unref?.();
+
+    const pingTimer = setInterval(() => {
+      if (closed) return;
+      if (Date.now() - lastActivity > 50_000) {
+        try {
+          socket.close(1000, "ping_timeout");
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      if (socket.readyState === 1) {
+        try {
+          socket.send("ping");
+        } catch {
+          // Ignore.
+        }
+      }
+    }, 20_000);
+    pingTimer.unref?.();
+
+    const cleanup = (code = 0) => {
+      clearTimeout(connectTimer);
+      clearInterval(pingTimer);
+      if (!closed) {
+        closed = true;
+        notifyWatchers({ type: "closed", code });
+      }
+      if (!settled) {
+        settled = true;
+        resolve(null);
+      }
+    };
+
+    const controller = {
+      hello: null,
+      isLive: () => phoneLive,
+      isClosed: () => closed,
+      takeAnswer: (id) => answers.get(id) ?? null,
+      waitForAnswer: (id, deadlineMs) => {
+        const existing = answers.get(id);
+        if (existing) return Promise.resolve({ kind: "answer", message: existing });
+        if (!phoneLive) return Promise.resolve({ kind: "offline" });
+        if (closed) return Promise.resolve({ kind: "closed" });
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) return Promise.resolve({ kind: "timeout" });
+        return new Promise((done) => {
+          const onEvent = (evt) => {
+            if (evt.type === "answer" && evt.message?.id === id) {
+              finish({ kind: "answer", message: evt.message });
+            } else if (evt.type === "presence" && evt.phone_live === false) {
+              finish({ kind: "offline" });
+            } else if (evt.type === "pending" && Array.isArray(evt.questions) && !evt.questions.some((q) => q?.id === id)) {
+              finish({ kind: "removed" });
+            } else if (evt.type === "closed") {
+              finish({ kind: "closed" });
+            }
+          };
+          const timer = setTimeout(() => finish({ kind: "timeout" }), remaining);
+          const finish = (outcome) => {
+            clearTimeout(timer);
+            watchers.delete(onEvent);
+            done(outcome);
+          };
+          watchers.add(onEvent);
+        });
+      },
+      close: () => {
+        clearTimeout(connectTimer);
+        clearInterval(pingTimer);
+        closed = true;
+        try {
+          socket.close(1000, "done");
+        } catch {
+          // Ignore.
+        }
+      },
+    };
+
+    socket.addEventListener("open", () => {
+      lastActivity = Date.now();
+    });
+
+    socket.addEventListener("message", (event) => {
+      lastActivity = Date.now();
+      if (typeof event.data !== "string") return;
+      if (event.data === "pong") {
+        if (settled && Date.now() - lastCacheRefresh > 40_000) {
+          lastCacheRefresh = Date.now();
+          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
+        }
+        return;
+      }
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== "object") return;
+      if (frame.type === "hello") {
+        phoneLive = frame.phone_live === true;
+        phoneConnected = frame.phone_connected === true;
+        lastCacheRefresh = Date.now();
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
+        controller.hello = frame;
+        if (!settled) {
+          settled = true;
+          clearTimeout(connectTimer);
+          resolve(controller);
+        }
+      } else if (frame.type === "presence") {
+        phoneLive = frame.phone_live === true;
+        phoneConnected = frame.phone_connected === true;
+        lastCacheRefresh = Date.now();
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
+        notifyWatchers({ type: "presence", phone_live: phoneLive, phone_connected: phoneConnected });
+      } else if (frame.type === "answer" && frame.message && typeof frame.message.id === "string") {
+        answers.set(frame.message.id, frame.message);
+        notifyWatchers({ type: "answer", message: frame.message });
+      } else if (frame.type === "pending") {
+        notifyWatchers({ type: "pending", questions: frame.questions });
+      } else if (frame.type === "revoked") {
+        try {
+          socket.close(4001, String(frame.reason || "revoked"));
+        } catch {
+          // Ignore.
+        }
+        cleanup(4001);
+      }
+    });
+
+    socket.addEventListener("close", (event) => cleanup(Number(event?.code || 0)));
+    socket.addEventListener("error", () => cleanup(1006));
+  });
+}
+
+function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes }) {
+  if (typeof globalThis.WebSocket !== "function") {
+    return Promise.resolve({ supported: false, sawHello: false, code: 0 });
+  }
+  const remaining = deadlineMs - Date.now();
+  if (remaining <= 0) return Promise.resolve({ supported: true, sawHello: true, code: 1000 });
+  let wsUrl;
+  try {
+    wsUrl = buildAgentSocketUrl(cfg.url, { session, allSessions: false, clientId });
+  } catch {
+    return Promise.resolve({ supported: false, sawHello: false, code: 0 });
+  }
+  return new Promise((resolve) => {
+    let socket;
+    try {
+      socket = new globalThis.WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${cfg.key}` },
+      });
+    } catch {
+      resolve({ supported: false, sawHello: false, code: 0 });
+      return;
+    }
+
+    let settled = false;
+    let sawHello = false;
+    let phoneLive = false;
+    let phoneConnected = false;
+    let lastActivity = Date.now();
+    let lastCacheRefresh = 0;
+
+    const deadlineTimer = setTimeout(() => {
+      try {
+        socket.close(1000, "deadline");
+      } catch {
+        // Ignore.
+      }
+      finish(1000);
+    }, remaining);
+    deadlineTimer.unref?.();
+
+    const pingTimer = setInterval(() => {
+      if (Date.now() - lastActivity > 50_000) {
+        try {
+          socket.close(1000, "ping_timeout");
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      if (socket.readyState === 1) {
+        try {
+          socket.send("ping");
+        } catch {
+          // Ignore.
+        }
+      }
+    }, 20_000);
+    pingTimer.unref?.();
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      clearInterval(pingTimer);
+      resolve({ supported: sawHello, sawHello, code });
+    };
+
+    socket.addEventListener("open", () => {
+      lastActivity = Date.now();
+    });
+
+    socket.addEventListener("message", (event) => {
+      lastActivity = Date.now();
+      if (typeof event.data !== "string") return;
+      if (event.data === "pong") {
+        if (sawHello && Date.now() - lastCacheRefresh > 40_000) {
+          lastCacheRefresh = Date.now();
+          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+        }
+        return;
+      }
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== "object") return;
+      if (frame.type === "hello") {
+        sawHello = true;
+        phoneLive = frame.phone_live === true;
+        phoneConnected = frame.phone_connected === true;
+        lastCacheRefresh = Date.now();
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+        if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+          try {
+            socket.close(1000, "notes");
+          } catch {
+            // Ignore.
+          }
+          finish(1000);
+          onNotes(frame.notes);
+        }
+      } else if (frame.type === "presence") {
+        phoneLive = frame.phone_live === true;
+        phoneConnected = frame.phone_connected === true;
+        lastCacheRefresh = Date.now();
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+      } else if (frame.type === "notes") {
+        if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+          try {
+            socket.close(1000, "notes");
+          } catch {
+            // Ignore.
+          }
+          finish(1000);
+          onNotes(frame.notes);
+        }
+      } else if (frame.type === "revoked") {
+        try {
+          socket.close(4001, String(frame.reason || "revoked"));
+        } catch {
+          // Ignore.
+        }
+        finish(4001);
+      }
+    });
+
+    socket.addEventListener("close", (event) => finish(Number(event?.code || 0)));
+    socket.addEventListener("error", () => finish(1006));
+  });
+}
+
 async function isLive() {
-  return (await call("presence", {}, 4_000)).phone_live === true;
+  const cfg = config();
+  const cached = readPresenceCache(cfg.url);
+  if (cached) return cached.phone_live === true;
+  const pres = await call("presence", {}, 4_000);
+  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
+  return pres.phone_live === true;
 }
 
 function writeOut(fd, text) {
@@ -690,19 +1076,30 @@ function describeToolActivity(toolName, input = {}) {
 async function guard(event) {
   const sessionId = String(event.session_id ?? "");
   if (!sessionId) return;
+  let cfg = null;
+  try {
+    cfg = config();
+  } catch {
+    return;
+  }
   let stopped = null;
   let phoneLive = false;
   let statusAt = 0;
   let watchdog = null;
   let cachedAt = 0;
+  const now = Date.now();
+  const localPresence = readPresenceCache(cfg.url, now);
   try {
     const cached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
     statusAt = Number(cached.statusAt ?? 0);
     watchdog = cached.watchdog ?? null;
     cachedAt = Number(cached.at ?? 0);
-    if (Date.now() - cachedAt < 15_000) {
-      stopped = cached.stopped === true;
-      phoneLive = cached.phoneLive === true;
+    const prevStopped = cached.stopped === true;
+    const prevLive = localPresence && localPresence.at > cachedAt ? localPresence.phone_live : cached.phoneLive === true;
+    const ttl = prevLive || prevStopped ? GUARD_ONLINE_TTL_MS : GUARD_OFFLINE_TTL_MS;
+    if (now - cachedAt < ttl) {
+      stopped = prevStopped;
+      phoneLive = prevLive;
     }
   } catch {
     // Not asked yet.
@@ -713,9 +1110,10 @@ async function guard(event) {
       const pres = await call("presence", { session }, 2_500, sessionId);
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
+      writePresenceCache(cfg.url, phoneLive, pres.phone_connected === true, "hook-guard");
     } catch {
       stopped = false;
-      phoneLive = false;
+      phoneLive = localPresence?.phone_live === true;
     }
     cachedAt = Date.now();
   }
@@ -746,7 +1144,7 @@ async function guard(event) {
         sessionId,
       ).catch(() => {});
     }
-    if (Date.now() - statusAt >= 25_000) {
+    if (phoneLive && Date.now() - statusAt >= 25_000) {
       const activity = describeToolActivity(event.tool_name, event.tool_input);
       if (activity) {
         await call("status", { doing: activity, session }, 2_000, sessionId).catch(() => {});
@@ -847,34 +1245,68 @@ async function permissionRequest(event) {
   }
   // You are at the keyboard: the usual dialog is in front of you.
   if (atKeyboard()) return;
-  if (!(await isLive())) return;
+  const cfg = config();
+  const cachedPresence = readPresenceCache(cfg.url);
+  if (cachedPresence && !cachedPresence.phone_live) return;
+
   const session = sessionName(event);
-  const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
-  const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
-  const deadline = Date.now() + ANSWER_SECONDS * 1000;
-  let result = await call(
-    "ask",
-    {
-      spoken,
-      text,
-      ...(context ? { context } : {}),
-      ...voiceFields,
-      choices: ["yes", "no"],
-      confirm: risky,
-      expires_in: ANSWER_SECONDS,
-      wait_seconds: 25,
-      session,
-    },
-    30_000,
-    sessionId,
-  );
-  // If Live mode flipped off between presence and ask (or mid-wait), cancel immediately and fall back to screen.
-  while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
-    const remainingMs = deadline - Date.now();
-    if (remainingMs <= 1000) break;
-    const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
-    result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+  const clientId = `perm-${stateKey(sessionId, session)}`;
+  const ws = await openAgentSocket(cfg, { session, clientId });
+  let result;
+  try {
+    if (ws) {
+      if (!ws.isLive()) return;
+    } else {
+      if (!(await isLive())) return;
+    }
+    const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
+    const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
+    const deadline = Date.now() + ANSWER_SECONDS * 1000;
+    result = await call(
+      "ask",
+      {
+        spoken,
+        text,
+        ...(context ? { context } : {}),
+        ...voiceFields,
+        choices: ["yes", "no"],
+        confirm: risky,
+        expires_in: ANSWER_SECONDS,
+        wait_seconds: ws ? 0 : 25,
+        session,
+      },
+      30_000,
+      sessionId,
+    );
+
+    if (ws && result.status === "pending" && result.phone_live !== false) {
+      const outcome = await ws.waitForAnswer(result.id, deadline);
+      if (outcome.kind === "answer") {
+        result = outcome.message;
+      } else if (outcome.kind === "removed") {
+        result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId).catch(() => result);
+      } else if (outcome.kind === "closed" && Date.now() < deadline) {
+        // Socket dropped mid-wait: fall back cleanly to HTTP get_answer for any remaining time.
+        while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 1000) break;
+          const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
+          result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+        }
+      }
+    } else {
+      // HTTP fallback: if Live mode flipped off between presence and ask (or mid-wait), cancel immediately and fall back to screen.
+      while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 1000) break;
+        const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
+        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+      }
+    }
+  } finally {
+    ws?.close();
   }
+  if (!result) return;
   if (result.status === "pending") {
     await call("cancel", { id: result.id }, 4_000, sessionId).catch(() => {});
     return;
@@ -930,17 +1362,43 @@ async function listen(session, sessionId) {
     process.exit(2);
   };
   const deadline = Date.now() + LISTEN_SECONDS * 1000;
+  const cfg = config();
+  let httpFallbackPolls = 0;
   try {
     while (Date.now() < deadline) {
       // Check notes kept from other hook calls on every iteration so concurrent calls are never missed.
       const kept = takeSaid(key);
       if (kept.length) wakeClaude(kept.join(" "));
+
+      if (httpFallbackPolls === 0) {
+        const wsOutcome = await listenOverWebSocket(cfg, {
+          session,
+          clientId: `listen-${key}`,
+          deadlineMs: deadline,
+          onNotes: (notes) => {
+            const said = notes.map((note) => String(note.text)).join(" ").trim();
+            if (said) wakeClaude(said);
+          },
+        });
+        if (wsOutcome.code === 4001) return;
+        if (wsOutcome.sawHello) {
+          if (Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, Math.min(2_000, Math.max(0, deadline - Date.now()))));
+          }
+          continue;
+        }
+        // WebSocket handshake failed or unsupported: fall back to HTTP listen for several cycles.
+        httpFallbackPolls = 5;
+      }
+
       const left = Math.max(1, Math.min(25, Math.floor((deadline - Date.now()) / 1000)));
+      if (left <= 0) break;
       const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId);
       if (heard.status === "said") {
         const said = heard.user_said.map((note) => String(note.text)).join(" ");
         wakeClaude(said);
       }
+      if (httpFallbackPolls > 0) httpFallbackPolls -= 1;
     }
   } finally {
     cleanupPid();

@@ -106,9 +106,12 @@ export function deriveSessionName(event, existingName = "") {
   if (explicitTitle && explicitTitle.length >= 2 && explicitTitle.toLowerCase() !== "antigravity") {
     return explicitTitle.slice(0, 40);
   }
+  const existingLow = String(existingName || "").trim().toLowerCase();
+  const existingIsPlaceholder =
+    !existingLow || existingLow === "antigravity" || existingLow === "antigravity chat" || existingLow === "voice chat" || existingLow === "voice";
   const existingIsGenericFolder =
-    folderName && existingName && existingName.toLowerCase() === folderName.toLowerCase();
-  if (existingName && existingName.length >= 2 && existingName.toLowerCase() !== "antigravity" && !existingIsGenericFolder) {
+    folderName && existingName && existingLow === folderName.toLowerCase();
+  if (!existingIsPlaceholder && existingName.length >= 2 && !existingIsGenericFolder) {
     return existingName;
   }
   if (prompt) {
@@ -146,12 +149,19 @@ export function upsertSessionRegistry({ tool, id, name, cwd = "", alias = "", ho
 
   const key = `${tool}:${id}`;
   const prev = doc.sessions[key];
-  const finalName = String(name || "").trim().slice(0, 40) || prev?.name || "Session";
+  const incomingName = String(name || "").trim().slice(0, 40);
+  const prevLow = String(prev?.name || "").trim().toLowerCase();
+  const prevIsPlaceholder = !prevLow || prevLow === "voice chat" || prevLow === "antigravity chat" || prevLow === "session";
+  const finalName =
+    prev?.agentNamed && !prevIsPlaceholder && !alias
+      ? prev.name
+      : incomingName || prev?.name || "Session";
   const aliases = mergeAliases(prev?.aliases, alias);
   doc.sessions[key] = {
     tool,
     id: String(id),
     name: finalName,
+    ...(prev?.agentNamed ? { agentNamed: true } : {}),
     cwd: String(cwd || prev?.cwd || ""),
     ...(aliases.length > 0 ? { aliases } : {}),
     updatedAt: now,
@@ -195,6 +205,19 @@ function apiOriginFromMcpUrl(mcpUrl) {
   }
 }
 
+/** Returns true when a fallback presence ping has a real title (never a raw user prompt snippet). */
+export function shouldPingPresenceName(event, prevEntry = null) {
+  const explicitTitle = String(event?.title || event?.conversationTitle || "").replace(/\s+/g, " ").trim();
+  if (explicitTitle && explicitTitle.length >= 2 && explicitTitle.toLowerCase() !== "antigravity") {
+    return true;
+  }
+  const prevName = String(prevEntry?.name || "").trim().toLowerCase();
+  if (prevEntry?.agentNamed && prevName && prevName !== "antigravity" && prevName !== "antigravity chat" && prevName !== "voice chat" && prevName !== "voice") {
+    return true;
+  }
+  return false;
+}
+
 /** Fetches Antigravity's live unarchived conversations using sanctioned ConversationService env vars. */
 export async function fetchLiveAntigravityConversations(env = process.env) {
   const addr = String(env.ANTIGRAVITY_LS_ADDRESS || "").trim();
@@ -208,8 +231,8 @@ export async function fetchLiveAntigravityConversations(env = process.env) {
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": csrf,
       },
-      body: JSON.stringify({ pageSize: 15, includeArchived: false }),
-      signal: AbortSignal.timeout(2500),
+      body: JSON.stringify({ pageSize: 30, includeArchived: false }),
+      signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return null;
     const body = await res.json();
@@ -381,21 +404,24 @@ async function main() {
   if (!convId) return;
 
   const path = sessionsRegistryPath(home);
-  let existingName = "";
+  let prevEntry = null;
   try {
     if (existsSync(path)) {
       const doc = JSON.parse(readFileSync(path, "utf8"));
-      existingName = String(doc?.sessions?.[`antigravity:${convId}`]?.name || "");
+      prevEntry = doc?.sessions?.[`antigravity:${convId}`] || null;
     }
   } catch {
     // Ignore.
   }
+  const existingName = String(prevEntry?.name || "");
 
   const cwd = String(event.cwd || (Array.isArray(event.workspacePaths) ? event.workspacePaths[0] : "") || "");
   const name = deriveSessionName(event, existingName);
   upsertSessionRegistry({ tool: "antigravity", id: convId, name, cwd, home });
 
-  if (!syncedLive) {
+  // Never register raw user-prompt fragments ("Review this PR and fix anything") as sessions on
+  // the Jynx server when live sync is unavailable; wait for an explicit title or agent-chosen session name.
+  if (!syncedLive && shouldPingPresenceName(event, prevEntry)) {
     const conn = loadAntigravityJynxConn(home);
     await pingPresence(conn, name);
   }

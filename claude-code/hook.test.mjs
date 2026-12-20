@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, buildPermissionVoiceFields, buildStopVoiceFields, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn } from "./hook.mjs";
+import { answerMeaning, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -234,6 +235,11 @@ test("end-to-end: hook runs from a path with spaces, denies when stopped, negati
   let mode = "stopped";
   let calls = 0;
   const server = createServer((req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -446,6 +452,11 @@ test("PermissionRequest redacts secrets in context.command and text even without
 
   const asks = [];
   const server = createServer((req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
@@ -530,4 +541,214 @@ test("buildPermissionVoiceFields and buildStopVoiceFields emit schema v9 smart v
 
   const stopErr = buildStopVoiceFields("Build failed with two Swift compiler errors.", "jynx-server", null);
   assert.equal(stopErr.tone, "heads_up");
+});
+
+function wsEncodeTextFrame(text) {
+  const payload = Buffer.from(text, "utf8");
+  if (payload.length < 126) {
+    return Buffer.concat([Buffer.from([0x81, payload.length]), payload]);
+  }
+  const header = Buffer.alloc(4);
+  header[0] = 0x81;
+  header[1] = 126;
+  header.writeUInt16BE(payload.length, 2);
+  return Buffer.concat([header, payload]);
+}
+
+function attachMockAgentWebSocket(server, onConnection) {
+  const sockets = new Set();
+  server.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    if (!key || !String(req.url || "").startsWith("/v1/agent/socket")) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("data", (buf) => {
+      if (buf.length > 0 && (buf[0] & 0x0f) === 0x08) {
+        if (!socket.destroyed) {
+          socket.write(Buffer.from([0x88, 0x00]));
+          socket.end();
+        }
+      }
+    });
+    const sendJson = (obj) => {
+      if (!socket.destroyed) socket.write(wsEncodeTextFrame(JSON.stringify(obj)));
+    };
+    onConnection({ req, socket, sendJson });
+  });
+  return () => {
+    for (const s of sockets) s.destroy();
+  };
+}
+
+test("end-to-end: hook uses hibernatable /v1/agent/socket for Listen & PermissionRequest and gates offline PreToolUse", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-hook-ws-"));
+  const hookCopy = join(dir, "hook.mjs");
+  const configPath = join(dir, "config.json");
+  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+
+  const httpTools = [];
+  const askArgs = [];
+  let wsSockets = [];
+  let wsMode = "listen";
+  const server = createServer((req, res) => {
+    if (req.method !== "POST") {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const rpc = JSON.parse(raw);
+      const toolName = rpc.params.name;
+      httpTools.push(toolName);
+      let structured = {};
+      if (toolName === "presence") {
+        structured = { phone_connected: true, phone_live: false, stopped: false };
+      } else if (toolName === "ask") {
+        askArgs.push(rpc.params.arguments);
+        structured = { id: "q_ws_1", status: "pending", phone_live: true, phone_connected: true };
+        setTimeout(() => {
+          for (const s of wsSockets) {
+            s.sendJson({
+              type: "answer",
+              message: {
+                id: "q_ws_1",
+                kind: "ask",
+                status: "answered",
+                answer: "yes",
+                answered_via: "voice",
+                phone_live: true,
+                phone_connected: true,
+                away: false,
+              },
+            });
+          }
+        }, 40);
+      } else if (toolName === "status") {
+        structured = { ok: true };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [], structuredContent: structured, isError: false } }));
+    });
+  });
+
+  const destroyWs = attachMockAgentWebSocket(server, (conn) => {
+    wsSockets.push(conn);
+    conn.socket.on("close", () => {
+      wsSockets = wsSockets.filter((s) => s !== conn);
+    });
+    if (wsMode === "listen") {
+      conn.sendJson({ type: "hello", phone_live: true, phone_connected: true, notes: [], questions: [] });
+      setTimeout(() => {
+        conn.sendJson({ type: "notes", notes: [{ id: "n_ws_1", text: "Ship the WebSocket fix", said_at: Date.now() }] });
+      }, 30);
+    } else if (wsMode === "permission") {
+      conn.sendJson({ type: "hello", phone_live: true, phone_connected: true, notes: [], questions: [] });
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const mcpUrl = `http://127.0.0.1:${port}/mcp`;
+  writeFileSync(configPath, JSON.stringify({ url: mcpUrl, key: "test-key" }));
+
+  const runIgnoreIdle = (eventName, payload) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [hookCopy, eventName], {
+        env: { ...process.env, JYNX_CONFIG: configPath, JYNX_IGNORE_IDLE: "1" },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => (stdout += d));
+      child.stderr.on("data", (d) => (stderr += d));
+      child.on("error", reject);
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+      child.stdin.end(JSON.stringify(payload));
+    });
+
+  try {
+    assert.equal(
+      buildAgentSocketUrl("https://api.getjynx.app/mcp", { session: "My app", clientId: "listen-1" }),
+      "wss://api.getjynx.app/v1/agent/socket?session=My+app&client=listen-1",
+    );
+
+    // 1. Listen wakes via /v1/agent/socket push with 0 HTTP listen calls
+    const woken = await runIgnoreIdle("Listen", { session_id: "sess-ws-1", cwd: "/tmp/my-app" });
+    assert.equal(woken.status, 2);
+    assert.match(woken.stderr, /Ship the WebSocket fix/);
+    assert.equal(httpTools.includes("listen"), false, "WebSocket Listen must not call HTTP listen");
+
+    // 2. PermissionRequest connects via /v1/agent/socket, sends ask with wait_seconds=0, and receives answer via push (0 presence / 0 get_answer calls)
+    httpTools.length = 0;
+    wsMode = "permission";
+    const perm = await runIgnoreIdle("PermissionRequest", {
+      session_id: "sess-ws-1",
+      cwd: "/tmp/my-app",
+      tool_name: "Bash",
+      tool_input: { command: "npm test" },
+    });
+    assert.equal(perm.status, 0);
+    assert.equal(JSON.parse(perm.stdout).hookSpecificOutput.decision.behavior, "allow");
+    assert.equal(askArgs.length, 1);
+    assert.equal(askArgs[0].wait_seconds, 0, "WebSocket PermissionRequest must pass wait_seconds: 0 to avoid DO waitFor billing");
+    assert.deepEqual(httpTools, ["ask"], "WebSocket PermissionRequest must skip HTTP presence and HTTP get_answer");
+
+    // 3. Offline PreToolUse skips status calls and writes offline presence cache; PermissionRequest then exits with 0 network calls
+    httpTools.length = 0;
+    const guardRes = await runIgnoreIdle("PreToolUse", {
+      session_id: "sess-offline-status",
+      cwd: "/tmp/my-app",
+      tool_name: "Bash",
+      tool_input: { command: "npm test" },
+    });
+    assert.equal(guardRes.status, 0);
+    assert.deepEqual(httpTools, ["presence"], "Offline PreToolUse must skip status push when phone_live is false");
+
+    // Local presence-cache.json now says phone_live=false: PermissionRequest should exit immediately with 0 HTTP calls
+    httpTools.length = 0;
+    const skippedPerm = await runIgnoreIdle("PermissionRequest", {
+      session_id: "sess-offline-status",
+      cwd: "/tmp/my-app",
+      tool_name: "Bash",
+      tool_input: { command: "npm test" },
+    });
+    assert.equal(skippedPerm.status, 0);
+    assert.equal(skippedPerm.stdout, "");
+    assert.deepEqual(httpTools, [], "Fresh offline presence-cache.json should avoid any network calls");
+  } finally {
+    destroyWs();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("readPresenceCache and writePresenceCache enforce URL match and TTL", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-pres-cache-"));
+  const prev = process.env.JYNX_CONFIG;
+  process.env.JYNX_CONFIG = join(dir, "config.json");
+  try {
+    const t0 = 1_700_000_000_000;
+    writePresenceCache("https://api.getjynx.app/mcp", true, true, "mac-companion", t0);
+    assert.equal(readPresenceCache("https://api.getjynx.app/mcp", t0 + 10_000)?.phone_live, true);
+    assert.equal(readPresenceCache("https://other.example/mcp", t0 + 10_000), null);
+    assert.equal(readPresenceCache("https://api.getjynx.app/mcp", t0 + 80_000), null);
+    const raw = JSON.parse(readFileSync(join(dir, "presence-cache.json"), "utf8"));
+    assert.equal(raw.source, "mac-companion");
+  } finally {
+    if (prev === undefined) delete process.env.JYNX_CONFIG;
+    else process.env.JYNX_CONFIG = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

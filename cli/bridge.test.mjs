@@ -473,6 +473,10 @@ test("createBridgeController runWebSocketOnce handles hello, presence, notes, an
     assert.equal(launched.length, 1);
     assert.equal(launched[0].project.name, "web-app");
     assert.ok(mcpCalls.some((c) => c.name === "tell"));
+    const presCache = JSON.parse(readFileSync(join(tmp, ".jynx", "presence-cache.json"), "utf8"));
+    assert.equal(presCache.url, "https://api.getjynx.app/mcp");
+    assert.equal(presCache.phone_live, false);
+    assert.equal(presCache.source, "desktop-bridge");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

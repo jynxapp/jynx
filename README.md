@@ -1,8 +1,8 @@
 # Jynx
 
-**The hands-free interface for the agentic computer.**
+**Leave your desk. Keep shipping hands-free.**
 
-Leave your desk while your AI coding agents keep working, without the tab-hopping, context overwhelm, or burnout. Jynx is a calm voice and summary-first chat layer that sits on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code Copilot, Gemini CLI, and OpenCode (never replacing them). Get concise plain-English summaries by default (drill down anytime), talk two-way with every single session individually, give each agent one of 20 fun personalities, and run seamlessly away from your Mac or right beside it.
+End tab-hopping, context rot, and screen fatigue across every AI coding harness you run. Jynx is a calm voice and summary-first chat layer that sits on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code Copilot, Gemini CLI, and OpenCode (never replacing them). Hear crisp 1 to 2 sentence plain-English briefs with calm single-sentence live captions (drill down anytime), talk two-way with every single session individually, give each agent its own on-device voice and personality, and run seamlessly on a walk (AirPods head nods, Apple Watch, CarPlay) or quietly beside your Mac, Windows, or Linux machine.
 
 - **Website:** [getjynx.app](https://getjynx.app)
 - **MCP Endpoint (Streamable HTTP + OAuth 2.1):** `https://api.getjynx.app/mcp`

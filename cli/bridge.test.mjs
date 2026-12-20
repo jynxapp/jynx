@@ -386,3 +386,94 @@ test("parseArgs parses bridge subcommands and flags", () => {
   assert.equal(a3.bridgeAction, "install");
   assert.equal(a3.dryRun, true);
 });
+
+test("createBridgeController runWebSocketOnce handles hello, presence, notes, and revocation", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ws-ctrl-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    const repoDir = join(tmp, "web-app");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_ws_test" }));
+    addApprovedProject(repoDir, { home: tmp, defaultTool: "claude" });
+
+    const mcpCalls = [];
+    const launched = [];
+    const fakeSleep = { active: false, setActive(v) { this.active = v; } };
+    const fetchImpl = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      mcpCalls.push(body.params);
+      return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { ok: true } } }) };
+    };
+
+    let createdUrl = "";
+    let createdHeaders = null;
+    class MockWebSocket {
+      constructor(url, opts) {
+        createdUrl = url;
+        createdHeaders = opts?.headers;
+        this.readyState = 1;
+        this.listeners = new Map();
+        queueMicrotask(() => {
+          this.emit("open", {});
+          this.emit("message", {
+            data: JSON.stringify({
+              type: "hello",
+              phone_live: true,
+              questions: [],
+              notes: [{ id: "n1", text: "[STATUS_QUERY] What is running?", said_at: Date.now() }],
+            }),
+          });
+          setTimeout(() => {
+            this.emit("message", { data: JSON.stringify({ type: "presence", phone_live: false }) });
+            this.emit("message", {
+              data: JSON.stringify({
+                type: "notes",
+                notes: [{ id: "n2", text: "start claude in web-app", said_at: Date.now() }],
+              }),
+            });
+            setTimeout(() => {
+              this.readyState = 3;
+              this.emit("close", { code: 4001, reason: "rekeyed" });
+            }, 25);
+          }, 25);
+        });
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type, evt) {
+        for (const fn of this.listeners.get(type) ?? []) fn(evt);
+      }
+      send() {}
+      close() {}
+    }
+
+    const ctrl = createBridgeController({
+      plat: "win32",
+      home: tmp,
+      fetchImpl,
+      detectActiveToolsImpl: () => [],
+      launchInTerminalImpl: (req) => {
+        launched.push(req);
+        return true;
+      },
+      runHeadlessTaskImpl: async () => ({ status: "completed", tool: "claude", spoken: "Done.", full: "Done." }),
+      sleepGuard: fakeSleep,
+    });
+
+    const res = await ctrl.runWebSocketOnce({ WebSocketImpl: MockWebSocket });
+    assert.match(createdUrl, /^wss:\/\/api\.getjynx\.app\/v1\/agent\/socket\?session=Windows&all_sessions=1&client=/);
+    assert.equal(createdHeaders?.Authorization, "Bearer agt_ws_test");
+    assert.equal(res.sawHello, true);
+    assert.equal(res.code, 4001);
+    assert.equal(res.reason, "unauthorized");
+    assert.equal(fakeSleep.active, false);
+    assert.equal(launched.length, 1);
+    assert.equal(launched[0].project.name, "web-app");
+    assert.ok(mcpCalls.some((c) => c.name === "tell"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1291,10 +1291,144 @@ export function createBridgeController({
 
   let phoneLive = false;
   let activeLocalTools = [];
+  let latestPending = [];
+  let currentPersona = null;
+  let activeSocket = null;
+  let stopped = false;
+  const clientId = randomUUID();
 
   function syncSleepGuard() {
     const shouldHold = keepAwake && (!keepAwakeOnlyWhileActive || activeLocalTools.length > 0 || phoneLive);
     sleepGuard.setActive(shouldHold);
+  }
+
+  async function checkStalledQuestions(cfg, pending) {
+    const stalled = stallTracker.newlyStalled(pending);
+    for (const q of stalled) {
+      const mins = Math.max(1, Math.round(stallTracker.thresholdSeconds / 60));
+      await callMcpTool({
+        url: cfg.url,
+        key: cfg.key,
+        tool: "tell",
+        args: {
+          spoken: `Heads up, ${q.agentName} has been waiting ${mins} minutes for your answer.`,
+          session: sessionName,
+        },
+        fetchImpl,
+      });
+    }
+  }
+
+  async function handleNotes(cfg, notes, persona, pending) {
+    const handled = [];
+    if (!Array.isArray(notes) || notes.length === 0) return handled;
+    const personaHint = formatPersonaHint(persona);
+    const nowMs = Date.now();
+    const projects = loadApprovedProjects({ home, projectsPath });
+
+    for (const note of notes) {
+      const text = typeof note?.text === "string" ? note.text : "";
+      if (!text) continue;
+      if (note.id) {
+        if (seenNoteIds.has(note.id)) continue;
+        seenNoteIds.add(note.id);
+        if (seenNoteIds.size > 500) {
+          const oldest = seenNoteIds.values().next().value;
+          if (oldest !== undefined) seenNoteIds.delete(oldest);
+        }
+      }
+      const isAutoLaunch = text.trim().toUpperCase().startsWith("[AUTO_LAUNCH]");
+      const maxAgeMs = isAutoLaunch ? 24 * 60 * 60 * 1000 : 120_000;
+      if (typeof note.said_at === "number" && nowMs - note.said_at > maxAgeMs) {
+        continue;
+      }
+      const noteSession = typeof note.session === "string" ? note.session.trim() : "";
+
+      if (isStatusQuery(text)) {
+        activeLocalTools = detectActiveToolsImpl();
+        const spoken = formatStatusReply({
+          query: text,
+          activeTools: activeLocalTools,
+          pendingQuestions: pending,
+          devicePhrase,
+        });
+        await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+        handled.push({ kind: "status", spoken });
+        logger(`Replied to status check: ${spoken}`);
+      } else if (isVoiceTask(text)) {
+        const parsed = parseVoiceTask(text);
+        if (parsed.prompt) {
+          const taskPromise = dispatchHeadlessTask({
+            cfg,
+            prompt: parsed.prompt,
+            targetSession: parsed.sessionName || noteSession || null,
+            toolHint: parsed.toolHint,
+            forceNew: parsed.forceNew,
+            personaHint,
+            projects,
+          }).catch((err) => {
+            logger(`Headless voice task error: ${err?.message || err}`);
+            return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+          });
+          if (awaitHeadlessTasks) {
+            handled.push({ kind: "voice_task", outcome: await taskPromise });
+          } else {
+            handled.push({ kind: "voice_task", background: true });
+          }
+        }
+      } else {
+        const launchReq = parseLaunchCommand(text, projects);
+        if (launchReq) {
+          const ok = launchInTerminalImpl(launchReq);
+          const toolDisplay = agentDisplayName(launchReq.tool);
+          if (ok) {
+            await callMcpTool({
+              url: cfg.url,
+              key: cfg.key,
+              tool: "status",
+              args: { doing: `starting ${toolDisplay}`, session: launchReq.project.name },
+              fetchImpl,
+            });
+          }
+          const spoken = ok
+            ? `Started ${toolDisplay} in ${launchReq.project.name} on ${devicePhrase}.`
+            : `Couldn't open ${launchReq.project.name} on ${devicePhrase}. Check that the folder still exists.`;
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+          handled.push({ kind: "launch", ok, project: launchReq.project.name, tool: launchReq.tool });
+          logger(spoken);
+        } else if (looksLikeLaunchCommand(text)) {
+          const spoken =
+            projects.length === 0
+              ? `No project folders are approved in ${companionName} yet. Run npx getjynx bridge add <folder> first.`
+              : `That project isn't in your approved ${companionName} folders yet. Add it with npx getjynx bridge add first.`;
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+          handled.push({ kind: "rejected_launch" });
+          logger(`Rejected unapproved launch request: ${text}`);
+        } else {
+          const parsed = parseVoiceTask(text);
+          if (parsed.prompt) {
+            const taskPromise = dispatchHeadlessTask({
+              cfg,
+              prompt: parsed.prompt,
+              targetSession: noteSession || null,
+              toolHint: null,
+              forceNew: parsed.forceNew,
+              personaHint,
+              projects,
+            }).catch((err) => {
+              logger(`Direct voice task error: ${err?.message || err}`);
+              return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+            });
+            if (awaitHeadlessTasks) {
+              handled.push({ kind: "direct_task", outcome: await taskPromise });
+            } else {
+              handled.push({ kind: "direct_task", background: true });
+            }
+          }
+        }
+      }
+    }
+    return handled;
   }
 
   async function pollOnce() {
@@ -1330,20 +1464,8 @@ export function createBridgeController({
     syncSleepGuard();
 
     const pending = await fetchPendingQuestions({ url: cfg.url, key: cfg.key, fetchImpl });
-    const stalled = stallTracker.newlyStalled(pending);
-    for (const q of stalled) {
-      const mins = Math.max(1, Math.round(stallTracker.thresholdSeconds / 60));
-      await callMcpTool({
-        url: cfg.url,
-        key: cfg.key,
-        tool: "tell",
-        args: {
-          spoken: `Heads up, ${q.agentName} has been waiting ${mins} minutes for your answer.`,
-          session: sessionName,
-        },
-        fetchImpl,
-      });
-    }
+    latestPending = pending;
+    await checkStalledQuestions(cfg, pending);
 
     const listenRes = await callMcpTool({
       url: cfg.url,
@@ -1354,117 +1476,163 @@ export function createBridgeController({
       timeoutMs: (waitSeconds + 15) * 1000,
     });
 
-    const handled = [];
-    if (listenRes.status === "ok" && Array.isArray(listenRes.data.user_said)) {
-      const personaHint = formatPersonaHint(listenRes.data.persona);
-      const nowMs = Date.now();
-      const projects = loadApprovedProjects({ home, projectsPath });
-
-      for (const note of listenRes.data.user_said) {
-        const text = typeof note?.text === "string" ? note.text : "";
-        if (!text) continue;
-        if (note.id) {
-          if (seenNoteIds.has(note.id)) continue;
-          seenNoteIds.add(note.id);
-          if (seenNoteIds.size > 500) {
-            const oldest = seenNoteIds.values().next().value;
-            if (oldest !== undefined) seenNoteIds.delete(oldest);
-          }
-        }
-        const isAutoLaunch = text.trim().toUpperCase().startsWith("[AUTO_LAUNCH]");
-        const maxAgeMs = isAutoLaunch ? 24 * 60 * 60 * 1000 : 120_000;
-        if (typeof note.said_at === "number" && nowMs - note.said_at > maxAgeMs) {
-          continue;
-        }
-        const noteSession = typeof note.session === "string" ? note.session.trim() : "";
-
-        if (isStatusQuery(text)) {
-          activeLocalTools = detectActiveToolsImpl();
-          const spoken = formatStatusReply({
-            query: text,
-            activeTools: activeLocalTools,
-            pendingQuestions: pending,
-            devicePhrase,
-          });
-          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
-          handled.push({ kind: "status", spoken });
-          logger(`Replied to status check: ${spoken}`);
-        } else if (isVoiceTask(text)) {
-          const parsed = parseVoiceTask(text);
-          if (parsed.prompt) {
-            const taskPromise = dispatchHeadlessTask({
-              cfg,
-              prompt: parsed.prompt,
-              targetSession: parsed.sessionName || noteSession || null,
-              toolHint: parsed.toolHint,
-              forceNew: parsed.forceNew,
-              personaHint,
-              projects,
-            }).catch((err) => {
-              logger(`Headless voice task error: ${err?.message || err}`);
-              return { status: "failed", tool: "claude", detail: String(err?.message || err) };
-            });
-            if (awaitHeadlessTasks) {
-              handled.push({ kind: "voice_task", outcome: await taskPromise });
-            } else {
-              handled.push({ kind: "voice_task", background: true });
-            }
-          }
-        } else {
-          const launchReq = parseLaunchCommand(text, projects);
-          if (launchReq) {
-            const ok = launchInTerminalImpl(launchReq);
-            const toolDisplay = agentDisplayName(launchReq.tool);
-            if (ok) {
-              await callMcpTool({
-                url: cfg.url,
-                key: cfg.key,
-                tool: "status",
-                args: { doing: `starting ${toolDisplay}`, session: launchReq.project.name },
-                fetchImpl,
-              });
-            }
-            const spoken = ok
-              ? `Started ${toolDisplay} in ${launchReq.project.name} on ${devicePhrase}.`
-              : `Couldn't open ${launchReq.project.name} on ${devicePhrase}. Check that the folder still exists.`;
-            await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
-            handled.push({ kind: "launch", ok, project: launchReq.project.name, tool: launchReq.tool });
-            logger(spoken);
-          } else if (looksLikeLaunchCommand(text)) {
-            const spoken =
-              projects.length === 0
-                ? `No project folders are approved in ${companionName} yet. Run npx getjynx bridge add <folder> first.`
-                : `That project isn't in your approved ${companionName} folders yet. Add it with npx getjynx bridge add first.`;
-            await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
-            handled.push({ kind: "rejected_launch" });
-            logger(`Rejected unapproved launch request: ${text}`);
-          } else {
-            const parsed = parseVoiceTask(text);
-            if (parsed.prompt) {
-              const taskPromise = dispatchHeadlessTask({
-                cfg,
-                prompt: parsed.prompt,
-                targetSession: noteSession || null,
-                toolHint: null,
-                forceNew: parsed.forceNew,
-                personaHint,
-                projects,
-              }).catch((err) => {
-                logger(`Direct voice task error: ${err?.message || err}`);
-                return { status: "failed", tool: "claude", detail: String(err?.message || err) };
-              });
-              if (awaitHeadlessTasks) {
-                handled.push({ kind: "direct_task", outcome: await taskPromise });
-              } else {
-                handled.push({ kind: "direct_task", background: true });
-              }
-            }
-          }
-        }
-      }
-    }
+    const handled =
+      listenRes.status === "ok"
+        ? await handleNotes(cfg, listenRes.data.user_said, listenRes.data.persona, pending)
+        : [];
 
     return { connected: true, phoneLive, activeLocalTools, pendingCount: pending.length, handled };
+  }
+
+  function runWebSocketOnce({ WebSocketImpl = globalThis.WebSocket } = {}) {
+    const cfg = loadJynxConfig(configPath);
+    if (!cfg) {
+      phoneLive = false;
+      syncSleepGuard();
+      logger("Missing ~/.jynx/config.json. Run `npx getjynx pair` or `npx getjynx --key <key>` first.");
+      return Promise.resolve({ supported: false, sawHello: false, connected: false, reason: "no_config", code: 0 });
+    }
+    if (typeof WebSocketImpl !== "function") {
+      return Promise.resolve({ supported: false, sawHello: false, connected: false, reason: "no_websocket", code: 0 });
+    }
+    const base = apiBaseFromMcpUrl(cfg.url);
+    if (!base) {
+      return Promise.resolve({ supported: false, sawHello: false, connected: false, reason: "invalid_url", code: 0 });
+    }
+    const wsUrlObj = new URL(base);
+    wsUrlObj.protocol = wsUrlObj.protocol === "http:" ? "ws:" : "wss:";
+    wsUrlObj.pathname = "/v1/agent/socket";
+    wsUrlObj.search = "";
+    wsUrlObj.searchParams.set("session", sessionName);
+    wsUrlObj.searchParams.set("all_sessions", "1");
+    wsUrlObj.searchParams.set("client", clientId);
+
+    return new Promise((resolve) => {
+      let socket;
+      try {
+        socket = new WebSocketImpl(wsUrlObj.toString(), {
+          headers: { Authorization: `Bearer ${cfg.key}` },
+        });
+      } catch {
+        resolve({ supported: false, sawHello: false, connected: false, reason: "connect_error", code: 0 });
+        return;
+      }
+
+      activeSocket = socket;
+      let settled = false;
+      let sawHello = false;
+      let lastActivity = Date.now();
+      let queue = Promise.resolve();
+
+      const localTimer = setInterval(() => {
+        activeLocalTools = detectActiveToolsImpl();
+        syncSleepGuard();
+        queue = queue.then(() => checkStalledQuestions(cfg, latestPending));
+      }, 30_000);
+
+      const pingTimer = setInterval(() => {
+        if (stopped) {
+          try {
+            socket.close(1000, "stopping");
+          } catch {
+            // Ignore.
+          }
+          return;
+        }
+        if (Date.now() - lastActivity > 50_000) {
+          try {
+            socket.close(1000, "ping_timeout");
+          } catch {
+            // Ignore.
+          }
+          return;
+        }
+        if (socket.readyState === 1) {
+          try {
+            socket.send("ping");
+          } catch {
+            // Ignore.
+          }
+        }
+      }, 20_000);
+
+      const finish = (code, reason) => {
+        if (settled) return;
+        settled = true;
+        clearInterval(localTimer);
+        clearInterval(pingTimer);
+        if (activeSocket === socket) activeSocket = null;
+        if (code === 4001) {
+          phoneLive = false;
+          syncSleepGuard();
+          logger("Jynx key expired or revoked. Re-pair with `npx getjynx pair`.");
+        }
+        queue.finally(() =>
+          resolve({
+            supported: sawHello,
+            sawHello,
+            connected: sawHello,
+            reason: code === 4001 ? "unauthorized" : reason,
+            code,
+          }),
+        );
+      };
+
+      socket.addEventListener("open", () => {
+        lastActivity = Date.now();
+        activeLocalTools = detectActiveToolsImpl();
+        syncSleepGuard();
+      });
+
+      socket.addEventListener("message", (event) => {
+        lastActivity = Date.now();
+        if (typeof event.data !== "string" || event.data === "pong") return;
+        let frame;
+        try {
+          frame = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (!frame || typeof frame !== "object") return;
+        if (frame.type === "hello") {
+          sawHello = true;
+          phoneLive = frame.phone_live === true;
+          activeLocalTools = detectActiveToolsImpl();
+          syncSleepGuard();
+          latestPending = parsePendingQuestions(frame);
+          if (frame.persona && typeof frame.persona === "object") currentPersona = frame.persona;
+          queue = queue.then(async () => {
+            await checkStalledQuestions(cfg, latestPending);
+            if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+              await handleNotes(cfg, frame.notes, currentPersona, latestPending);
+            }
+          });
+        } else if (frame.type === "presence") {
+          phoneLive = frame.phone_live === true;
+          syncSleepGuard();
+        } else if (frame.type === "pending") {
+          latestPending = parsePendingQuestions(frame);
+          queue = queue.then(() => checkStalledQuestions(cfg, latestPending));
+        } else if (frame.type === "persona") {
+          currentPersona = frame.persona && typeof frame.persona === "object" ? frame.persona : null;
+        } else if (frame.type === "notes") {
+          const persona = frame.persona && typeof frame.persona === "object" ? frame.persona : currentPersona;
+          if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+            queue = queue.then(() => handleNotes(cfg, frame.notes, persona, latestPending));
+          }
+        } else if (frame.type === "revoked") {
+          try {
+            socket.close(4001, String(frame.reason || "revoked"));
+          } catch {
+            // Ignore.
+          }
+          finish(4001, String(frame.reason || "revoked"));
+        }
+      });
+
+      socket.addEventListener("close", (event) => finish(Number(event?.code || 0), String(event?.reason || "closed")));
+      socket.addEventListener("error", () => finish(1006, "error"));
+    });
   }
 
   async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, personaHint, projects }) {
@@ -1553,10 +1721,19 @@ export function createBridgeController({
   }
 
   function stop() {
+    stopped = true;
+    if (activeSocket) {
+      try {
+        activeSocket.close(1000, "stopping");
+      } catch {
+        // Ignore.
+      }
+      activeSocket = null;
+    }
     sleepGuard.setActive(false);
   }
 
-  return { pollOnce, stop, sleepGuard };
+  return { pollOnce, runWebSocketOnce, stop, sleepGuard };
 }
 
 export async function runBridgeLoop(options = {}) {
@@ -1592,8 +1769,25 @@ export async function runBridgeLoop(options = {}) {
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
+  let httpFallbackPolls = 0;
   while (!stopping) {
-    const res = await controller.pollOnce();
+    let res;
+    if (httpFallbackPolls === 0) {
+      const wsRes = await controller.runWebSocketOnce();
+      if (stopping) break;
+      if (wsRes.reason === "no_config" || wsRes.reason === "unauthorized") {
+        await new Promise((r) => setTimeout(r, wsRes.reason === "unauthorized" ? 15000 : 10000));
+        continue;
+      }
+      if (wsRes.sawHello) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      httpFallbackPolls = 5;
+    }
+
+    res = await controller.pollOnce();
+    if (httpFallbackPolls > 0) httpFallbackPolls--;
     if (stopping) break;
     const delayMs = res.connected ? 2000 : res.reason === "unauthorized" ? 15000 : 10000;
     await new Promise((r) => setTimeout(r, delayMs));

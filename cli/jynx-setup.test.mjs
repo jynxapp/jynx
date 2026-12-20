@@ -32,7 +32,7 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { buildAgentSocketUrl, buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
 import { deriveSessionName, extractJynxSessionAlias, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
@@ -211,6 +211,14 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
 
     // Sidecar helpers read Antigravity's own MCP key, build clean prompts, and detect follow-ups
     assert.deepEqual(loadConnection(home), { url: DEFAULT_MCP_URL, key: "agt_ag123" });
+    assert.equal(
+      buildAgentSocketUrl("https://api.getjynx.app/mcp", { session: "Voice", allSessions: true, clientId: "c1" }),
+      "wss://api.getjynx.app/v1/agent/socket?session=Voice&all_sessions=1&client=c1",
+    );
+    assert.equal(
+      buildAgentSocketUrl("http://127.0.0.1:8799/mcp", { session: "Voice", allSessions: true }),
+      "ws://127.0.0.1:8799/v1/agent/socket?session=Voice&all_sessions=1",
+    );
     assert.equal(shortTitle("Look up news.com.au (or maybe: news dot com)"), "Voice: Look up news.com.au");
     assert.ok(buildVoicePrompt("Check news.com.au").includes("jynx.tell"));
     assert.equal(extractConversationId('{"conversation":{"id":"11111111-2222-3333-4444-555555555555"}}'), "11111111-2222-3333-4444-555555555555");

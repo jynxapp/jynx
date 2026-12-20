@@ -11,6 +11,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -423,6 +424,18 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
   return { convId, name: cleanName };
 }
 
+/** Builds the `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
+export function buildAgentSocketUrl(mcpUrl, { session = "Voice", allSessions = true, clientId = "" } = {}) {
+  const url = new URL(mcpUrl);
+  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+  url.pathname = "/v1/agent/socket";
+  url.search = "";
+  if (session) url.searchParams.set("session", session);
+  if (allSessions) url.searchParams.set("all_sessions", "1");
+  if (clientId) url.searchParams.set("client", clientId);
+  return url.toString();
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -452,6 +465,165 @@ function saveSeenNoteIds(seenSet) {
   }
 }
 
+async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
+  const now = Date.now();
+  for (const note of rawNotes) {
+    const noteId = String(note?.id || "").trim();
+    const saidAt = Number(note?.said_at || 0);
+    const text = String(note?.text || "").trim();
+    if (noteId && seenNoteIds.has(noteId)) continue;
+    if (noteId) {
+      seenNoteIds.add(noteId);
+      saveSeenNoteIds(seenNoteIds);
+    }
+    // Never replay historical notes older than 2 minutes (e.g. after first-time sidecar attach or server rollout).
+    if (saidAt > 0 && now - saidAt > MAX_NOTE_AGE_MS) {
+      log(`Skipping stale historical note ${noteId} (age=${Math.round((now - saidAt) / 1000)}s)`);
+      continue;
+    }
+    if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
+    const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
+    const statusSession = targetSession || "Voice";
+
+    log(`Heard voice request (session=${targetSession || "default"}): "${text.slice(0, 120)}"`);
+    await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
+
+    try {
+      const dispatched = await dispatchToAntigravity(text, targetSession, stateRef.lastState, persona);
+      if (dispatched?.missedSession) {
+        await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+        await callJynx(
+          conn,
+          "tell",
+          {
+            spoken: `I could not find an open Antigravity chat for ${dispatched.missedSession}, so I did not start a blank chat. Pick an active session in Jynx or say new chat to start fresh.`,
+            text: `Unmapped session "${dispatched.missedSession}" for voice request "${text}".`,
+            session: statusSession,
+          },
+          8_000,
+        ).catch(() => {});
+      } else {
+        stateRef.lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
+        saveLastState(stateRef.lastState);
+      }
+    } catch (err) {
+      log(`agentapi dispatch failed: ${err.message}`);
+      await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+      await callJynx(
+        conn,
+        "tell",
+        {
+          spoken: "I heard you on Antigravity, but couldn't deliver that to your conversation right now. Check the Jynx Voice Listener sidecar in Antigravity.",
+          text: `Jynx Voice Listener failed to dispatch "${text}": ${err.message}`,
+          session: statusSession,
+        },
+        8_000,
+      ).catch(() => {});
+    }
+  }
+}
+
+function listenOverWebSocket(conn, { clientId, onNotes }) {
+  if (typeof globalThis.WebSocket !== "function") {
+    return Promise.resolve({ supported: false, sawHello: false, code: 0 });
+  }
+  const wsUrl = buildAgentSocketUrl(conn.url, { session: "Voice", allSessions: true, clientId });
+  return new Promise((resolve) => {
+    let socket;
+    try {
+      socket = new globalThis.WebSocket(wsUrl, {
+        headers: { Authorization: `Bearer ${conn.key}` },
+      });
+    } catch {
+      resolve({ supported: false, sawHello: false, code: 0 });
+      return;
+    }
+
+    let settled = false;
+    let sawHello = false;
+    let currentPersona = null;
+    let lastActivity = Date.now();
+    let queue = Promise.resolve();
+
+    const stopWatch = setInterval(() => {
+      if (stopRequested) {
+        try {
+          socket.close(1000, "stopping");
+        } catch {
+          // Ignore.
+        }
+      }
+    }, 1_000);
+
+    const pingTimer = setInterval(() => {
+      if (Date.now() - lastActivity > 50_000) {
+        try {
+          socket.close(1000, "ping_timeout");
+        } catch {
+          // Ignore.
+        }
+        return;
+      }
+      if (socket.readyState === 1) {
+        try {
+          socket.send("ping");
+        } catch {
+          // Ignore.
+        }
+      }
+    }, 20_000);
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(pingTimer);
+      clearInterval(stopWatch);
+      queue.finally(() => resolve({ supported: sawHello, sawHello, code }));
+    };
+
+    socket.addEventListener("open", () => {
+      lastActivity = Date.now();
+    });
+
+    socket.addEventListener("message", (event) => {
+      lastActivity = Date.now();
+      if (typeof event.data !== "string" || event.data === "pong") return;
+      let frame;
+      try {
+        frame = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (!frame || typeof frame !== "object") return;
+      if (frame.type === "hello") {
+        sawHello = true;
+        if (frame.persona && typeof frame.persona === "object") currentPersona = frame.persona;
+        if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+          const p = currentPersona;
+          queue = queue.then(() => onNotes(frame.notes, p));
+        }
+      } else if (frame.type === "notes") {
+        const p = frame.persona && typeof frame.persona === "object" ? frame.persona : currentPersona;
+        if (Array.isArray(frame.notes) && frame.notes.length > 0) {
+          queue = queue.then(() => onNotes(frame.notes, p));
+        }
+      } else if (frame.type === "persona") {
+        currentPersona = frame.persona && typeof frame.persona === "object" ? frame.persona : null;
+      } else if (frame.type === "revoked") {
+        try {
+          socket.close(4001, String(frame.reason || "revoked"));
+        } catch {
+          // Ignore.
+        }
+        finish(4001);
+      }
+    });
+
+    socket.addEventListener("close", (event) => finish(Number(event?.code || 0)));
+    socket.addEventListener("error", () => finish(1006));
+  });
+}
+
 async function runLoop() {
   process.on("SIGTERM", () => {
     stopRequested = true;
@@ -462,9 +634,11 @@ async function runLoop() {
     log("Received SIGINT; stopping cleanly.");
   });
 
-  log("Starting Jynx Voice Listener sidecar for Antigravity (all_sessions mode).");
+  log("Starting Jynx Voice Listener sidecar for Antigravity (hibernatable WebSocket with HTTP fallback).");
+  const clientId = randomUUID();
   let backoffMs = 2_000;
-  let lastState = loadLastState();
+  let httpFallbackPolls = 0;
+  const stateRef = { lastState: loadLastState() };
   const seenNoteIds = loadSeenNoteIds();
 
   while (!stopRequested) {
@@ -475,70 +649,36 @@ async function runLoop() {
       continue;
     }
 
+    if (httpFallbackPolls === 0) {
+      const wsOutcome = await listenOverWebSocket(conn, {
+        clientId,
+        onNotes: (notes, persona) => processNotes(conn, notes, persona, seenNoteIds, stateRef),
+      });
+      if (stopRequested) break;
+      if (wsOutcome.code === 4001) {
+        log("Jynx key revoked or rekeyed (4001). Waiting 30s before retrying.");
+        await sleep(30_000);
+        continue;
+      }
+      if (wsOutcome.sawHello) {
+        backoffMs = 2_000;
+        await sleep(1_500);
+        continue;
+      }
+      // WebSocket handshake failed or blocked: fall back to HTTP `listen` for a few cycles before retrying WS.
+      httpFallbackPolls = 5;
+    }
+
     try {
       const heard = await callJynx(conn, "listen", { wait_seconds: 25, session: "Voice", all_sessions: true }, 35_000);
       backoffMs = 2_000;
-      if (heard.status !== "said" || !Array.isArray(heard.user_said) || heard.user_said.length === 0) {
-        continue;
-      }
-
-      const now = Date.now();
-      const persona = heard.persona && typeof heard.persona === "object" ? heard.persona : null;
-      for (const note of heard.user_said) {
-        const noteId = String(note?.id || "").trim();
-        const saidAt = Number(note?.said_at || 0);
-        const text = String(note?.text || "").trim();
-        if (noteId && seenNoteIds.has(noteId)) continue;
-        if (noteId) {
-          seenNoteIds.add(noteId);
-          saveSeenNoteIds(seenNoteIds);
-        }
-        // Never replay historical notes older than 2 minutes (e.g. after first-time sidecar attach or server rollout).
-        if (saidAt > 0 && now - saidAt > MAX_NOTE_AGE_MS) {
-          log(`Skipping stale historical note ${noteId} (age=${Math.round((now - saidAt) / 1000)}s)`);
-          continue;
-        }
-        if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
-        const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
-        const statusSession = targetSession || "Voice";
-
-        log(`Heard voice request (session=${targetSession || "default"}): "${text.slice(0, 120)}"`);
-        await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
-
-        try {
-          const dispatched = await dispatchToAntigravity(text, targetSession, lastState, persona);
-          if (dispatched?.missedSession) {
-            await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
-            await callJynx(
-              conn,
-              "tell",
-              {
-                spoken: `I could not find an open Antigravity chat for ${dispatched.missedSession}, so I did not start a blank chat. Pick an active session in Jynx or say new chat to start fresh.`,
-                text: `Unmapped session "${dispatched.missedSession}" for voice request "${text}".`,
-                session: statusSession,
-              },
-              8_000,
-            ).catch(() => {});
-          } else {
-            lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
-            saveLastState(lastState);
-          }
-        } catch (err) {
-          log(`agentapi dispatch failed: ${err.message}`);
-          await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
-          await callJynx(
-            conn,
-            "tell",
-            {
-              spoken: "I heard you on Antigravity, but couldn't deliver that to your conversation right now. Check the Jynx Voice Listener sidecar in Antigravity.",
-              text: `Jynx Voice Listener failed to dispatch "${text}": ${err.message}`,
-              session: statusSession,
-            },
-            8_000,
-          ).catch(() => {});
-        }
+      if (httpFallbackPolls > 0) httpFallbackPolls--;
+      if (heard.status === "said" && Array.isArray(heard.user_said) && heard.user_said.length > 0) {
+        const persona = heard.persona && typeof heard.persona === "object" ? heard.persona : null;
+        await processNotes(conn, heard.user_said, persona, seenNoteIds, stateRef);
       }
     } catch (err) {
+      if (httpFallbackPolls > 0) httpFallbackPolls--;
       if (err.status === 401 || err.status === 403) {
         log("Jynx key rejected (401/403). Waiting 30s before retrying.");
         await sleep(30_000);

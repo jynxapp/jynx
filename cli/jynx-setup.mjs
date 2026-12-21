@@ -25,10 +25,11 @@
  *   npx getjynx test [--message "Hello from Jynx"] [--key agt_...] [--json]
  */
 
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { encodeQrMatrix, renderQrUnicode } from "./qr.mjs";
 import {
@@ -796,6 +797,9 @@ export function parseArgs(argv) {
     rules: false,
     sidecar: false,
     ping: false,
+    list: false,
+    force: false,
+    undoTarget: "",
     json: false,
     help: false,
   };
@@ -804,7 +808,10 @@ export function parseArgs(argv) {
     if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
     else if (arg === "test" || arg === "hello") opts.command = "test";
     else if (arg === "bridge" || arg === "companion") opts.command = "bridge";
-    else if (arg === "profile" || arg === "profiles") {
+    else if (arg === "undo" || arg === "checkpoints") {
+      opts.command = "undo";
+      if (arg === "checkpoints") opts.list = true;
+    } else if (arg === "profile" || arg === "profiles") {
       opts.command = "profile";
       if (arg === "profiles") opts.profileAction = "list";
     } else if (arg === "pair") opts.command = "pair";
@@ -816,6 +823,8 @@ export function parseArgs(argv) {
     else if (arg === "--rules" || arg === "--with-rules") opts.rules = true;
     else if (arg === "--sidecar") opts.sidecar = true;
     else if (arg === "--ping") opts.ping = true;
+    else if (arg === "--list" || arg === "--ls") opts.list = true;
+    else if (arg === "--force" || arg === "-f") opts.force = true;
     else if (arg === "--no-test") opts.noTest = true;
     else if (arg === "--no-keep-awake") opts.keepAwake = false;
     else if (arg === "--always-awake") opts.keepAwakeOnlyWhileActive = false;
@@ -837,7 +846,10 @@ export function parseArgs(argv) {
     else if (arg.startsWith("--message=")) opts.message = arg.slice(10);
     else if ((arg === "--message" || arg === "-m") && argv[i + 1]) opts.message = argv[++i];
     else if (opts.command === "test" && !arg.startsWith("-") && !opts.message) opts.message = arg;
-    else if (opts.command === "bridge" && !arg.startsWith("-")) {
+    else if (opts.command === "undo" && !arg.startsWith("-") && !opts.undoTarget) {
+      if (arg.toLowerCase() === "list" || arg.toLowerCase() === "ls") opts.list = true;
+      else opts.undoTarget = arg;
+    } else if (opts.command === "bridge" && !arg.startsWith("-")) {
       if (!opts.bridgeAction) opts.bridgeAction = arg.toLowerCase();
       else if (!opts.bridgeTarget) opts.bridgeTarget = arg;
     } else if (opts.command === "profile" && !arg.startsWith("-")) {
@@ -1004,6 +1016,7 @@ export async function diagnoseSetup({
     recommendations.push("Install Jynx Desktop Bridge for keep-awake, voice launching, and session resume: npx getjynx bridge install");
   }
 
+  const checkpoints = listCheckpoints({ home });
   return {
     config,
     tools,
@@ -1022,6 +1035,10 @@ export async function diagnoseSetup({
       active: profileSummary.active,
       count: profileSummary.profiles.length,
       names: profileSummary.profiles.map((p) => p.name),
+    },
+    checkpoints: {
+      count: checkpoints.length,
+      latestSession: checkpoints[0]?.session || null,
     },
     ping: pingResult,
     recommendations,
@@ -1068,6 +1085,11 @@ export function formatDoctorReport(report) {
   if (report.profiles && report.profiles.count > 0) {
     lines.push(
       `Profiles: active=${report.profiles.active || "none"} (${report.profiles.count} saved: ${report.profiles.names.join(", ")})`,
+    );
+  }
+  if (report.checkpoints && report.checkpoints.count > 0) {
+    lines.push(
+      `Undo checkpoints: ${report.checkpoints.count} pre-turn snapshot(s) ready (latest: ${report.checkpoints.latestSession || "unknown"}; run \`npx getjynx undo\`)`,
     );
   }
   if (report.ping) {
@@ -1341,6 +1363,157 @@ export function formatProfileList(list) {
   return lines.join("\n");
 }
 
+function checkpointsDirectory(home = homedir()) {
+  return join(home, ".jynx", "checkpoints");
+}
+
+/** Lists saved pre-turn git checkpoints ordered newest-first. */
+export function listCheckpoints({ home = homedir() } = {}) {
+  const dir = checkpointsDirectory(home);
+  if (!existsSync(dir)) return [];
+  const entries = [];
+  for (const file of readdirSync(dir)) {
+    if (!file.endsWith(".json") || file === "index.json") continue;
+    const parsed = tryReadJson(join(dir, file));
+    if (!parsed.data || typeof parsed.data !== "object" || !parsed.data.repoRoot) continue;
+    entries.push(parsed.data);
+  }
+  entries.sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  return entries;
+}
+
+export function formatCheckpointList(entries) {
+  if (!entries.length) {
+    return "No pre-turn Jynx checkpoints saved yet. Checkpoints are created automatically when hooks run a prompt in a git repo.";
+  }
+  const lines = ["Saved Pre-Turn Checkpoints:"];
+  for (const c of entries) {
+    const when = c.createdAt ? new Date(c.createdAt).toISOString() : "unknown";
+    const snap = c.stashSha ? "dirty snapshot" : "clean HEAD";
+    lines.push(`  - ${c.session || basename(c.repoRoot)} | ${c.repoRoot} | ${snap} | ${when}`);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Restores the last pre-turn git checkpoint for a matching session (or latest checkpoint).
+ * Refuses to rewind past new commits unless `force` is true, and never deletes untracked
+ * files that already existed before the turn started.
+ */
+export function restoreTurnCheckpoint(
+  query = "",
+  { home = homedir(), dryRun = false, force = false } = {},
+) {
+  const entries = listCheckpoints({ home });
+  if (!entries.length) {
+    return { ok: false, error: "No pre-turn checkpoints found." };
+  }
+  const q = String(query ?? "").trim().toLowerCase();
+  let match = entries[0];
+  if (q) {
+    match =
+      entries.find((c) => String(c.session || "").toLowerCase() === q) ||
+      entries.find((c) => String(c.sessionId || "").toLowerCase() === q) ||
+      entries.find((c) => basename(String(c.repoRoot || "")).toLowerCase() === q) ||
+      entries.find((c) => String(c.session || "").toLowerCase().includes(q) || String(c.repoRoot || "").toLowerCase().includes(q));
+    if (!match) {
+      return { ok: false, error: `No checkpoint matched "${query}". Run \`npx getjynx undo --list\` to inspect available checkpoints.` };
+    }
+  }
+  const repoRoot = String(match.repoRoot || "");
+  if (!repoRoot || !existsSync(repoRoot)) {
+    return { ok: false, error: `Checkpoint repository directory no longer exists: ${repoRoot}` };
+  }
+
+  let currentHead = "";
+  try {
+    currentHead = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  } catch {
+    currentHead = "";
+  }
+  if (match.headSha && currentHead && currentHead !== match.headSha && !force) {
+    return {
+      ok: false,
+      error: `HEAD moved from ${match.headSha.slice(0, 7)} to ${currentHead.slice(0, 7)} since checkpoint. Re-run with --force to reset back to ${match.headSha.slice(0, 7)} and restore.`,
+      session: match.session,
+      repoRoot,
+      headSha: match.headSha,
+      currentHead,
+    };
+  }
+
+  const targetRef = match.stashSha || match.headSha;
+  if (!targetRef) {
+    return { ok: false, error: "Checkpoint has neither a HEAD commit nor a stash snapshot to restore." };
+  }
+
+  const preExistingUntracked = new Set(Array.isArray(match.untrackedFiles) ? match.untrackedFiles : []);
+  const diffRaw = execFileSync("git", ["-C", repoRoot, "diff", "--name-only", targetRef], { encoding: "utf8" }).trim();
+  const stagedAddedRaw = match.headSha
+    ? execFileSync("git", ["-C", repoRoot, "diff", "--cached", "--name-only", "--diff-filter=A"], { encoding: "utf8" }).trim()
+    : "";
+  const untrackedNowRaw = execFileSync("git", ["-C", repoRoot, "ls-files", "--others", "--exclude-standard"], {
+    encoding: "utf8",
+  }).trim();
+
+  const restoredFiles = diffRaw ? diffRaw.split(/\r?\n/).filter(Boolean) : [];
+  const stagedAdded = stagedAddedRaw ? stagedAddedRaw.split(/\r?\n/).filter(Boolean) : [];
+  const untrackedCandidates = new Set([
+    ...stagedAdded,
+    ...(untrackedNowRaw ? untrackedNowRaw.split(/\r?\n/).filter(Boolean) : []),
+  ]);
+  const removedUntrackedFiles = [...untrackedCandidates].filter((f) => !preExistingUntracked.has(f));
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      session: match.session,
+      repoRoot,
+      headSha: match.headSha,
+      stashSha: match.stashSha || "",
+      restoredFiles,
+      removedUntrackedFiles,
+    };
+  }
+
+  if (match.headSha && currentHead && currentHead !== match.headSha && force) {
+    execFileSync("git", ["-C", repoRoot, "reset", "--soft", match.headSha], { encoding: "utf8" });
+  }
+  if (match.headSha) {
+    execFileSync("git", ["-C", repoRoot, "reset", "--mixed", match.headSha], { encoding: "utf8" });
+  }
+  execFileSync("git", ["-C", repoRoot, "checkout", targetRef, "--", "."], { encoding: "utf8" });
+
+  const resolvedRoot = resolve(repoRoot);
+  for (const rel of removedUntrackedFiles) {
+    const abs = resolve(resolvedRoot, rel);
+    if (abs.startsWith(`${resolvedRoot}${sep}`) && existsSync(abs)) {
+      unlinkSync(abs);
+    }
+  }
+
+  const dir = checkpointsDirectory(home);
+  if (match.key) rmSync(join(dir, `${match.key}.json`), { force: true });
+  const indexPath = join(dir, "index.json");
+  const idx = tryReadJson(indexPath).data;
+  if (Array.isArray(idx)) {
+    const nextIdx = idx.filter((item) => item && item.key !== match.key);
+    writeFileSync(indexPath, `${JSON.stringify(nextIdx, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    session: match.session,
+    repoRoot,
+    headSha: match.headSha,
+    stashSha: match.stashSha || "",
+    restoredFiles,
+    removedUntrackedFiles,
+  };
+}
+
 const DEFAULT_TEST_GREETING = "You're paired and ready to go! Say sounds good anytime if you want to test talking back.";
 
 /**
@@ -1605,7 +1778,8 @@ async function main() {
         `  npx getjynx bridge [start|add <dir>|remove <name>|list|install|uninstall|status] [options]\n` +
         `  npx getjynx doctor [--ping] [--json]\n` +
         `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n` +
-        `  npx getjynx profile <list|save|use|delete> [name] [options]\n\n` +
+        `  npx getjynx profile <list|save|use|delete> [name] [options]\n` +
+        `  npx getjynx undo [session] [--list] [--dry-run] [--force] [--json]\n\n` +
         `Options:\n` +
         `  --tools <list>       Subset of: ${SUPPORTED_TOOLS.join(", ")} (default: auto-detect)\n` +
         `  --url <mcp_url>      MCP endpoint (default: ${DEFAULT_MCP_URL})\n` +
@@ -1720,6 +1894,29 @@ async function main() {
     const report = await diagnoseSetup({ ping: opts.ping });
     if (opts.json) console.log(JSON.stringify(report, null, 2));
     else console.log(formatDoctorReport(report));
+    return;
+  }
+
+  if (opts.command === "undo") {
+    if (opts.list) {
+      const entries = listCheckpoints();
+      if (opts.json) console.log(JSON.stringify({ checkpoints: entries }, null, 2));
+      else console.log(formatCheckpointList(entries));
+      return;
+    }
+    const res = restoreTurnCheckpoint(opts.undoTarget, { dryRun: opts.dryRun, force: opts.force });
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (!res.ok) {
+      console.error(`  err ${res.error}`);
+    } else {
+      const verb = res.dryRun ? "[dry-run] would restore" : "restored";
+      const total = res.restoredFiles.length + res.removedUntrackedFiles.length;
+      console.log(`  ok  ${res.session || basename(res.repoRoot)}: ${verb} pre-turn checkpoint (${total} file(s))`);
+      for (const f of res.restoredFiles) console.log(`      restored: ${f}`);
+      for (const f of res.removedUntrackedFiles) console.log(`      removed:  ${f}`);
+    }
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 

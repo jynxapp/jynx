@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, isRisky, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, formatCheckpointWakeNote, formatDiffDigest, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -749,6 +749,103 @@ test("readPresenceCache and writePresenceCache enforce URL match and TTL", () =>
   } finally {
     if (prev === undefined) delete process.env.JYNX_CONFIG;
     else process.env.JYNX_CONFIG = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace boundary guard detects out-of-workspace edits and mutating shell commands", () => {
+  const ws = "/Users/me/projects/jynx";
+  assert.equal(isOutsideWorkspace("/Users/me/projects/jynx/src/app.ts", ws), false);
+  assert.equal(isOutsideWorkspace("src/app.ts", ws), false);
+  assert.equal(isOutsideWorkspace("../other-repo/secret.ts", ws), true);
+  assert.equal(isOutsideWorkspace("~/.zshrc", ws), true);
+  assert.equal(isOutsideWorkspace("/etc/hosts", ws), true);
+
+  assert.equal(isRisky("Edit", { file_path: "../other/foo.ts" }, ws), true);
+  assert.equal(ruleFor("Edit", { file_path: "../other/foo.ts" }, ws), null);
+  assert.equal(isRisky("Edit", { file_path: "src/index.ts" }, ws), false);
+  assert.equal(ruleFor("Edit", { file_path: "src/index.ts" }, ws), "Edit");
+
+  const req = describeRequest("Edit", { file_path: "/Users/me/.zshrc", old_string: "a", new_string: "b" }, ws);
+  assert.equal(req.spoken, "Can I change the file .zshrc outside your workspace?");
+  assert.ok(req.text.includes("(outside workspace)"));
+
+  assert.equal(bashTargetsOutsideWorkspace("rm ~/notes.txt", ws), true);
+  assert.equal(bashTargetsOutsideWorkspace("mv /etc/hosts /tmp/hosts", ws), true);
+  assert.equal(bashTargetsOutsideWorkspace("rm /tmp/scratch.txt", ws), false);
+  assert.equal(bashTargetsOutsideWorkspace("rm src/old.ts", ws), false);
+});
+
+test("parseGitNumstat and buildStopVoiceFields produce blast-radius digests and escalate large edits", () => {
+  const stats = parseGitNumstat("42\t8\tsrc/auth.ts\n10\t2\tsrc/hook.mjs\n", "?? src/new.ts\n M src/auth.ts\n");
+  assert.deepEqual(stats, {
+    filesChanged: 2,
+    insertions: 52,
+    deletions: 10,
+    untrackedCount: 1,
+    files: ["auth.ts", "hook.mjs", "new.ts"],
+  });
+  const digest = formatDiffDigest(stats);
+  assert.equal(digest.summary, "2 files (+52/-10), 1 untracked: auth.ts, hook.mjs, new.ts");
+  assert.equal(digest.spoken, "2 files changed, 52 lines added and 10 removed, 1 new untracked file.");
+
+  const smallStop = buildStopVoiceFields("Fixed auth flow.", "jynx", null, stats);
+  assert.equal(smallStop.tone, "celebrate");
+  assert.ok(smallStop.spoken_details.includes("2 files changed"));
+
+  const bigStats = { filesChanged: 12, insertions: 450, deletions: 80, untrackedCount: 0, files: ["a.ts"] };
+  const bigStop = buildStopVoiceFields("Refactored auth.", "jynx", null, bigStats);
+  assert.equal(bigStop.tone, "heads_up");
+  assert.equal(bigStop.expect_reply, true);
+});
+
+test("captureTurnCheckpoint saves non-destructive pre-turn git snapshots and enriches undo wake notes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-cp-"));
+  const repo = join(dir, "repo");
+  const jynxDir = join(dir, "jynx");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(jynxDir, { recursive: true });
+  const prevCfg = process.env.JYNX_CONFIG;
+  process.env.JYNX_CONFIG = join(jynxDir, "config.json");
+
+  try {
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@getjynx.app"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Jynx Test"], { cwd: repo });
+    writeFileSync(join(repo, "app.js"), "console.log(1);\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+
+    // Pre-existing dirty tracked change + pre-existing untracked file
+    writeFileSync(join(repo, "app.js"), "console.log(2);\n");
+    writeFileSync(join(repo, "notes.txt"), "keep me\n");
+
+    const cp = captureTurnCheckpoint({ sessionId: "sess-cp-1", session: "Repo", cwd: repo, now: 1700000000000 });
+    assert.ok(cp);
+    assert.ok(cp.headSha);
+    assert.ok(cp.stashSha, "dirty tracked working tree should record a git stash create SHA");
+    assert.deepEqual(cp.untrackedFiles, ["notes.txt"]);
+
+    // Verify git stash list was NOT mutated
+    const stashList = execFileSync("git", ["-C", repo, "stash", "list"], { encoding: "utf8" }).trim();
+    assert.equal(stashList, "");
+
+    const loaded = loadTurnCheckpoint(cp.key);
+    assert.equal(loaded.stashSha, cp.stashSha);
+
+    assert.equal(isUndoPhrase("undo that last edit"), true);
+    assert.equal(isUndoPhrase("please roll back"), true);
+    assert.equal(isUndoPhrase("don't undo it"), false);
+
+    const wakeUndo = formatCheckpointWakeNote("undo the last change", loaded);
+    assert.ok(wakeUndo.includes(cp.headSha));
+    assert.ok(wakeUndo.includes(cp.stashSha));
+
+    const wakeNormal = formatCheckpointWakeNote("run the tests", loaded);
+    assert.equal(wakeNormal, 'The user said this to you by voice, through Jynx, as their next instruction: "run the tests"');
+  } finally {
+    if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
+    else process.env.JYNX_CONFIG = prevCfg;
     rmSync(dir, { recursive: true, force: true });
   }
 });

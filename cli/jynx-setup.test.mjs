@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,12 +11,14 @@ import {
   detectTools,
   diagnoseSetup,
   encodeQrMatrix,
+  formatCheckpointList,
   formatDoctorReport,
   formatProfileList,
   inspectToolConfig,
   installAntigravitySidecar,
   installSkill,
   installVoiceRules,
+  listCheckpoints,
   listProfiles,
   maskSecret,
   normalizeProfileName,
@@ -26,6 +29,7 @@ import {
   patchClaudeHooks,
   patchCodexToml,
   renderQrUnicode,
+  restoreTurnCheckpoint,
   saveProfile,
   sendTestGreeting,
   SUPPORTED_TOOLS,
@@ -796,6 +800,87 @@ test("Antigravity hook and sidecar skip raw prompt presence pings and prune arch
       syncedPayload?.sessions?.map((s) => s.name),
       ["Cloud Agents Mode"],
     );
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("parseArgs parses undo and checkpoints commands with flags", () => {
+  const undoArgs = parseArgs(["undo", "my-app", "--dry-run", "--force", "--json"]);
+  assert.equal(undoArgs.command, "undo");
+  assert.equal(undoArgs.undoTarget, "my-app");
+  assert.equal(undoArgs.dryRun, true);
+  assert.equal(undoArgs.force, true);
+  assert.equal(undoArgs.json, true);
+
+  const listArgs = parseArgs(["undo", "list"]);
+  assert.equal(listArgs.command, "undo");
+  assert.equal(listArgs.list, true);
+
+  const cpArgs = parseArgs(["checkpoints"]);
+  assert.equal(cpArgs.command, "undo");
+  assert.equal(cpArgs.list, true);
+});
+
+test("listCheckpoints and restoreTurnCheckpoint restore dirty pre-turn snapshots and preserve pre-existing untracked files", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-undo-cli-"));
+  const repo = join(home, "my-repo");
+  const cpDir = join(home, ".jynx", "checkpoints");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(cpDir, { recursive: true });
+
+  try {
+    execFileSync("git", ["init"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@getjynx.app"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Jynx Test"], { cwd: repo });
+    writeFileSync(join(repo, "index.js"), "export const v = 1;\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repo });
+    const headSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+    // Dirty tracked file + pre-existing untracked file before turn started
+    writeFileSync(join(repo, "index.js"), "export const v = 2;\n");
+    writeFileSync(join(repo, "keep.txt"), "preexisting\n");
+    const stashSha = execFileSync("git", ["-C", repo, "stash", "create"], { encoding: "utf8" }).trim();
+    assert.ok(stashSha);
+
+    const cpEntry = {
+      version: 1,
+      key: "cp1",
+      sessionId: "sess-1",
+      session: "My Repo",
+      repoRoot: repo,
+      cwd: repo,
+      headSha,
+      stashSha,
+      untrackedFiles: ["keep.txt"],
+      createdAt: 1700000000000,
+    };
+    writeFileSync(join(cpDir, "cp1.json"), JSON.stringify(cpEntry));
+    writeFileSync(join(cpDir, "index.json"), JSON.stringify([{ key: "cp1", session: "My Repo", repoRoot: repo, createdAt: 1700000000000 }]));
+
+    const listed = listCheckpoints({ home });
+    assert.equal(listed.length, 1);
+    assert.ok(formatCheckpointList(listed).includes("My Repo"));
+
+    // Simulate agent editing tracked file + creating + staging a new file during the turn
+    writeFileSync(join(repo, "index.js"), "export const v = 999;\n");
+    writeFileSync(join(repo, "agent-junk.js"), "bad code\n");
+    execFileSync("git", ["-C", repo, "add", "agent-junk.js"]);
+
+    const dry = restoreTurnCheckpoint("My Repo", { home, dryRun: true });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.dryRun, true);
+    assert.ok(dry.restoredFiles.includes("index.js"));
+    assert.ok(dry.removedUntrackedFiles.includes("agent-junk.js"));
+    assert.equal(existsSync(join(repo, "agent-junk.js")), true);
+
+    const restored = restoreTurnCheckpoint("My Repo", { home });
+    assert.equal(restored.ok, true);
+    assert.equal(readFileSync(join(repo, "index.js"), "utf8"), "export const v = 2;\n");
+    assert.equal(existsSync(join(repo, "agent-junk.js")), false);
+    assert.equal(existsSync(join(repo, "keep.txt")), true, "pre-existing untracked files must be preserved");
+    assert.equal(listCheckpoints({ home }).length, 0);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

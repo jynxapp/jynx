@@ -68,7 +68,7 @@ npx -y getjynx doctor --ping
 npx -y jynx-claude-code
 ```
 
-This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, completions, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Tell the user to start a new Claude Code session for updated hooks to take effect.
+This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, completions with file/line diff digests, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Hooks also block silent auto-allow on edits outside the workspace, scrub secrets before payloads leave the machine, and record non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`). Tell the user to start a new Claude Code session for updated hooks to take effect.
 
 ## Step 4: Install & Pair Desktop Companion (macOS, Windows, WSL2 & Linux)
 

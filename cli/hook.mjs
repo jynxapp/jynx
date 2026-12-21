@@ -15,9 +15,9 @@
 
 import { execFileSync } from "node:child_process";
 import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 
 /** How long a permission question waits for a spoken answer. */
@@ -212,6 +212,58 @@ export function buildEditDiff(filePath, oldStr, newStr) {
   return lines.join("\n").slice(0, 6000);
 }
 
+/** Resolves a path (expanding ~/) through the deepest existing parent so symlinks match cwd cleanly. */
+function resolveWithExistingParent(rawPath, baseDir = "/") {
+  let target = String(rawPath ?? "").trim();
+  if (target === "~") target = homedir();
+  else if (target.startsWith("~/") || target.startsWith("~\\")) target = join(homedir(), target.slice(2));
+  const abs = isAbsolute(target) ? resolve(target) : resolve(baseDir, target);
+  const parts = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = resolve(cursor, "..");
+    if (parent === cursor) return abs;
+    parts.unshift(basename(cursor));
+    cursor = parent;
+  }
+  try {
+    return join(realpathSync(cursor), ...parts);
+  } catch {
+    return abs;
+  }
+}
+
+/**
+ * True when a file path resolves outside the active workspace directory (`cwd`).
+ * Returns false when either `filePath` or `cwd` is missing.
+ */
+export function isOutsideWorkspace(filePath, cwd) {
+  const rawFile = String(filePath ?? "").trim();
+  const rawCwd = String(cwd ?? "").trim();
+  if (!rawFile || !rawCwd) return false;
+  const workspaceRoot = resolveWithExistingParent(rawCwd, "/");
+  const target = resolveWithExistingParent(rawFile, workspaceRoot);
+  return !(target === workspaceRoot || target.startsWith(`${workspaceRoot}${sep}`));
+}
+
+const MUTATING_BASH_RE = /\b(?:rm|mv|chmod|chown|truncate|tee|rmdir|ln)\b|\bsed\s+-i\b/;
+const SAFE_TEMP_PREFIXES = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/"];
+
+/** True when a mutating shell command explicitly targets `~/` or an absolute path outside `cwd`. */
+export function bashTargetsOutsideWorkspace(command, cwd) {
+  const rawCmd = String(command ?? "");
+  const rawCwd = String(cwd ?? "").trim();
+  if (!rawCmd || !rawCwd || !MUTATING_BASH_RE.test(rawCmd)) return false;
+  if (/(?:^|\s)(?:~\/|\$HOME\b|\$\{HOME\})/.test(rawCmd)) return true;
+  const absMatches = rawCmd.matchAll(/(?:^|\s)(['"]?)(\/[^\s'"]+)\1/g);
+  for (const m of absMatches) {
+    const p = m[2];
+    if (SAFE_TEMP_PREFIXES.some((prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix))) continue;
+    if (isOutsideWorkspace(p, rawCwd)) return true;
+  }
+  return false;
+}
+
 /** A permission prompt as it would be said aloud, its detail for the screen, and optional structured context. */
 export function describeRequest(toolName, input = {}, cwd) {
   const project = projectName(cwd);
@@ -225,10 +277,21 @@ export function describeRequest(toolName, input = {}, cwd) {
     detail = redactSecrets(String(input.command ?? ""));
     if (detail.trim()) context = { command: detail.slice(0, 2000), language: "bash" };
   } else if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
-    wants = file ? `change the file ${file}` : "change a file";
     const filePath = String(input.file_path ?? "");
     const sensitive = SENSITIVE_PATH.test(filePath);
-    detail = sensitive ? `${filePath} (diff withheld for sensitive file)` : filePath;
+    const outside = isOutsideWorkspace(filePath, cwd);
+    wants = outside
+      ? file
+        ? `change the file ${file} outside your workspace`
+        : "change a file outside your workspace"
+      : file
+        ? `change the file ${file}`
+        : "change a file";
+    detail = sensitive
+      ? `${filePath} (diff withheld for sensitive file)`
+      : outside
+        ? `${filePath} (outside workspace)`
+        : filePath;
     const rawDiff = sensitive
       ? undefined
       : toolName === "Edit" && (input.old_string !== undefined || input.new_string !== undefined)
@@ -274,15 +337,82 @@ export function sanitizeDiffText(rawDiff) {
   return redactSecrets(kept.join("")).trim();
 }
 
+/** Parses `git diff --numstat` and `git status --porcelain` into blast-radius stats. */
+export function parseGitNumstat(numstatOutput, porcelainOutput = "") {
+  const files = [];
+  const addFile = (p) => {
+    const clean = String(p ?? "").trim().replace(/^"|"$/g, "");
+    if (!clean) return;
+    const name = basename(clean);
+    if (name && !files.includes(name)) files.push(name);
+  };
+  let filesChanged = 0;
+  let insertions = 0;
+  let deletions = 0;
+  for (const line of String(numstatOutput ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const add = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const del = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    filesChanged += 1;
+    insertions += add;
+    deletions += del;
+    addFile(parts.slice(2).join("\t"));
+  }
+  let untrackedCount = 0;
+  for (const line of String(porcelainOutput ?? "").split(/\r?\n/)) {
+    if (!line.startsWith("?? ")) continue;
+    untrackedCount += 1;
+    addFile(line.slice(3));
+  }
+  if (filesChanged === 0 && untrackedCount === 0) return null;
+  return { filesChanged, insertions, deletions, untrackedCount, files };
+}
+
+/** Formats blast-radius stats into concise screen and plain-spoken strings. */
+export function formatDiffDigest(stats) {
+  if (!stats) return null;
+  const { filesChanged = 0, insertions = 0, deletions = 0, untrackedCount = 0, files = [] } = stats;
+  const fileWord = (n) => (n === 1 ? "file" : "files");
+  const summaryParts = [];
+  if (filesChanged > 0) summaryParts.push(`${filesChanged} ${fileWord(filesChanged)} (+${insertions}/-${deletions})`);
+  if (untrackedCount > 0) summaryParts.push(`${untrackedCount} untracked`);
+  const fileList = files.slice(0, 4).join(", ") + (files.length > 4 ? `, +${files.length - 4} more` : "");
+  const summary = summaryParts.join(", ") + (fileList ? `: ${fileList}` : "");
+
+  const spokenParts = [];
+  if (filesChanged > 0) {
+    spokenParts.push(`${filesChanged} ${fileWord(filesChanged)} changed, ${insertions} lines added and ${deletions} removed`);
+  }
+  if (untrackedCount > 0) {
+    spokenParts.push(`${untrackedCount} new untracked ${fileWord(untrackedCount)}`);
+  }
+  const spoken = spokenParts.length ? `${spokenParts.join(", ")}.` : "";
+  return { summary, spoken };
+}
+
 function gitDiffContext(cwd) {
-  if (!cwd) return undefined;
+  if (!cwd) return { context: undefined, stats: null, digest: null };
   try {
     const raw = execFileSync("git", ["-C", cwd, "diff", "--no-color", "-U2"], { encoding: "utf8", timeout: 700 }).trim();
     const diff = sanitizeDiffText(raw);
-    if (!diff) return undefined;
-    return { diff: diff.slice(0, 8000) };
+    let numstat = "";
+    try {
+      numstat = execFileSync("git", ["-C", cwd, "diff", "--numstat", "HEAD"], { encoding: "utf8", timeout: 700 }).trim();
+    } catch {
+      numstat = execFileSync("git", ["-C", cwd, "diff", "--numstat"], { encoding: "utf8", timeout: 700 }).trim();
+    }
+    const porcelain = execFileSync("git", ["-C", cwd, "status", "--porcelain"], { encoding: "utf8", timeout: 700 });
+    const stats = parseGitNumstat(numstat, porcelain);
+    const digest = formatDiffDigest(stats);
+    return {
+      context: diff ? { diff: diff.slice(0, 8000) } : undefined,
+      stats,
+      digest,
+    };
   } catch {
-    return undefined;
+    return { context: undefined, stats: null, digest: null };
   }
 }
 
@@ -290,9 +420,10 @@ function gitDiffContext(cwd) {
  * True for a request whose yes would be hard to undo. It is then asked as a
  * serious question: only a whole spoken phrase approves it, never a nod.
  */
-export function isRisky(toolName, input = {}) {
+export function isRisky(toolName, input = {}, cwd = undefined) {
   if (toolName === "Bash") {
     const command = String(input.command ?? "");
+    if (bashTargetsOutsideWorkspace(command, cwd)) return true;
     return [
       /\brm\s+(-[a-z]*\s+)*-[a-z]*[rf]/i,
       /\brm\s+.*(--recursive|--force|\*)/i,
@@ -310,7 +441,8 @@ export function isRisky(toolName, input = {}) {
     ].some((pattern) => pattern.test(command));
   }
   if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
-    return SENSITIVE_PATH.test(String(input.file_path ?? ""));
+    const filePath = String(input.file_path ?? "");
+    return SENSITIVE_PATH.test(filePath) || isOutsideWorkspace(filePath, cwd);
   }
   if (toolName.startsWith("mcp__")) {
     const tool = toolName.split("__").slice(2).join("__");
@@ -352,9 +484,10 @@ export function answerMeaning(answer) {
  * What "always allow" covers: the tool, and for a plain command its first two words ("npm test").
  * Returns null for chained/piped/inline-eval shell commands or sensitive file edits so they are never auto-allowed.
  */
-export function ruleFor(toolName, input = {}) {
+export function ruleFor(toolName, input = {}, cwd = undefined) {
   if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
-    if (SENSITIVE_PATH.test(String(input.file_path ?? ""))) return null;
+    const filePath = String(input.file_path ?? "");
+    if (SENSITIVE_PATH.test(filePath) || isOutsideWorkspace(filePath, cwd)) return null;
     return toolName;
   }
   if (toolName !== "Bash") return toolName;
@@ -1211,32 +1344,159 @@ export function buildPermissionVoiceFields(toolName, toolInput = {}, risky = fal
   return fields;
 }
 
+function checkpointDir() {
+  return join(stateDir(), "checkpoints");
+}
+
+function checkpointPath(key) {
+  return join(checkpointDir(), `${key}.json`);
+}
+
+/**
+ * Captures a non-destructive pre-turn git checkpoint (`git stash create` + pre-turn untracked files)
+ * so the wearer can inspect or roll back the last turn's edits via voice or `npx getjynx undo`.
+ */
+export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", now = Date.now() } = {}) {
+  if (!cwd || (!sessionId && !session)) return null;
+  try {
+    const repoRoot = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      timeout: 700,
+    }).trim();
+    if (!repoRoot) return null;
+    let headSha = "";
+    try {
+      headSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 700 }).trim();
+    } catch {
+      headSha = "";
+    }
+    let stashSha = "";
+    try {
+      stashSha = execFileSync("git", ["-C", repoRoot, "stash", "create"], { encoding: "utf8", timeout: 900 }).trim();
+    } catch {
+      stashSha = "";
+    }
+    let untrackedFiles = [];
+    try {
+      const raw = execFileSync("git", ["-C", repoRoot, "ls-files", "--others", "--exclude-standard"], {
+        encoding: "utf8",
+        timeout: 700,
+      }).trim();
+      untrackedFiles = raw ? raw.split(/\r?\n/).filter(Boolean).slice(0, 500) : [];
+    } catch {
+      untrackedFiles = [];
+    }
+    const key = stateKey(sessionId, session);
+    const entry = {
+      version: 1,
+      key,
+      sessionId: String(sessionId || ""),
+      session: String(session || ""),
+      repoRoot,
+      cwd: String(cwd),
+      headSha,
+      stashSha,
+      untrackedFiles,
+      createdAt: now,
+    };
+    const dir = checkpointDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(checkpointPath(key), `${JSON.stringify(entry, null, 2)}\n`, { mode: 0o600 });
+
+    const indexPath = join(dir, "index.json");
+    let index = [];
+    try {
+      const parsed = JSON.parse(readFileSync(indexPath, "utf8"));
+      if (Array.isArray(parsed)) index = parsed;
+    } catch {
+      // Fresh index.
+    }
+    const summary = {
+      key,
+      sessionId: entry.sessionId,
+      session: entry.session,
+      repoRoot,
+      headSha,
+      hasStashSnapshot: Boolean(stashSha),
+      createdAt: now,
+    };
+    const nextIndex = [summary, ...index.filter((item) => item && item.key !== key)].slice(0, 20);
+    writeFileSync(indexPath, `${JSON.stringify(nextIndex, null, 2)}\n`, { mode: 0o600 });
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+export function loadTurnCheckpoint(key) {
+  if (!key) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(checkpointPath(key), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when the user is asking by voice to undo or roll back recent changes. */
+export function isUndoPhrase(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return false;
+  if (/\b(don'?t|do not|never|not)\s+(?:actually\s+)?(undo|revert|roll\s*back)\b/i.test(raw)) return false;
+  return /\b(undo|revert|roll\s*back)\b/i.test(raw);
+}
+
+/** Enriches a voice wake instruction with pre-turn git checkpoint context when the user asks to undo. */
+export function formatCheckpointWakeNote(said, checkpoint = null) {
+  const base = `The user said this to you by voice, through Jynx, as their next instruction: "${said}"`;
+  if (!checkpoint || !isUndoPhrase(said)) return base;
+  const snapshotNote = checkpoint.stashSha
+    ? `pre-turn stash snapshot ${checkpoint.stashSha}`
+    : "clean working tree at HEAD";
+  const untrackedNote = Array.isArray(checkpoint.untrackedFiles) ? checkpoint.untrackedFiles.length : 0;
+  return `${base} (Pre-turn git checkpoint available in ${checkpoint.repoRoot}: HEAD=${checkpoint.headSha || "none"}, ${snapshotNote}, pre-turn untracked files=${untrackedNote}. Revert only the changes made since this checkpoint.)`;
+}
+
 /** Builds rich schema v9 voice fields for automatic Stop completion hooks. */
-export function buildStopVoiceFields(lastMessage, project, usageAlert = null) {
+export function buildStopVoiceFields(lastMessage, project, usageAlert = null, gitStats = null) {
   const spoken = usageAlert ? usageAlert.spoken : summaryLine(lastMessage);
   const plain = plainText(lastMessage);
+  const digest = !usageAlert ? formatDiffDigest(gitStats) : null;
+  const largeBlastRadius = Boolean(
+    gitStats && (gitStats.filesChanged >= 10 || gitStats.insertions + gitStats.deletions >= 400),
+  );
   let tone = "celebrate";
   if (usageAlert) tone = "blocked";
-  else if (/\b(fail(?:ed|ure)?|error|broken|blocked|stuck|couldn't|could not)\b/i.test(spoken)) tone = "heads_up";
+  else if (/\b(fail(?:ed|ure)?|error|broken|blocked|stuck|couldn't|could not)\b/i.test(spoken) || largeBlastRadius) {
+    tone = "heads_up";
+  }
 
   let spoken_details;
   if (!usageAlert && plain.length > spoken.length + 60) {
     const cleaned = scrubForSpeech(plain).slice(0, 420).trim();
     if (cleaned.length > spoken.length + 30) spoken_details = cleaned;
   }
+  if (digest?.spoken) {
+    if (spoken_details) {
+      const combined = `${spoken_details} ${digest.spoken}`.trim();
+      spoken_details = combined.slice(0, 420).trim();
+    } else {
+      spoken_details = digest.spoken.slice(0, 420).trim();
+    }
+  }
 
   return {
     spoken,
     tone,
     ...(spoken_details ? { spoken_details } : {}),
-    expect_reply: Boolean(usageAlert || spoken_details),
+    expect_reply: Boolean(usageAlert || spoken_details || largeBlastRadius),
   };
 }
 
 async function permissionRequest(event) {
   const toolName = event.tool_name ?? "a tool";
-  const risky = isRisky(toolName, event.tool_input);
-  const rule = ruleFor(toolName, event.tool_input);
+  const risky = isRisky(toolName, event.tool_input, event.cwd);
+  const rule = ruleFor(toolName, event.tool_input, event.cwd);
   const sessionId = String(event.session_id ?? "");
   // Something you said "always allow" to in this session or globally. Never a risky or un-ruleable one.
   if (!risky && rule !== null) {
@@ -1358,7 +1618,8 @@ async function listen(session, sessionId) {
     // Voice instruction resumes a stopped session immediately so the first tool call isn't denied by stale cache.
     if (sessionId) rmSync(guardPath(sessionId), { force: true });
     cleanupPid();
-    writeOut(2, `The user said this to you by voice, through Jynx, as their next instruction: "${said}"`);
+    const checkpoint = loadTurnCheckpoint(key);
+    writeOut(2, formatCheckpointWakeNote(said, checkpoint));
     process.exit(2);
   };
   const deadline = Date.now() + LISTEN_SECONDS * 1000;
@@ -1466,6 +1727,7 @@ async function main() {
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
       recordLocalSession(sessionId, session, event.cwd);
+      captureTurnCheckpoint({ sessionId, session, cwd: event.cwd });
       await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
       return;
     case "Listen":
@@ -1488,13 +1750,15 @@ async function main() {
       if (!(await isLive())) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
       const usageAlert = detectUsageAlert(event.last_assistant_message, project);
-      const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert);
-      const context = gitDiffContext(event.cwd);
+      const { context, stats, digest } = gitDiffContext(event.cwd);
+      const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert, stats);
+      const baseText = detail || (usageAlert ? usageAlert.text : `Claude Code has finished in ${project}.`);
+      const textWithDigest = digest?.summary ? `${baseText}\n\nChanges: ${digest.summary}` : baseText;
       await call(
         "tell",
         {
           ...stopFields,
-          text: detail || (usageAlert ? usageAlert.text : `Claude Code has finished in ${project}.`),
+          text: textWithDigest.slice(0, 4000),
           ...(usageAlert ? { level: usageAlert.level, needs_user: true } : {}),
           ...(context ? { context } : {}),
           session,

@@ -14,6 +14,8 @@ npx getjynx doctor --ping
 npx getjynx test
 npx getjynx profile save work
 npx getjynx profile use personal
+npx getjynx undo --list
+npx getjynx undo
 ```
 
 Prefer a walkthrough? See the [Human Setup Guide](https://getjynx.app/setup) or point your AI agent at [`https://getjynx.app/setup.md`](https://getjynx.app/setup.md).
@@ -34,6 +36,7 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 - `doctor [--ping] [--json]`: Audit configured clients, hooks, Antigravity sidecar, voice rules, Mac Companion, Desktop Bridge, saved profiles, and optional live MCP `presence` latency
 - `test [--message <text>] [--key <agent_key>] [--json]`: Check live presence and send a brief spoken test greeting to your AirPods (works immediately, even before restarting your IDE)
 - `profile <list|save|use|delete> [name] [--dry-run] [--json]`: Snapshot and switch named Work/Personal profiles in `~/.jynx/profiles.json` while preserving distinct per-agent Pro keys and E2EE config
+- `undo [session] [--list] [--dry-run] [--force] [--json]`: Inspect or restore non-destructive pre-turn git checkpoints captured automatically before each agent turn (preserving pre-existing untracked files)
 
 ### Live Voice Listeners & Session Continuity
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.

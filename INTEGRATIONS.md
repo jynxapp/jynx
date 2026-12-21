@@ -12,12 +12,12 @@ Tools exposed (7): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, 
 | Client / Agent | Connection Method | Native Hooks / Extras |
 | :--- | :--- | :--- |
 | **Claude Code** | Native plugin (`/plugin marketplace add jynxapp/jynx` + `/plugin install jynx`), `npx -y getjynx --tools claude`, or `claude mcp add --transport http jynx https://api.getjynx.app/mcp` | Voice permission prompts, completions, `PreCompact` compaction alerts & stop hooks via `npx -y jynx-claude-code` (`~/.claude/settings.json`), global rule in `~/.claude/CLAUDE.md` |
-| **OpenAI Codex CLI** | `npx -y getjynx --tools codex` or `codex mcp add jynx --url https://api.getjynx.app/mcp` | `notify` hook in `~/.codex/config.toml`, global rule in `~/.codex/AGENTS.md` |
-| **Grok Build (formerly Cursor)** | One-click `cursor://` deeplink on `getjynx.app/#connect` or `npx -y getjynx --tools grok-build` (`~/.cursor/mcp.json`) | `stop` + `beforeShellExecution` hooks in `~/.cursor/hooks.json`, global rule in `~/.cursor/rules/jynx.mdc` |
+| **OpenAI Codex CLI** | `npx -y getjynx --tools codex` or `codex mcp add jynx --url https://api.getjynx.app/mcp` | `notify` hook in `~/.codex/config.toml` (auto-normalizes `agent-turn-complete` JSON into rich AirPods `Stop` summaries, diff digests, and usage-limit alerts), global rule in `~/.codex/AGENTS.md` |
+| **Grok Build (formerly Cursor)** | One-click `cursor://` deeplink on `getjynx.app/#connect` or `npx -y getjynx --tools grok-build` (`~/.cursor/mcp.json`) | `stop`, `beforeShellExecution`, and `beforeSubmitPrompt` hooks in `~/.cursor/hooks.json` (watchdog, voice stop, diff digests, and pre-turn checkpoints), global rule in `~/.cursor/rules/jynx.mdc` |
 | **Antigravity** | `npx -y getjynx --tools antigravity` (`~/.gemini/config/mcp_config.json`) | Global rule in `~/.gemini/config/AGENTS.md`, native skill in `~/.gemini/config/skills/jynx-setup/` |
 | **Windsurf** | `npx -y getjynx --tools windsurf` (`~/.codeium/windsurf/mcp_config.json`) | Streamable HTTP + OAuth 2.1 |
 | **VS Code (Copilot Agent Mode)** | One-click `vscode:mcp/install` deeplink on `getjynx.app/#connect` or `npx -y getjynx --tools vscode` | Streamable HTTP + OAuth 2.1 |
-| **Gemini CLI** | `npx -y getjynx --tools gemini` (`~/.gemini/settings.json`) | `Notification` + `AfterAgent` hooks, global rule in `~/.gemini/GEMINI.md` |
+| **Gemini CLI** | `npx -y getjynx --tools gemini` (`~/.gemini/settings.json`) | `Notification`, `BeforeAgent`, `BeforeTool`, and `AfterAgent` hooks (watchdog, voice stop, diff digests, and pre-turn checkpoints), global rule in `~/.gemini/GEMINI.md` |
 | **OpenCode** | `npx -y getjynx --tools opencode` (`~/.config/opencode/opencode.json`) | Remote MCP server |
 | **Claude Desktop** | `npx -y getjynx --tools claude-desktop` (`claude_desktop_config.json`) | Personal preferences voice rule |
 | **Cline / Roo Code** | `npx -y getjynx --tools cline,roo` (`cline_mcp_settings.json` / `mcp_settings.json`) | Streamable HTTP + OAuth 2.1 or bearer token, optional rules in `~/Documents/Cline/Rules/jynx.md` and `~/.roo/rules/jynx.md` |
@@ -76,9 +76,9 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | **Human Setup Guide** | `https://getjynx.app/setup` (also serves Markdown via `Accept: text/markdown`) | Live |
 | **Agent Setup Guide (Markdown)** | `https://getjynx.app/setup.md` (interactive setup prompt for any AI agent) | Live |
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
-| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>`, `npx -y getjynx undo [session] [--list]` (`https://www.npmjs.com/package/getjynx`) | Live (`1.7.5`) |
+| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>`, `npx -y getjynx undo [session] [--list]` (`https://www.npmjs.com/package/getjynx`) | Live (`1.7.6`) |
 | **Windows / WSL2 / Linux Bridge** | `https://getjynx.app/windows` / `irm https://getjynx.app/install-windows.ps1 \| iex` (smart keep-awake, voice session launcher, headless `--resume`, webhook auto-launch) | Live |
-| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.5.4`) |
+| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.5.5`) |
 | **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
 | **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |

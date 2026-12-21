@@ -1200,6 +1200,121 @@ function describeToolActivity(toolName, input = {}) {
   return null;
 }
 
+/** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Grok Build / Cursor, Gemini CLI). */
+export function formatPreToolDeny(harness = "claude", reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
+  if (harness === "grok-build") {
+    return { permission: "deny", userMessage: reason, agentMessage: reason };
+  }
+  if (harness === "gemini") {
+    return { decision: "deny", reason };
+  }
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+/**
+ * Normalizes hook event names and payloads from Claude Code, OpenAI Codex CLI (`notify` JSON arg),
+ * Grok Build / Cursor (`hooks.json`), and Gemini CLI (`BeforeAgent` / `BeforeTool` / `AfterAgent`)
+ * into a single canonical event shape so every harness gets guardrails, diff digests, and checkpoints.
+ */
+export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = "") {
+  let source = rawEvent && typeof rawEvent === "object" ? rawEvent : {};
+  if (Object.keys(source).length === 0 && typeof extraArg === "string" && extraArg.trim().startsWith("{")) {
+    try {
+      const parsed = JSON.parse(extraArg);
+      if (parsed && typeof parsed === "object") source = parsed;
+    } catch {
+      // Ignore invalid CLI JSON arg.
+    }
+  }
+
+  let harness = "claude";
+  if (
+    rawEventName === "CodexNotify" ||
+    source.type === "agent-turn-complete" ||
+    typeof source["thread-id"] === "string" ||
+    typeof source["last-assistant-message"] === "string"
+  ) {
+    harness = "codex";
+  } else if (
+    rawEventName === "beforeShellExecution" ||
+    rawEventName === "beforeSubmitPrompt" ||
+    typeof source.conversation_id === "string" ||
+    Array.isArray(source.workspace_roots)
+  ) {
+    harness = "grok-build";
+  } else if (
+    ["BeforeTool", "BeforeAgent", "AfterAgent"].includes(rawEventName) ||
+    source.prompt_response !== undefined ||
+    ["BeforeTool", "BeforeAgent", "AfterAgent"].includes(source.hook_event_name)
+  ) {
+    harness = "gemini";
+  }
+
+  const HARNESS_LABELS = {
+    claude: "Claude Code",
+    codex: "Codex",
+    "grok-build": "Grok Build",
+    gemini: "Gemini CLI",
+  };
+
+  let eventName = rawEventName;
+  if (harness === "codex" && (source.type === "agent-turn-complete" || rawEventName === "CodexNotify")) {
+    eventName = "Stop";
+  } else if (rawEventName === "BeforeTool" || rawEventName === "beforeShellExecution") {
+    eventName = "PreToolUse";
+  } else if (rawEventName === "BeforeAgent" || rawEventName === "beforeSubmitPrompt") {
+    eventName = "UserPromptSubmit";
+  } else if (rawEventName === "AfterAgent" || rawEventName === "stop") {
+    eventName = "Stop";
+  }
+
+  const cwd = source.cwd || (Array.isArray(source.workspace_roots) && source.workspace_roots[0] ? String(source.workspace_roots[0]) : undefined);
+  const session_id = String(source.session_id || source["thread-id"] || source.conversation_id || source.generation_id || "");
+  const prompt =
+    source.prompt ??
+    (Array.isArray(source["input-messages"]) ? source["input-messages"].map(String).join(" ").trim() : undefined);
+  const last_assistant_message =
+    source.last_assistant_message ??
+    source["last-assistant-message"] ??
+    source.prompt_response ??
+    source.response ??
+    undefined;
+  const tool_name =
+    source.tool_name ||
+    (typeof source.command === "string" ? "Bash" : typeof source.file_path === "string" ? "Edit" : undefined);
+  const tool_input =
+    source.tool_input && typeof source.tool_input === "object"
+      ? source.tool_input
+      : typeof source.command === "string"
+        ? { command: source.command }
+        : typeof source.file_path === "string"
+          ? { file_path: source.file_path }
+          : undefined;
+
+  return {
+    eventName,
+    harness,
+    harnessLabel: HARNESS_LABELS[harness] || "Your agent",
+    event: {
+      ...source,
+      ...(cwd ? { cwd } : {}),
+      ...(session_id ? { session_id } : {}),
+      ...(prompt !== undefined ? { prompt } : {}),
+      ...(last_assistant_message !== undefined ? { last_assistant_message } : {}),
+      ...(tool_name ? { tool_name } : {}),
+      ...(tool_input ? { tool_input } : {}),
+      harness,
+      harness_label: HARNESS_LABELS[harness] || "Your agent",
+    },
+  };
+}
+
 /**
  * Runs before every tool. If you said "Jynx, stop" to this session, the tool
  * is refused and Claude Code is told to stop. Also tracks rolling tool calls
@@ -1288,17 +1403,7 @@ async function guard(event) {
     return;
   }
   saveGuardState(watchdog);
-  writeOut(
-    1,
-    JSON.stringify({
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason:
-          "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.",
-      },
-    }),
-  );
+  writeOut(1, JSON.stringify(formatPreToolDeny(event.harness)));
 }
 
 /** Extracts concise domain/tool/filename terms to boost on-device speech recognition. */
@@ -1666,7 +1771,7 @@ async function listen(session, sessionId) {
   }
 }
 
-function recordLocalSession(sessionId, session, cwd) {
+function recordLocalSession(sessionId, session, cwd, tool = "claude") {
   if (!sessionId || !session) return;
   try {
     const path = join(stateDir(), "sessions.json");
@@ -1678,8 +1783,9 @@ function recordLocalSession(sessionId, session, cwd) {
       // Fresh registry.
     }
     const now = Date.now();
-    doc.sessions[`claude:${sessionId}`] = {
-      tool: "claude",
+    const safeTool = String(tool || "claude").trim() || "claude";
+    doc.sessions[`${safeTool}:${sessionId}`] = {
+      tool: safeTool,
       id: String(sessionId),
       name: String(session).slice(0, 40),
       cwd: String(cwd || ""),
@@ -1700,13 +1806,14 @@ function recordLocalSession(sessionId, session, cwd) {
 
 async function main() {
   if (process.env.JYNX_HEADLESS_CHILD === "1") return;
-  const name = process.argv[2];
-  let event = {};
+  const rawName = process.argv[2];
+  let rawEvent = {};
   try {
-    event = JSON.parse(readFileSync(0, "utf8") || "{}");
+    rawEvent = JSON.parse(readFileSync(0, "utf8") || "{}");
   } catch {
-    // No input: nothing to go on.
+    // No stdin JSON: Codex notify passes JSON via argv[3].
   }
+  const { eventName: name, harness, harnessLabel, event } = normalizeHookInvocation(rawName, rawEvent, process.argv[3] || "");
   const project = projectName(event.cwd);
   const session = sessionName(event);
   const sessionId = String(event.session_id ?? "");
@@ -1726,7 +1833,7 @@ async function main() {
       // Stop any background listener from the previous turn and clear any cached stop.
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
-      recordLocalSession(sessionId, session, event.cwd);
+      recordLocalSession(sessionId, session, event.cwd, harness);
       captureTurnCheckpoint({ sessionId, session, cwd: event.cwd });
       await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
       return;
@@ -1743,7 +1850,7 @@ async function main() {
       await call("status", { doing: "", session }, 4_000, sessionId);
       return;
     case "Stop": {
-      recordLocalSession(sessionId, session, event.cwd);
+      recordLocalSession(sessionId, session, event.cwd, harness);
       await call("status", { doing: "", session }, 4_000, sessionId).catch(() => {});
       // You are at the keyboard, reading it on screen.
       if (atKeyboard()) return;
@@ -1752,7 +1859,7 @@ async function main() {
       const usageAlert = detectUsageAlert(event.last_assistant_message, project);
       const { context, stats, digest } = gitDiffContext(event.cwd);
       const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert, stats);
-      const baseText = detail || (usageAlert ? usageAlert.text : `Claude Code has finished in ${project}.`);
+      const baseText = detail || (usageAlert ? usageAlert.text : `${harnessLabel} has finished in ${project}.`);
       const textWithDigest = digest?.summary ? `${baseText}\n\nChanges: ${digest.summary}` : baseText;
       await call(
         "tell",

@@ -28,6 +28,8 @@ import {
   parseArgs,
   patchClaudeHooks,
   patchCodexToml,
+  patchCursorHooks,
+  patchGeminiHooks,
   renderQrUnicode,
   restoreTurnCheckpoint,
   saveProfile,
@@ -884,4 +886,22 @@ test("listCheckpoints and restoreTurnCheckpoint restore dirty pre-turn snapshots
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("patchCursorHooks and patchGeminiHooks wire PreToolUse and UserPromptSubmit parity cleanly", () => {
+  const hookPath = "/Users/me/.jynx/hook.mjs";
+  const cursor = patchCursorHooks({}, hookPath);
+  assert.ok(cursor.hooks.stop.some((e) => e.command.includes("Stop")));
+  assert.ok(cursor.hooks.beforeShellExecution.some((e) => e.command.includes("PreToolUse")));
+  assert.ok(cursor.hooks.beforeSubmitPrompt.some((e) => e.command.includes("UserPromptSubmit")));
+  const cursorRemoved = patchCursorHooks(cursor, hookPath, true);
+  assert.equal(cursorRemoved.hooks, undefined);
+
+  const gemini = patchGeminiHooks({}, hookPath);
+  assert.ok(gemini.hooks.Notification.some((e) => e.hooks[0].command.includes("Notification")));
+  assert.ok(gemini.hooks.BeforeAgent.some((e) => e.hooks[0].command.includes("UserPromptSubmit")));
+  assert.ok(gemini.hooks.BeforeTool.some((e) => e.hooks[0].command.includes("PreToolUse")));
+  assert.ok(gemini.hooks.AfterAgent.some((e) => e.hooks[0].command.includes("Stop")));
+  const geminiRemoved = patchGeminiHooks(gemini, hookPath, true);
+  assert.equal(geminiRemoved.hooks, undefined);
 });

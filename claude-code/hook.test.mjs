@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, formatCheckpointWakeNote, formatDiffDigest, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, formatCheckpointWakeNote, formatDiffDigest, formatPreToolDeny, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -848,4 +848,60 @@ test("captureTurnCheckpoint saves non-destructive pre-turn git snapshots and enr
     else process.env.JYNX_CONFIG = prevCfg;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("normalizeHookInvocation adapts Codex CLI, Grok Build (Cursor), and Gemini CLI payloads cleanly", () => {
+  // 1. Codex CLI passes agent-turn-complete JSON as process.argv[3]
+  const codexArg = JSON.stringify({
+    type: "agent-turn-complete",
+    "thread-id": "codex-thread-42",
+    cwd: "/Users/me/billing-api",
+    "input-messages": ["Fix Stripe webhook retries"],
+    "last-assistant-message": "Fixed Stripe retries and verified tests pass.",
+  });
+  const codex = normalizeHookInvocation("Notification", {}, codexArg);
+  assert.equal(codex.eventName, "Stop");
+  assert.equal(codex.harness, "codex");
+  assert.equal(codex.harnessLabel, "Codex");
+  assert.equal(codex.event.session_id, "codex-thread-42");
+  assert.equal(codex.event.cwd, "/Users/me/billing-api");
+  assert.equal(codex.event.last_assistant_message, "Fixed Stripe retries and verified tests pass.");
+
+  // 2. Grok Build (Cursor) beforeShellExecution & beforeSubmitPrompt
+  const cursorTool = normalizeHookInvocation("beforeShellExecution", {
+    conversation_id: "cur-99",
+    workspace_roots: ["/Users/me/web-app"],
+    command: "rm -rf /tmp/cache",
+  });
+  assert.equal(cursorTool.eventName, "PreToolUse");
+  assert.equal(cursorTool.harness, "grok-build");
+  assert.equal(cursorTool.event.session_id, "cur-99");
+  assert.equal(cursorTool.event.cwd, "/Users/me/web-app");
+  assert.equal(cursorTool.event.tool_name, "Bash");
+  assert.deepEqual(cursorTool.event.tool_input, { command: "rm -rf /tmp/cache" });
+
+  const cursorDeny = formatPreToolDeny("grok-build", "Stopped by voice");
+  assert.equal(cursorDeny.permission, "deny");
+  assert.equal(cursorDeny.agentMessage, "Stopped by voice");
+
+  // 3. Gemini CLI BeforeAgent, BeforeTool, AfterAgent
+  const geminiPrompt = normalizeHookInvocation("BeforeAgent", {
+    session_id: "gem-1",
+    cwd: "/Users/me/ml-service",
+    prompt: "Add unit tests for inference",
+  });
+  assert.equal(geminiPrompt.eventName, "UserPromptSubmit");
+  assert.equal(geminiPrompt.harness, "gemini");
+
+  const geminiAfter = normalizeHookInvocation("AfterAgent", {
+    session_id: "gem-1",
+    cwd: "/Users/me/ml-service",
+    prompt_response: "Added 12 inference unit tests and all pass.",
+  });
+  assert.equal(geminiAfter.eventName, "Stop");
+  assert.equal(geminiAfter.event.last_assistant_message, "Added 12 inference unit tests and all pass.");
+
+  const geminiDeny = formatPreToolDeny("gemini", "Stopped by voice");
+  assert.equal(geminiDeny.decision, "deny");
+  assert.equal(geminiDeny.reason, "Stopped by voice");
 });

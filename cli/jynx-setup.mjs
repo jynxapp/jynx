@@ -365,7 +365,11 @@ export function patchCursorHooks(hooksDoc, hookPath, uninstall = false) {
   next.version = next.version ?? 1;
   const hooks = next.hooks ?? {};
   const isJynx = (entry) => String(entry?.command ?? "").includes("hook.mjs") && String(entry?.command ?? "").includes(".jynx");
-  for (const [cursorEvent, jynxEvent] of [["stop", "Stop"], ["beforeShellExecution", "PreToolUse"]]) {
+  for (const [cursorEvent, jynxEvent] of [
+    ["stop", "Stop"],
+    ["beforeShellExecution", "PreToolUse"],
+    ["beforeSubmitPrompt", "UserPromptSubmit"],
+  ]) {
     const existing = Array.isArray(hooks[cursorEvent]) ? hooks[cursorEvent].filter((e) => !isJynx(e)) : [];
     if (!uninstall) {
       existing.push({ command: `node ${JSON.stringify(hookPath)} ${jynxEvent}` });
@@ -385,7 +389,12 @@ export function patchGeminiHooks(settings, hookPath, uninstall = false) {
   const isJynxEntry = (entry) =>
     Array.isArray(entry?.hooks) &&
     entry.hooks.some((h) => String(h.command ?? "").includes("hook.mjs") && String(h.command ?? "").includes(".jynx"));
-  for (const [geminiEvent, jynxEvent] of [["Notification", "Notification"], ["AfterAgent", "Stop"]]) {
+  for (const [geminiEvent, jynxEvent] of [
+    ["Notification", "Notification"],
+    ["BeforeAgent", "UserPromptSubmit"],
+    ["BeforeTool", "PreToolUse"],
+    ["AfterAgent", "Stop"],
+  ]) {
     const existing = Array.isArray(hooks[geminiEvent]) ? hooks[geminiEvent].filter((e) => !isJynxEntry(e)) : [];
     if (!uninstall) {
       existing.push({ hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} ${jynxEvent}`, timeout: 10 }] });

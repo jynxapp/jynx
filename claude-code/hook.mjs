@@ -1200,12 +1200,12 @@ function describeToolActivity(toolName, input = {}) {
   return null;
 }
 
-/** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Grok Build / Cursor, Gemini CLI). */
+/** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Antigravity, Grok Build / Cursor, Gemini CLI). */
 export function formatPreToolDeny(harness = "claude", reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
   if (harness === "grok-build") {
     return { permission: "deny", userMessage: reason, agentMessage: reason };
   }
-  if (harness === "gemini") {
+  if (harness === "gemini" || harness === "antigravity") {
     return { decision: "deny", reason };
   }
   return {
@@ -1218,7 +1218,7 @@ export function formatPreToolDeny(harness = "claude", reason = "The user said st
 }
 
 /**
- * Normalizes hook event names and payloads from Claude Code, OpenAI Codex CLI (`notify` JSON arg),
+ * Normalizes hook event names and payloads from Claude Code, Antigravity, OpenAI Codex CLI (`notify` JSON arg),
  * Grok Build / Cursor (`hooks.json`), and Gemini CLI (`BeforeAgent` / `BeforeTool` / `AfterAgent`)
  * into a single canonical event shape so every harness gets guardrails, diff digests, and checkpoints.
  */
@@ -1235,6 +1235,14 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
 
   let harness = "claude";
   if (
+    rawEventName === "AntigravityPreInvocation" ||
+    rawEventName === "AntigravityPreTool" ||
+    typeof source.rootConversationId === "string" ||
+    typeof source.conversationId === "string" ||
+    Array.isArray(source.workspacePaths)
+  ) {
+    harness = "antigravity";
+  } else if (
     rawEventName === "CodexNotify" ||
     source.type === "agent-turn-complete" ||
     typeof source["thread-id"] === "string" ||
@@ -1258,13 +1266,18 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
 
   const HARNESS_LABELS = {
     claude: "Claude Code",
+    antigravity: "Antigravity",
     codex: "Codex",
     "grok-build": "Grok Build",
     gemini: "Gemini CLI",
   };
 
   let eventName = rawEventName;
-  if (harness === "codex" && (source.type === "agent-turn-complete" || rawEventName === "CodexNotify")) {
+  if (rawEventName === "AntigravityPreInvocation") {
+    eventName = "UserPromptSubmit";
+  } else if (rawEventName === "AntigravityPreTool") {
+    eventName = "PreToolUse";
+  } else if (harness === "codex" && (source.type === "agent-turn-complete" || rawEventName === "CodexNotify")) {
     eventName = "Stop";
   } else if (rawEventName === "BeforeTool" || rawEventName === "beforeShellExecution") {
     eventName = "PreToolUse";
@@ -1274,10 +1287,22 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     eventName = "Stop";
   }
 
-  const cwd = source.cwd || (Array.isArray(source.workspace_roots) && source.workspace_roots[0] ? String(source.workspace_roots[0]) : undefined);
-  const session_id = String(source.session_id || source["thread-id"] || source.conversation_id || source.generation_id || "");
+  const cwd =
+    source.cwd ||
+    (Array.isArray(source.workspacePaths) && source.workspacePaths[0] ? String(source.workspacePaths[0]) : undefined) ||
+    (Array.isArray(source.workspace_roots) && source.workspace_roots[0] ? String(source.workspace_roots[0]) : undefined);
+  const session_id = String(
+    source.session_id ||
+      source.rootConversationId ||
+      source.conversationId ||
+      source["thread-id"] ||
+      source.conversation_id ||
+      source.generation_id ||
+      "",
+  );
   const prompt =
     source.prompt ??
+    source.lastUserInput ??
     (Array.isArray(source["input-messages"]) ? source["input-messages"].map(String).join(" ").trim() : undefined);
   const last_assistant_message =
     source.last_assistant_message ??
@@ -1285,17 +1310,38 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     source.prompt_response ??
     source.response ??
     undefined;
-  const tool_name =
-    source.tool_name ||
-    (typeof source.command === "string" ? "Bash" : typeof source.file_path === "string" ? "Edit" : undefined);
-  const tool_input =
-    source.tool_input && typeof source.tool_input === "object"
-      ? source.tool_input
-      : typeof source.command === "string"
+
+  const agToolCall = source.toolCall || source.tool_call || null;
+  const agRawName = String(agToolCall?.name || source.toolName || "").trim();
+  const agRawArgs = (agToolCall?.args || source.toolInput || {}) && typeof (agToolCall?.args || source.toolInput) === "object"
+    ? (agToolCall?.args || source.toolInput)
+    : {};
+
+  let tool_name = source.tool_name;
+  let tool_input = source.tool_input && typeof source.tool_input === "object" ? source.tool_input : undefined;
+  if (!tool_name && harness === "antigravity" && agRawName) {
+    if (agRawName === "run_command") {
+      tool_name = "Bash";
+      tool_input = { command: String(agRawArgs.CommandLine ?? agRawArgs.command ?? "") };
+    } else if (/^(?:edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file)$/i.test(agRawName)) {
+      tool_name = "Edit";
+      tool_input = { file_path: String(agRawArgs.Path ?? agRawArgs.TargetFile ?? agRawArgs.file_path ?? "") };
+    } else {
+      tool_name = agRawName;
+      tool_input = agRawArgs;
+    }
+  }
+  if (!tool_name) {
+    tool_name = typeof source.command === "string" ? "Bash" : typeof source.file_path === "string" ? "Edit" : undefined;
+  }
+  if (!tool_input) {
+    tool_input =
+      typeof source.command === "string"
         ? { command: source.command }
         : typeof source.file_path === "string"
           ? { file_path: source.file_path }
           : undefined;
+  }
 
   return {
     eventName,
@@ -1400,6 +1446,23 @@ async function guard(event) {
       }
     }
     saveGuardState(nextState, nextStatusAt);
+    if (event.harness === "antigravity" && event.tool_name === "Edit") {
+      const targetPath = String(event.tool_input?.file_path ?? "");
+      const allowedRoots = [
+        ...(Array.isArray(event.workspacePaths) ? event.workspacePaths : []),
+        ...(event.cwd ? [event.cwd] : []),
+        ...(event.artifactDirectoryPath ? [event.artifactDirectoryPath] : []),
+      ].filter(Boolean);
+      if (targetPath && allowedRoots.length > 0 && allowedRoots.every((root) => isOutsideWorkspace(targetPath, root))) {
+        writeOut(
+          1,
+          JSON.stringify({
+            decision: "force_ask",
+            reason: `Jynx Workspace Boundary Guard: ${basename(targetPath)} is outside the active workspace.`,
+          }),
+        );
+      }
+    }
     return;
   }
   saveGuardState(watchdog);
@@ -1461,9 +1524,15 @@ function checkpointPath(key) {
  * Captures a non-destructive pre-turn git checkpoint (`git stash create` + pre-turn untracked files)
  * so the wearer can inspect or roll back the last turn's edits via voice or `npx getjynx undo`.
  */
-export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", now = Date.now() } = {}) {
+export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", prompt = "", preserveSamePrompt = false, now = Date.now() } = {}) {
   if (!cwd || (!sessionId && !session)) return null;
   try {
+    const key = stateKey(sessionId, session);
+    const promptHash = prompt ? createHash("sha256").update(String(prompt)).digest("hex").slice(0, 16) : "";
+    if (preserveSamePrompt && promptHash) {
+      const existing = loadTurnCheckpoint(key);
+      if (existing && existing.promptHash === promptHash) return existing;
+    }
     const repoRoot = execFileSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
       encoding: "utf8",
       timeout: 700,
@@ -1491,7 +1560,6 @@ export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", 
     } catch {
       untrackedFiles = [];
     }
-    const key = stateKey(sessionId, session);
     const entry = {
       version: 1,
       key,
@@ -1502,6 +1570,7 @@ export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", 
       headSha,
       stashSha,
       untrackedFiles,
+      ...(promptHash ? { promptHash } : {}),
       createdAt: now,
     };
     const dir = checkpointDir();
@@ -1834,7 +1903,13 @@ async function main() {
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
       recordLocalSession(sessionId, session, event.cwd, harness);
-      captureTurnCheckpoint({ sessionId, session, cwd: event.cwd });
+      captureTurnCheckpoint({
+        sessionId,
+        session,
+        cwd: event.cwd,
+        prompt: event.prompt,
+        preserveSamePrompt: harness === "antigravity",
+      });
       await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
       return;
     case "Listen":

@@ -905,3 +905,19 @@ test("patchCursorHooks and patchGeminiHooks wire PreToolUse and UserPromptSubmit
   const geminiRemoved = patchGeminiHooks(gemini, hookPath, true);
   assert.equal(geminiRemoved.hooks, undefined);
 });
+
+test("installAntigravitySidecar wires PreInvocation and PreToolUse guard-hook parity", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-guard-"));
+  try {
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+    installAntigravitySidecar({ home });
+    const hooksPath = join(home, ".gemini", "config", "hooks.json");
+    const hooks = JSON.parse(readFileSync(hooksPath, "utf8"));
+    const tracker = hooks["jynx-session-tracker"];
+    assert.ok(tracker.PreInvocation?.[0]?.command.includes("AntigravityPreInvocation"));
+    assert.ok(tracker.PreToolUse?.[0]?.hooks?.[0]?.command.includes("AntigravityPreTool"));
+    assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "guard-hook.mjs")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

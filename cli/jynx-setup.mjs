@@ -92,10 +92,11 @@ export function installAntigravitySidecar({
   const sidecarDir = join(configDir, "sidecars", "jynx-voice-listener");
   const listenerDest = join(sidecarDir, "listener.mjs");
   const hookDest = join(sidecarDir, "hook.mjs");
+  const guardHookDest = join(sidecarDir, "guard-hook.mjs");
   const manifestPath = join(sidecarDir, "sidecar.json");
   const configJsonPath = join(configDir, "config.json");
   const hooksJsonPath = join(configDir, "hooks.json");
-  const files = [manifestPath, listenerDest, hookDest, hooksJsonPath, configJsonPath];
+  const files = [manifestPath, listenerDest, hookDest, guardHookDest, hooksJsonPath, configJsonPath];
 
   if (!dryRun) {
     if (uninstall) {
@@ -118,9 +119,12 @@ export function installAntigravitySidecar({
       mkdirSync(sidecarDir, { recursive: true });
       copyFileSync(src, listenerDest);
       if (existsSync(hookSrc)) copyFileSync(hookSrc, hookDest);
+      const guardSrc = defaultHookSource();
+      if (existsSync(guardSrc)) copyFileSync(guardSrc, guardHookDest);
       try {
         chmodSync(listenerDest, 0o755);
         if (existsSync(hookDest)) chmodSync(hookDest, 0o755);
+        if (existsSync(guardHookDest)) chmodSync(guardHookDest, 0o755);
       } catch {
         // Windows ignores POSIX mode bits.
       }
@@ -147,9 +151,21 @@ export function installAntigravitySidecar({
       if (existsSync(hookDest)) {
         const hooksDoc = readJsonSafe(hooksJsonPath);
         const hookCmd = `${JSON.stringify(nodeBin)} ${JSON.stringify(hookDest)}`;
+        const guardBase = existsSync(guardHookDest) ? `${JSON.stringify(nodeBin)} ${JSON.stringify(guardHookDest)}` : "";
         hooksDoc["jynx-session-tracker"] = {
           enabled: true,
           SessionStart: [{ type: "command", command: hookCmd, timeout: 5 }],
+          ...(guardBase
+            ? {
+                PreInvocation: [{ type: "command", command: `${guardBase} AntigravityPreInvocation`, timeout: 5 }],
+                PreToolUse: [
+                  {
+                    matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
+                    hooks: [{ type: "command", command: `${guardBase} AntigravityPreTool`, timeout: 5 }],
+                  },
+                ],
+              }
+            : {}),
           Stop: [{ type: "command", command: hookCmd, timeout: 5 }],
           PostToolUse: [
             {

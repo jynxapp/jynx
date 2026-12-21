@@ -904,4 +904,37 @@ test("normalizeHookInvocation adapts Codex CLI, Grok Build (Cursor), and Gemini 
   const geminiDeny = formatPreToolDeny("gemini", "Stopped by voice");
   assert.equal(geminiDeny.decision, "deny");
   assert.equal(geminiDeny.reason, "Stopped by voice");
+
+  // 4. Antigravity PreInvocation & PreToolUse (run_command, edit_file, deny)
+  const agPrompt = normalizeHookInvocation("AntigravityPreInvocation", {
+    conversationId: "ag-conv-7",
+    workspacePaths: ["/Users/me/jynx-server"],
+    lastUserInput: "Fix the auth flow",
+  });
+  assert.equal(agPrompt.eventName, "UserPromptSubmit");
+  assert.equal(agPrompt.harness, "antigravity");
+  assert.equal(agPrompt.event.session_id, "ag-conv-7");
+  assert.equal(agPrompt.event.cwd, "/Users/me/jynx-server");
+  assert.equal(agPrompt.event.prompt, "Fix the auth flow");
+
+  const agCmd = normalizeHookInvocation("AntigravityPreTool", {
+    conversationId: "ag-conv-7",
+    workspacePaths: ["/Users/me/jynx-server"],
+    toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+  });
+  assert.equal(agCmd.eventName, "PreToolUse");
+  assert.equal(agCmd.event.tool_name, "Bash");
+  assert.deepEqual(agCmd.event.tool_input, { command: "npm test" });
+
+  const agEdit = normalizeHookInvocation("AntigravityPreTool", {
+    conversationId: "ag-conv-7",
+    workspacePaths: ["/Users/me/jynx-server"],
+    toolCall: { name: "edit_file", args: { Path: "/Users/me/.zshrc" } },
+  });
+  assert.equal(agEdit.event.tool_name, "Edit");
+  assert.deepEqual(agEdit.event.tool_input, { file_path: "/Users/me/.zshrc" });
+
+  const agDeny = formatPreToolDeny("antigravity", "Stopped by voice");
+  assert.equal(agDeny.decision, "deny");
+  assert.equal(agDeny.reason, "Stopped by voice");
 });

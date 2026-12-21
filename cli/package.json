@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "Layer Jynx hands-free voice summaries and per-session control on top of Claude Code, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code, Gemini CLI, and OpenCode in one command",
   "type": "module",
   "license": "MIT",

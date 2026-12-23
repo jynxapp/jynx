@@ -117,7 +117,7 @@ Rule block to install:
 ## Jynx Voice Companion
 Before asking a question, requesting approval, or finishing a long task, call `jynx.presence`.
 If the user is Live (or away from their desk):
-- Call `jynx.status` with a short 3 to 5 word label while working on multi-step tasks.
+- Call `jynx.status` with a short 3 to 5 word label (plus optional `progress` 0..1 and `step` like `"Step 2 of 4"`) only on meaningful phase changes or milestones (for example researching, editing files, running tests, building, or deploying), roughly every 10 to 20 seconds on longer tasks. Never spam rapid intermediate file reads or trivial steps. Status updates stay visual-only on the user's phone and Lock Screen by default without interrupting.
 - Call `jynx.ask` followed by `jynx.get_answer` for decisions or approvals instead of waiting silently on screen. Keep spoken prompts to 1 to 2 natural sentences; pass code diffs or details in structured context rather than reading them aloud.
 - Call `jynx.tell` with a brief 1 to 2 sentence spoken update when a task finishes, tests fail, or a PR is ready.
 - Never read raw markdown, backticks, or full file paths aloud.

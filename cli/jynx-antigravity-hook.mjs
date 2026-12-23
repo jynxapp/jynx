@@ -92,7 +92,10 @@ export function friendlySessionName(raw) {
   let clean = words.join(" ").replace(/[:,\-–—]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
   clean = clean[0].toUpperCase() + clean.slice(1);
-  return clean.slice(0, 32).trim();
+  if (clean.length <= 40) return clean;
+  const cut = clean.slice(0, 40);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace >= 12 ? cut.slice(0, lastSpace) : cut).trim();
 }
 
 export function deriveSessionName(event, existingName = "") {

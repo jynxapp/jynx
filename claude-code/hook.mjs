@@ -1182,22 +1182,204 @@ function guardPath(sessionId) {
   return join(stateDir(), `stop-${sessionId.replace(/[^a-zA-Z0-9-]/g, "")}.json`);
 }
 
-function describeToolActivity(toolName, input = {}) {
-  const file = typeof input.file_path === "string" ? basename(input.file_path) : null;
-  if (toolName === "Bash") {
-    const desc = typeof input.description === "string" ? input.description.trim() : "";
-    if (desc) return desc.slice(0, 72);
-    const cmd = String(input.command ?? "").trim();
-    if (/xcodebuild/i.test(cmd)) return "building the iOS app";
-    if (/wrangler\s+deploy/i.test(cmd)) return "deploying the server";
-    if (/\b(test|pytest|vitest|jest)\b/i.test(cmd)) return "running tests";
-    return "running a terminal command";
+function cleanStatusLabel(raw, maxLen = 72) {
+  let s = String(raw ?? "")
+    .replace(/[`*_#>\r\n\t]+/g, " ")
+    .replace(/\u2014/g, ", ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return "";
+  if (s.length > maxLen) {
+    const cut = s.slice(0, maxLen);
+    const space = cut.lastIndexOf(" ");
+    s = (space > maxLen * 0.5 ? cut.slice(0, space) : cut).trim();
   }
-  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
-    return file ? `editing ${file}` : "editing files";
+  return s;
+}
+
+const READ_ONLY_SHELL_RE =
+  /^\s*(?:cd\s+[^&;]+\s*&&\s*)?(?:ls|pwd|echo|cat|head|tail|wc|which|type|stat|file|git\s+(?:status|log|diff|branch|show|rev-parse)|rg|grep|ag|fd|find|tree)\b/i;
+
+/**
+ * Classifies a harness tool invocation into a concise, human-friendly status label,
+ * semantic phase, priority tier ("high" | "medium" | "low"), and optional progress/step.
+ * Returns null for noise tools or direct Jynx MCP calls.
+ */
+export function classifyToolActivity(toolName, input = {}, _harness = "claude") {
+  const name = String(toolName ?? "").trim();
+  if (!name) return null;
+  const low = name.toLowerCase();
+
+  // Never emit status updates for Jynx's own MCP calls or interactive question tools.
+  if (low.startsWith("mcp__jynx__") || isInteractiveQuestionTool(name)) return null;
+  if (low === "call_mcp_tool") {
+    const srv = String(input.ServerName ?? input.serverName ?? input.server ?? "").toLowerCase();
+    if (srv === "jynx") return null;
   }
-  if (toolName === "WebSearch" || toolName === "WebFetch") return "researching online";
+  if (/^(?:ls|toolsearch|list_resources|read_resource|manage_task|manage_subagents)$/i.test(name)) {
+    return null;
+  }
+
+  // Explicit harness status tools (Antigravity update_focus / update_steps, Claude TodoWrite / TaskUpdate).
+  if (low === "update_focus") {
+    const focus = cleanStatusLabel(input.focus);
+    return focus ? { doing: focus, phase: "explicit", priority: "high" } : null;
+  }
+  if (low === "update_steps" && Array.isArray(input.steps) && input.steps.length > 0) {
+    const steps = input.steps.filter((s) => s && typeof s.title === "string" && s.title.trim());
+    if (steps.length === 0) return null;
+    const total = steps.length;
+    const done = steps.filter((s) => s.status === "done" || s.status === "skipped").length;
+    const active = steps.find((s) => s.status === "in_progress") || steps.find((s) => s.status === "pending");
+    if (!active) return null;
+    const stepNum = Math.min(total, done + 1);
+    return {
+      doing: cleanStatusLabel(active.title),
+      phase: "explicit",
+      priority: "high",
+      progress: total > 0 ? Math.max(0, Math.min(1, done / total)) : undefined,
+      step: `Step ${stepNum} of ${total}`,
+    };
+  }
+  if (low === "todowrite" && Array.isArray(input.todos) && input.todos.length > 0) {
+    const todos = input.todos.filter((t) => t && (t.activeForm || t.content));
+    if (todos.length === 0) return null;
+    const total = todos.length;
+    const done = todos.filter((t) => t.status === "completed").length;
+    const active = todos.find((t) => t.status === "in_progress");
+    if (!active) return null;
+    const stepNum = Math.min(total, done + 1);
+    return {
+      doing: cleanStatusLabel(active.activeForm || active.content),
+      phase: "explicit",
+      priority: "high",
+      progress: total > 0 ? Math.max(0, Math.min(1, done / total)) : undefined,
+      step: `Step ${stepNum} of ${total}`,
+    };
+  }
+  if (low === "taskupdate" || low === "taskcreate") {
+    const status = String(input.status ?? "").toLowerCase();
+    if (low === "taskupdate" && status && status !== "in_progress") return null;
+    const label = cleanStatusLabel(input.activeForm || input.subject || input.description);
+    if (!label) return null;
+    return { doing: label, phase: "explicit", priority: low === "taskupdate" ? "high" : "medium" };
+  }
+
+  // Shell / terminal commands across all harnesses.
+  if (name === "Bash" || low === "run_command" || low === "run_shell_command") {
+    const cmd = String(input.command ?? input.CommandLine ?? "").trim();
+    const summary = cleanStatusLabel(input.toolSummary ?? input.description ?? "");
+    if (/xcodebuild\b.*\btest\b/i.test(cmd)) {
+      return { doing: summary || "Running iOS tests", phase: "test", priority: "high" };
+    }
+    if (/xcodebuild/i.test(cmd)) {
+      return { doing: summary || "Building the iOS app", phase: "build", priority: "high" };
+    }
+    if (/\b(wrangler\s+deploy|vercel(\s+deploy|\s+--prod)?|fly\s+deploy|firebase\s+deploy|netlify\s+deploy|terraform\s+apply|kubectl\s+apply)\b/i.test(cmd)) {
+      return { doing: summary || "Deploying changes", phase: "deploy", priority: "high" };
+    }
+    if (/\b(test|pytest|vitest|jest|preflight|swift\s+test|cargo\s+test|go\s+test|node\s+--test)\b/i.test(cmd)) {
+      return { doing: summary || "Running tests", phase: "test", priority: "high" };
+    }
+    if (/\b(swift\s+build|cargo\s+build|go\s+build|npm\s+run\s+build|pnpm\s+(?:run\s+)?build|yarn\s+build|vite\s+build|next\s+build|tsc\b|gradle|mvn)\b/i.test(cmd)) {
+      return { doing: summary || "Building the project", phase: "build", priority: "high" };
+    }
+    if (/\b(git\s+(?:push|commit|merge|rebase|cherry-pick)|gh\s+pr\s+(?:create|merge|edit))\b/i.test(cmd)) {
+      return { doing: summary || "Updating git and PR", phase: "git", priority: "high" };
+    }
+    if (/\b(npm\s+(?:install|ci)|pnpm\s+install|yarn\s+install|brew\s+install|pip\s+install|pod\s+install|cargo\s+add)\b/i.test(cmd)) {
+      return { doing: summary || "Installing dependencies", phase: "install", priority: "high" };
+    }
+    if (READ_ONLY_SHELL_RE.test(cmd)) {
+      return { doing: summary || "Inspecting the workspace", phase: "explore", priority: "low" };
+    }
+    return { doing: summary || "Running a terminal command", phase: "command", priority: "medium" };
+  }
+
+  // Subagents & browser delegation.
+  if (/^(?:agent|task|invoke_subagent|run_workflow)$/i.test(name)) {
+    const typeName = String(input.TypeName ?? input.subagent_type ?? "").toLowerCase();
+    if (typeName === "browser") return { doing: "Browsing the web", phase: "subagent", priority: "high" };
+    const role = cleanStatusLabel(input.Role ?? input.description ?? input.Description ?? "");
+    return { doing: role || "Running a subagent", phase: "subagent", priority: "high" };
+  }
+
+  // File edits & writes.
+  if (/^(?:edit|write|notebookedit|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|replace)$/i.test(name)) {
+    const rawPath = String(input.file_path ?? input.Path ?? input.TargetFile ?? input.path ?? "").trim();
+    const file = rawPath ? basename(rawPath) : null;
+    return { doing: file ? `Editing ${file}` : "Editing files", phase: "edit", priority: "medium" };
+  }
+
+  // Web search & fetch.
+  if (/^(?:websearch|webfetch|search_web|google_web_search|web_fetch)$/i.test(name)) {
+    return {
+      doing: /fetch/i.test(name) ? "Reading web docs" : "Searching the web",
+      phase: "research",
+      priority: "medium",
+    };
+  }
+
+  // Codebase reads & searches (low priority, collapsed so rapid reads never spam Jynx).
+  if (/^(?:read|grep|glob|read_file|read_many_files|grep_search|find_by_name|list_dir|list_directory|search_file_content|view_file)$/i.test(name)) {
+    return { doing: "Exploring the codebase", phase: "explore", priority: "low" };
+  }
+
   return null;
+}
+
+function describeToolActivity(toolName, input = {}) {
+  return classifyToolActivity(toolName, input)?.doing ?? null;
+}
+
+/**
+ * Smart rate-limiter and phase-transition filter for harness status updates.
+ * Prevents rapid-fire tool bursts from spamming Jynx while letting meaningful
+ * milestones (builds, tests, deploys, explicit focus/step updates) through promptly.
+ */
+export function evaluateSmartStatusUpdate(prevState, candidate, now = Date.now()) {
+  const prev = prevState && typeof prevState === "object" ? prevState : {};
+  if (!candidate || !candidate.doing) {
+    return { send: false, nextState: prev };
+  }
+
+  const prevAt = Number(prev.at ?? 0);
+  const elapsed = prevAt > 0 ? Math.max(0, now - prevAt) : Infinity;
+  const norm = (s) => String(s ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+  const sameText = Boolean(prev.text) && norm(prev.text) === norm(candidate.doing);
+  const phaseChanged = Boolean(prev.phase) && prev.phase !== candidate.phase;
+  const stepChanged =
+    (Boolean(candidate.step) && candidate.step !== prev.step) ||
+    (typeof candidate.progress === "number" &&
+      typeof prev.progress === "number" &&
+      Math.abs(candidate.progress - prev.progress) >= 0.05);
+
+  // Deduplicate identical labels unless we need a 90s heartbeat.
+  if (sameText && !stepChanged) {
+    if (elapsed < 90_000) return { send: false, nextState: prev };
+  } else if (candidate.priority === "high") {
+    const minInterval = phaseChanged || stepChanged ? 3_000 : 6_000;
+    if (elapsed < minInterval) return { send: false, nextState: prev };
+  } else if (candidate.priority === "medium") {
+    const minInterval = phaseChanged ? 6_000 : 12_000;
+    if (elapsed < minInterval) return { send: false, nextState: prev };
+  } else {
+    // Low-priority (explore/read): never overwrite a recent high/medium milestone, and throttle heavily.
+    if ((prev.priority === "high" || prev.priority === "medium") && elapsed < 20_000) {
+      return { send: false, nextState: prev };
+    }
+    if (elapsed < 25_000) return { send: false, nextState: prev };
+  }
+
+  const nextState = {
+    text: candidate.doing,
+    phase: candidate.phase,
+    priority: candidate.priority,
+    at: now,
+    ...(candidate.step ? { step: candidate.step } : {}),
+    ...(typeof candidate.progress === "number" ? { progress: candidate.progress } : {}),
+  };
+  return { send: true, payload: candidate, nextState };
 }
 
 /** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Antigravity, Grok Build / Cursor, Gemini CLI). */
@@ -1237,6 +1419,7 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   if (
     rawEventName === "AntigravityPreInvocation" ||
     rawEventName === "AntigravityPreTool" ||
+    rawEventName === "AntigravityAskQuestion" ||
     typeof source.rootConversationId === "string" ||
     typeof source.conversationId === "string" ||
     Array.isArray(source.workspacePaths)
@@ -1252,6 +1435,8 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   } else if (
     rawEventName === "beforeShellExecution" ||
     rawEventName === "beforeSubmitPrompt" ||
+    rawEventName === "afterFileEdit" ||
+    rawEventName === "beforeReadFile" ||
     typeof source.conversation_id === "string" ||
     Array.isArray(source.workspace_roots)
   ) {
@@ -1277,9 +1462,16 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     eventName = "UserPromptSubmit";
   } else if (rawEventName === "AntigravityPreTool") {
     eventName = "PreToolUse";
+  } else if (rawEventName === "AntigravityAskQuestion" || rawEventName === "AskQuestion") {
+    eventName = "AskQuestion";
   } else if (harness === "codex" && (source.type === "agent-turn-complete" || rawEventName === "CodexNotify")) {
     eventName = "Stop";
-  } else if (rawEventName === "BeforeTool" || rawEventName === "beforeShellExecution") {
+  } else if (
+    rawEventName === "BeforeTool" ||
+    rawEventName === "beforeShellExecution" ||
+    rawEventName === "afterFileEdit" ||
+    rawEventName === "beforeReadFile"
+  ) {
     eventName = "PreToolUse";
   } else if (rawEventName === "BeforeAgent" || rawEventName === "beforeSubmitPrompt") {
     eventName = "UserPromptSubmit";
@@ -1322,7 +1514,10 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   if (!tool_name && harness === "antigravity" && agRawName) {
     if (agRawName === "run_command") {
       tool_name = "Bash";
-      tool_input = { command: String(agRawArgs.CommandLine ?? agRawArgs.command ?? "") };
+      tool_input = {
+        command: String(agRawArgs.CommandLine ?? agRawArgs.command ?? ""),
+        ...(agRawArgs.toolSummary ? { toolSummary: String(agRawArgs.toolSummary) } : {}),
+      };
     } else if (/^(?:edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file)$/i.test(agRawName)) {
       tool_name = "Edit";
       tool_input = { file_path: String(agRawArgs.Path ?? agRawArgs.TargetFile ?? agRawArgs.file_path ?? "") };
@@ -1330,6 +1525,21 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
       tool_name = agRawName;
       tool_input = agRawArgs;
     }
+  }
+  if (harness === "gemini" && tool_name) {
+    if (tool_name === "run_shell_command") {
+      tool_name = "Bash";
+    } else if (tool_name === "replace" || tool_name === "write_file") {
+      tool_name = "Edit";
+    } else if (tool_name === "google_web_search") {
+      tool_name = "WebSearch";
+    } else if (tool_name === "web_fetch") {
+      tool_name = "WebFetch";
+    }
+  }
+  if (!tool_name && rawEventName === "beforeReadFile") {
+    tool_name = "Read";
+    tool_input = typeof source.file_path === "string" ? { file_path: source.file_path } : {};
   }
   if (!tool_name) {
     tool_name = typeof source.command === "string" ? "Bash" : typeof source.file_path === "string" ? "Edit" : undefined;
@@ -1368,6 +1578,7 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
  * update every 25s so Jynx knows what this session is doing mid-turn.
  */
 async function guard(event) {
+  if (isInteractiveQuestionTool(event.tool_name)) return;
   const sessionId = String(event.session_id ?? "");
   if (!sessionId) return;
   let cfg = null;
@@ -1378,7 +1589,9 @@ async function guard(event) {
   }
   let stopped = null;
   let phoneLive = false;
+  let phoneConnected = false;
   let statusAt = 0;
+  let statusState = null;
   let watchdog = null;
   let cachedAt = 0;
   const now = Date.now();
@@ -1386,14 +1599,24 @@ async function guard(event) {
   try {
     const cached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
     statusAt = Number(cached.statusAt ?? 0);
+    statusState = cached.statusState && typeof cached.statusState === "object"
+      ? cached.statusState
+      : statusAt > 0
+        ? { at: statusAt }
+        : null;
     watchdog = cached.watchdog ?? null;
     cachedAt = Number(cached.at ?? 0);
     const prevStopped = cached.stopped === true;
     const prevLive = localPresence && localPresence.at > cachedAt ? localPresence.phone_live : cached.phoneLive === true;
-    const ttl = prevLive || prevStopped ? GUARD_ONLINE_TTL_MS : GUARD_OFFLINE_TTL_MS;
+    const prevConnected =
+      localPresence && localPresence.at > cachedAt
+        ? localPresence.phone_connected
+        : cached.phoneConnected === true || prevLive;
+    const ttl = prevLive || prevConnected || prevStopped ? GUARD_ONLINE_TTL_MS : GUARD_OFFLINE_TTL_MS;
     if (now - cachedAt < ttl) {
       stopped = prevStopped;
       phoneLive = prevLive;
+      phoneConnected = prevConnected;
     }
   } catch {
     // Not asked yet.
@@ -1404,19 +1627,30 @@ async function guard(event) {
       const pres = await call("presence", { session }, 2_500, sessionId);
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
-      writePresenceCache(cfg.url, phoneLive, pres.phone_connected === true, "hook-guard");
+      phoneConnected = pres.phone_connected === true || phoneLive;
+      writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-guard");
     } catch {
       stopped = false;
       phoneLive = localPresence?.phone_live === true;
+      phoneConnected = localPresence?.phone_connected === true || phoneLive;
     }
     cachedAt = Date.now();
   }
-  const saveGuardState = (nextWatchdog, nextStatusAt = statusAt) => {
+  const saveGuardState = (nextWatchdog, nextStatusState = statusState) => {
     try {
       mkdirSync(stateDir(), { recursive: true });
+      const nextAt = Number(nextStatusState?.at ?? statusAt ?? 0);
       writeFileSync(
         guardPath(sessionId),
-        JSON.stringify({ at: cachedAt, stopped, phoneLive, statusAt: nextStatusAt, watchdog: nextWatchdog }),
+        JSON.stringify({
+          at: cachedAt,
+          stopped,
+          phoneLive,
+          phoneConnected,
+          statusAt: nextAt,
+          statusState: nextStatusState,
+          watchdog: nextWatchdog,
+        }),
         { mode: 0o600 },
       );
     } catch {
@@ -1429,7 +1663,7 @@ async function guard(event) {
       input: event.tool_input,
       session,
     });
-    let nextStatusAt = statusAt;
+    let nextStatusState = statusState;
     if (alert && phoneLive && !atKeyboard()) {
       await call(
         "tell",
@@ -1438,14 +1672,21 @@ async function guard(event) {
         sessionId,
       ).catch(() => {});
     }
-    if (phoneLive && Date.now() - statusAt >= 25_000) {
-      const activity = describeToolActivity(event.tool_name, event.tool_input);
-      if (activity) {
-        await call("status", { doing: activity, session }, 2_000, sessionId).catch(() => {});
-        nextStatusAt = Date.now();
+    if (phoneLive || phoneConnected) {
+      const candidate = classifyToolActivity(event.tool_name, event.tool_input, event.harness);
+      const decision = evaluateSmartStatusUpdate(statusState, candidate, Date.now());
+      if (decision.send && decision.payload) {
+        const statusArgs = {
+          doing: decision.payload.doing,
+          session,
+          ...(typeof decision.payload.progress === "number" ? { progress: decision.payload.progress } : {}),
+          ...(decision.payload.step ? { step: decision.payload.step } : {}),
+        };
+        await call("status", statusArgs, 2_000, sessionId).catch(() => {});
+        nextStatusState = decision.nextState;
       }
     }
-    saveGuardState(nextState, nextStatusAt);
+    saveGuardState(nextState, nextStatusState);
     if (event.harness === "antigravity" && event.tool_name === "Edit") {
       const targetPath = String(event.tool_input?.file_path ?? "");
       const allowedRoots = [
@@ -1667,8 +1908,283 @@ export function buildStopVoiceFields(lastMessage, project, usageAlert = null, gi
   };
 }
 
+const INTERACTIVE_QUESTION_TOOL_RE =
+  /^(?:ask_question|askuserquestion|ask_user|askquestion|ask_user_question|request_user_input|ask_followup_question)$/i;
+
+/** True when a tool call opens a blocking on-screen option-picker or user-input modal. */
+export function isInteractiveQuestionTool(toolName) {
+  return INTERACTIVE_QUESTION_TOOL_RE.test(String(toolName ?? "").trim());
+}
+
+const RECOMMENDED_TAG_RE = /^\s*(?:\(recommended\)|\[recommended\]|recommended:)\s*|\s*(?:\(recommended\)|\[recommended\])\s*$/gi;
+
+function cleanOptionLabel(raw) {
+  const original = String(raw ?? "").replace(/\s+/g, " ").trim();
+  if (!original) return { label: "", recommended: false };
+  const recommended = /\brecommended\b/i.test(original);
+  const stripped = original.replace(RECOMMENDED_TAG_RE, "").replace(/\s+/g, " ").trim();
+  return { label: stripped || original, recommended };
+}
+
+function truncateChoiceLabel(label, maxLen = 60) {
+  const clean = String(label ?? "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen - 1).replace(/\s+\S*$/, "").trim();
+  return (cut || clean.slice(0, maxLen - 1)).trim();
+}
+
+function joinNaturalList(items) {
+  if (items.length === 0) return "";
+  if (items.length === 1) return items[0];
+  if (items.length === 2) return `${items[0]} or ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, or ${items[items.length - 1]}`;
+}
+
+/**
+ * Normalizes interactive question tool inputs across Antigravity (`ask_question`),
+ * Claude Code (`AskUserQuestion`), Gemini CLI (`ask_user`), Cursor / Grok Build
+ * (`AskQuestion`), Codex (`request_user_input`), and Cline / Roo (`ask_followup_question`).
+ */
+export function extractInteractiveQuestions(toolName, toolInput = {}) {
+  if (!isInteractiveQuestionTool(toolName)) return [];
+  const input = toolInput && typeof toolInput === "object" ? toolInput : {};
+  const rawList = Array.isArray(input.questions)
+    ? input.questions
+    : input.question || input.prompt
+      ? [input]
+      : [];
+  const out = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== "object") continue;
+    const question = String(raw.question ?? raw.prompt ?? raw.title ?? raw.text ?? "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!question) continue;
+    const header = String(raw.header ?? "").replace(/\s+/g, " ").trim();
+    const multiSelect = Boolean(raw.is_multi_select || raw.multiSelect || raw.allow_multiple || raw.multi_select);
+    const rawOptions = Array.isArray(raw.options)
+      ? raw.options
+      : Array.isArray(raw.choices)
+        ? raw.choices
+        : Array.isArray(raw.follow_up)
+          ? raw.follow_up
+          : [];
+    const options = [];
+    let recommend = "";
+    for (const opt of rawOptions) {
+      if (typeof opt === "string") {
+        const { label, recommended } = cleanOptionLabel(opt);
+        if (!label) continue;
+        if (recommended && !recommend) recommend = label;
+        options.push({ label, description: "", recommended });
+      } else if (opt && typeof opt === "object") {
+        const rawLabel = opt.label ?? opt.title ?? opt.text ?? opt.value ?? opt.id ?? "";
+        const { label, recommended: labelRec } = cleanOptionLabel(rawLabel);
+        if (!label) continue;
+        const recommended = Boolean(opt.recommended || opt.is_recommended || labelRec);
+        if (recommended && !recommend) recommend = label;
+        const description = String(opt.description ?? "").replace(/\s+/g, " ").trim();
+        options.push({ label, description, recommended });
+      }
+    }
+    out.push({ question, header, multiSelect, options, recommend });
+  }
+  return out;
+}
+
+const ORDINAL_ALIASES = [
+  ["first", "option 1", "option one", "number 1", "number one", "one", "a"],
+  ["second", "option 2", "option two", "number 2", "number two", "two", "b"],
+  ["third", "option 3", "option three", "number 3", "number three", "three", "c"],
+  ["fourth", "option 4", "option four", "number 4", "number four", "four", "d"],
+];
+
+/** Builds a Jynx `ask` payload from a normalized interactive modal question. */
+export function buildInteractiveQuestionAskPayload(q, { index = 0, total = 1, session = "", expiresIn = ANSWER_SECONDS, waitSeconds = 25 } = {}) {
+  const seen = new Set();
+  const choices = [];
+  for (const opt of q.options || []) {
+    const shortLabel = truncateChoiceLabel(opt.label, 60);
+    if (!shortLabel) continue;
+    const key = shortLabel.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    choices.push(shortLabel);
+    if (choices.length >= 4) break;
+  }
+
+  const scrubbedQuestion = scrubForSpeech(q.question) || "Your agent has a question for you.";
+  const prefix = total > 1 ? `Question ${index + 1} of ${total}. ` : "";
+  const optionLine =
+    choices.length >= 2
+      ? ` Options are: ${joinNaturalList(choices)}.${q.multiSelect ? " You can pick one or more." : ""}`
+      : "";
+  const spoken = `${prefix}${scrubbedQuestion}${optionLine}`.replace(/\s+/g, " ").trim().slice(0, 600);
+
+  const textLines = [q.header ? `${q.header}: ${q.question}` : q.question];
+  if (Array.isArray(q.options) && q.options.length > 0) {
+    textLines.push("");
+    q.options.forEach((opt, i) => {
+      const rec = opt.recommended ? " (Recommended)" : "";
+      const desc = opt.description ? ` - ${opt.description}` : "";
+      textLines.push(`${i + 1}. ${opt.label}${rec}${desc}`);
+    });
+  }
+  const text = redactSecrets(textLines.join("\n")).slice(0, 3900);
+
+  const detailsParts = [];
+  if (Array.isArray(q.options) && q.options.some((opt) => opt.description) || (q.options?.length ?? 0) > 4) {
+    for (const opt of q.options.slice(0, 6)) {
+      const desc = opt.description ? `, ${scrubForSpeech(opt.description)}` : "";
+      detailsParts.push(`${scrubForSpeech(opt.label)}${desc}.`);
+    }
+  }
+  const spoken_details = detailsParts.length > 0 ? detailsParts.join(" ").replace(/\s+/g, " ").trim().slice(0, 1100) : undefined;
+
+  const choice_aliases = {};
+  const acks = { default: "Got it, passing your choice back." };
+  const terms = [];
+  const addTerm = (raw) => {
+    const clean = String(raw ?? "").replace(/[^\w\s.-]/g, "").trim();
+    if (!clean || clean.length < 2 || clean.length > 36) return;
+    if (!terms.some((t) => t.toLowerCase() === clean.toLowerCase())) terms.push(clean);
+  };
+  if (q.header) addTerm(q.header);
+
+  choices.forEach((choice, i) => {
+    const aliases = [...(ORDINAL_ALIASES[i] || [])];
+    const words = choice.split(/\s+/).filter((w) => w.length >= 3);
+    if (words.length >= 2 && words[0].length <= 30) {
+      aliases.push(words[0].toLowerCase());
+    }
+    choice_aliases[choice] = aliases.slice(0, 10);
+    acks[choice] = `Got it, going with ${choice}.`.slice(0, 190);
+    addTerm(choice);
+  });
+
+  const recommendChoice = q.recommend ? truncateChoiceLabel(q.recommend, 60) : "";
+  const recommend = recommendChoice && choices.includes(recommendChoice) ? recommendChoice : undefined;
+
+  return {
+    spoken,
+    text,
+    ...(spoken_details ? { spoken_details } : {}),
+    ...(choices.length > 0 ? { choices } : {}),
+    ...(recommend ? { recommend } : {}),
+    ...(choices.length > 0 ? { choice_aliases } : {}),
+    acks,
+    reprompt: choices.length > 0 ? "Which option would you like to choose?" : "What would you like me to do?",
+    ...(terms.length > 0 ? { terms: terms.slice(0, 12) } : {}),
+    tone: "question",
+    listen_seconds: choices.length > 0 ? 15 : 25,
+    pause_seconds: choices.length > 0 ? 1.5 : 3.0,
+    expires_in: expiresIn,
+    wait_seconds: waitSeconds,
+    session,
+  };
+}
+
+/** Formats the PreToolUse deny reason so the agent immediately uses the user's Jynx selection without popping a modal. */
+export function formatInteractiveAnswersDenyReason(answers) {
+  const lines = [
+    "The user already answered this question on Jynx (hands-free). Do NOT call this question tool again or show an on-screen modal. Proceed immediately using their selection:",
+  ];
+  for (const item of answers) {
+    lines.push(`- "${item.question}": "${item.answer}"`);
+  }
+  return lines.join("\n");
+}
+
+async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline }) {
+  let result = await call("ask", payload, 30_000, sessionId);
+  if (ws && result.status === "pending" && result.phone_live !== false) {
+    const outcome = await ws.waitForAnswer(result.id, deadline);
+    if (outcome.kind === "answer") {
+      result = outcome.message;
+    } else if (outcome.kind === "removed") {
+      result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId).catch(() => result);
+    } else if (outcome.kind === "closed" && Date.now() < deadline) {
+      while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 1000) break;
+        const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
+        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+      }
+    }
+  } else {
+    while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 1000) break;
+      const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
+      result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+    }
+  }
+  return result;
+}
+
+/**
+ * Intercepts interactive option-selection modals (Antigravity `ask_question`,
+ * Claude Code `AskUserQuestion`, Gemini CLI `ask_user`, Cursor `AskQuestion`, etc.)
+ * while the user is Live on Jynx so they can choose hands-free instead of walking
+ * back to their computer. Falls back silently to the normal screen modal if offline,
+ * at the keyboard, or unanswered.
+ */
+async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
+  const questions = extractInteractiveQuestions(event.tool_name, event.tool_input);
+  if (questions.length === 0) return;
+  if (atKeyboard()) return;
+  const cfg = config();
+  const cachedPresence = readPresenceCache(cfg.url);
+  if (cachedPresence && !cachedPresence.phone_live) return;
+
+  const sessionId = String(event.session_id ?? "");
+  const session = sessionName(event);
+  const clientId = `askq-${stateKey(sessionId, session)}`;
+  const ws = await openAgentSocket(cfg, { session, clientId });
+  const answers = [];
+  try {
+    if (ws) {
+      if (!ws.isLive()) return;
+    } else {
+      if (!(await isLive())) return;
+    }
+    for (let i = 0; i < questions.length; i += 1) {
+      const q = questions[i];
+      const deadline = Date.now() + ANSWER_SECONDS * 1000;
+      const payload = buildInteractiveQuestionAskPayload(q, {
+        index: i,
+        total: questions.length,
+        session,
+        expiresIn: ANSWER_SECONDS,
+        waitSeconds: ws ? 0 : 25,
+      });
+      const result = await waitForAskResult({ cfg, ws, session, sessionId, payload, deadline });
+      if (!result) return;
+      if (result.status === "pending") {
+        await call("cancel", { id: result.id }, 4_000, sessionId).catch(() => {});
+        return;
+      }
+      if (result.status !== "answered") return;
+      const answer = String(result.answer ?? "").trim();
+      if (!answer) return;
+      answers.push({ question: q.question, answer });
+    }
+  } finally {
+    ws?.close();
+  }
+  if (answers.length === questions.length) {
+    const reason = formatInteractiveAnswersDenyReason(answers);
+    if (fromPermissionRequest) {
+      decide("deny", reason);
+    } else {
+      writeOut(1, JSON.stringify(formatPreToolDeny(event.harness, reason)));
+    }
+  }
+}
+
 async function permissionRequest(event) {
   const toolName = event.tool_name ?? "a tool";
+  if (isInteractiveQuestionTool(toolName)) return askQuestionHook(event, { fromPermissionRequest: true });
   const risky = isRisky(toolName, event.tool_input, event.cwd);
   const rule = ruleFor(toolName, event.tool_input, event.cwd);
   const sessionId = String(event.session_id ?? "");
@@ -1893,6 +2409,8 @@ async function main() {
       return;
     case "PermissionRequest":
       return permissionRequest(event);
+    case "AskQuestion":
+      return askQuestionHook(event);
     case "PreToolUse":
       return guard(event);
     case "UserPromptSubmit":
@@ -1910,7 +2428,29 @@ async function main() {
         prompt: event.prompt,
         preserveSamePrompt: harness === "antigravity",
       });
-      await call("status", { doing: workingOn(event.prompt), resumed: true, session }, 4_000, sessionId);
+      const initialDoing = workingOn(event.prompt);
+      if (sessionId) {
+        try {
+          mkdirSync(stateDir(), { recursive: true });
+          const nowTs = Date.now();
+          writeFileSync(
+            guardPath(sessionId),
+            JSON.stringify({
+              at: 0,
+              stopped: false,
+              phoneLive: false,
+              phoneConnected: false,
+              statusAt: nowTs,
+              statusState: { text: initialDoing, phase: "start", priority: "medium", at: nowTs },
+              watchdog: null,
+            }),
+            { mode: 0o600 },
+          );
+        } catch {
+          // Ignore cache write errors.
+        }
+      }
+      await call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId);
       return;
     case "Listen":
       return listen(session, sessionId);
@@ -1973,11 +2513,17 @@ async function main() {
       if (!usageAlert && !knownPrompt) return;
       if (atKeyboard()) return;
       if (!(await isLive())) return;
+      const rawMsg = redactSecrets(String(event.message ?? "").trim());
+      const spokenPrompt = rawMsg ? scrubForSpeech(rawMsg).slice(0, 260) : "";
+      const fallbackSpoken = spokenPrompt
+        ? `${harnessLabel} needs your input on ${project}: ${spokenPrompt}`
+        : `${harnessLabel} needs your input on screen for ${project}.`;
       await call(
         "tell",
         {
-          spoken: usageAlert ? usageAlert.spoken : "I need you at the screen.",
-          text: String(event.message ?? "").slice(0, 3900) || undefined,
+          spoken: (usageAlert ? usageAlert.spoken : fallbackSpoken).slice(0, 600),
+          text: rawMsg.slice(0, 3900) || undefined,
+          tone: "blocked",
           ...(usageAlert ? { level: usageAlert.level } : {}),
           needs_user: true,
           session,

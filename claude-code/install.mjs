@@ -17,16 +17,17 @@ const home = homedir();
 const dir = join(home, ".jynx");
 const hook = join(dir, "hook.mjs");
 const settingsPath = join(home, ".claude", "settings.json");
-// [Claude Code's event, the name the hook is run with, seconds allowed, runs in the background]
+// [Claude Code's event, the name the hook is run with, seconds allowed, runs in the background, optional matcher]
 const HOOKS = [
-  ["PermissionRequest", "PermissionRequest", 120, false],
-  ["PreToolUse", "PreToolUse", 5, false],
-  ["UserPromptSubmit", "UserPromptSubmit", 5, false],
-  ["Stop", "Stop", 15, false],
-  ["Stop", "Listen", 600, true],
-  ["PreCompact", "PreCompact", 8, false],
-  ["Notification", "Notification", 15, false],
-  ["SessionEnd", "SessionEnd", 5, false],
+  ["PermissionRequest", "PermissionRequest", 120, false, null],
+  ["PreToolUse", "PreToolUse", 5, false, null],
+  ["PreToolUse", "AskQuestion", 105, false, "AskUserQuestion"],
+  ["UserPromptSubmit", "UserPromptSubmit", 5, false, null],
+  ["Stop", "Stop", 15, false, null],
+  ["Stop", "Listen", 600, true, null],
+  ["PreCompact", "PreCompact", 8, false, null],
+  ["Notification", "Notification", 15, false, null],
+  ["SessionEnd", "SessionEnd", 5, false, null],
 ];
 const EVENTS = Object.fromEntries(HOOKS.map(([event]) => [event, true]));
 const ours = (entry) => (entry.hooks ?? []).some((h) => String(h.command ?? "").includes("/.jynx/hook.mjs"));
@@ -114,8 +115,9 @@ chmodSync(configPath, 0o600);
 
 // Pin the current Node binary path so hooks still run under nvm/fnm/GUI PATHs.
 const nodeBin = process.execPath;
-for (const [event, name, timeout, background] of HOOKS) {
+for (const [event, name, timeout, background, matcher] of HOOKS) {
   (settings.hooks[event] ??= []).push({
+    ...(matcher ? { matcher } : {}),
     hooks: [{ type: "command", command: `"${nodeBin}" "${hook}" ${name}`, timeout, ...(background ? { asyncRewake: true } : {}) }],
   });
 }

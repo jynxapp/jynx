@@ -25,6 +25,7 @@ npx jynx-claude-code --remove
 | When | What happens |
 | --- | --- |
 | Claude Code is about to ask for permission, and you are live | The question is spoken. "Yes" allows it, "no" refuses it. No clear answer in 90 seconds, and the usual dialog appears. |
+| Claude Code pops up a multiple-choice `AskUserQuestion` modal while you are live | Jynx intercepts the modal, reads the question and options in your AirPods (and shows tap buttons on iPhone), and passes your spoken or tapped choice straight back so you never have to walk back to your desk. |
 | You answer "no, use pnpm instead" | It is refused, and your words go back to Claude Code as what to do. Any refusal in what you say wins: "don't do it" is never a yes. |
 | You answer "yes, and don't ask again" | The same kind of request is allowed for the rest of that session without asking: the same tool, or for a command its first two words ("npm test"). Kept in `~/.jynx/allowed.json`. |
 | The request is hard to undo or touches outside your workspace (a delete, a force push, a deploy, `sudo`, out-of-repo edit) | It is asked as a serious question: only "yes, do it" approves, never a nod, and "don't ask again" does not apply. |

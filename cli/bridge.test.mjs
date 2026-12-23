@@ -481,3 +481,44 @@ test("createBridgeController runWebSocketOnce handles hello, presence, notes, an
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("launchInTerminal uses argv-safe osascript on macOS, strips newlines, and quotes SHELL on Linux", () => {
+  const calls = [];
+  const spawnImpl = (command, args) => {
+    calls.push({ command, args });
+    return { unref() {} };
+  };
+  const project = { name: "jynx", path: "/Users/nick/Apps/jynx", defaultTool: "claude" };
+  const req = { project, tool: "claude", initialPrompt: "Check tests\nrm -rf /tmp/bad\r\nid" };
+
+  assert.equal(
+    launchInTerminal(req, {
+      plat: "darwin",
+      existsSyncImpl: () => true,
+      spawnImpl,
+    }),
+    true,
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "/usr/bin/osascript");
+  assert.ok(calls[0].args.includes("on run argv"));
+  assert.ok(calls[0].args.includes("--"));
+  const passedCmd = calls[0].args[calls[0].args.length - 1];
+  assert.ok(!passedCmd.includes("\n") && !passedCmd.includes("\r"));
+
+  calls.length = 0;
+  assert.equal(
+    launchInTerminal(req, {
+      plat: "linux",
+      env: { SHELL: "/bin/zsh; touch /tmp/pwned" },
+      existsSyncImpl: () => true,
+      findBinaryImpl: (bin) => (bin === "tmux" ? "/usr/bin/tmux" : null),
+      spawnImpl,
+    }),
+    true,
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, "/usr/bin/tmux");
+  const shArg = calls[0].args[calls[0].args.length - 1];
+  assert.ok(shArg.includes("exec '/bin/zsh; touch /tmp/pwned'"));
+});

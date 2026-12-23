@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateWatchdog, formatCheckpointWakeNote, formatDiffDigest, formatPreToolDeny, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -615,7 +615,7 @@ test("end-to-end: hook uses hibernatable /v1/agent/socket for Listen & Permissio
       httpTools.push(toolName);
       let structured = {};
       if (toolName === "presence") {
-        structured = { phone_connected: true, phone_live: false, stopped: false };
+        structured = { phone_connected: false, phone_live: false, stopped: false };
       } else if (toolName === "ask") {
         askArgs.push(rpc.params.arguments);
         structured = { id: "q_ws_1", status: "pending", phone_live: true, phone_connected: true };
@@ -937,4 +937,286 @@ test("normalizeHookInvocation adapts Codex CLI, Grok Build (Cursor), and Gemini 
   const agDeny = formatPreToolDeny("antigravity", "Stopped by voice");
   assert.equal(agDeny.decision, "deny");
   assert.equal(agDeny.reason, "Stopped by voice");
+});
+
+test("extractInteractiveQuestions and buildInteractiveQuestionAskPayload normalize modals across harnesses", () => {
+  assert.equal(isInteractiveQuestionTool("ask_question"), true);
+  assert.equal(isInteractiveQuestionTool("AskUserQuestion"), true);
+  assert.equal(isInteractiveQuestionTool("ask_user"), true);
+  assert.equal(isInteractiveQuestionTool("request_user_input"), true);
+  assert.equal(isInteractiveQuestionTool("ask_followup_question"), true);
+  assert.equal(isInteractiveQuestionTool("Bash"), false);
+
+  // Antigravity ask_question shape
+  const agQs = extractInteractiveQuestions("ask_question", {
+    questions: [
+      {
+        question: "Which database should we use?",
+        options: ["(Recommended) PostgreSQL", "SQLite", "MySQL"],
+        is_multi_select: false,
+      },
+    ],
+  });
+  assert.equal(agQs.length, 1);
+  assert.equal(agQs[0].recommend, "PostgreSQL");
+  assert.deepEqual(agQs[0].options.map((o) => o.label), ["PostgreSQL", "SQLite", "MySQL"]);
+
+  const agPayload = buildInteractiveQuestionAskPayload(agQs[0], { session: "Billing API" });
+  assert.deepEqual(agPayload.choices, ["PostgreSQL", "SQLite", "MySQL"]);
+  assert.equal(agPayload.recommend, "PostgreSQL");
+  assert.ok(agPayload.spoken.includes("PostgreSQL, SQLite, or MySQL"));
+  assert.ok(agPayload.choice_aliases.PostgreSQL.includes("first"));
+  assert.ok(agPayload.choice_aliases.SQLite.includes("option 2"));
+  assert.equal(agPayload.acks.SQLite, "Got it, going with SQLite.");
+
+  // Claude Code AskUserQuestion shape with descriptions
+  const ccQs = extractInteractiveQuestions("AskUserQuestion", {
+    questions: [
+      {
+        header: "Auth",
+        question: "How should we authenticate?",
+        options: [
+          { label: "OAuth 2.1 (Recommended)", description: "Zero static secrets" },
+          { label: "API Key", description: "Header token sk-proj-secret1234567890abcd" },
+        ],
+        multiSelect: false,
+      },
+    ],
+  });
+  assert.equal(ccQs.length, 1);
+  assert.equal(ccQs[0].recommend, "OAuth 2.1");
+  const ccPayload = buildInteractiveQuestionAskPayload(ccQs[0], { session: "Auth Fix" });
+  assert.deepEqual(ccPayload.choices, ["OAuth 2.1", "API Key"]);
+  assert.equal(ccPayload.recommend, "OAuth 2.1");
+  assert.ok(ccPayload.text.includes("[REDACTED:API_KEY]"), "secrets in option descriptions must be redacted");
+  assert.ok(ccPayload.spoken_details && ccPayload.spoken_details.includes("Zero static secrets"));
+
+  // Cline ask_followup_question flat shape
+  const clineQs = extractInteractiveQuestions("ask_followup_question", {
+    question: "Should we deploy to staging?",
+    options: ["Yes, deploy", "Not yet"],
+  });
+  assert.equal(clineQs.length, 1);
+  assert.deepEqual(clineQs[0].options.map((o) => o.label), ["Yes, deploy", "Not yet"]);
+
+  const reason = formatInteractiveAnswersDenyReason([{ question: "Which database?", answer: "SQLite" }]);
+  assert.ok(reason.includes("The user already answered this question on Jynx"));
+  assert.ok(reason.includes('"Which database?": "SQLite"'));
+});
+
+test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal options to Jynx and return user selection", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-modal-"));
+  const hookPath = join(dir, "hook.mjs");
+  copyFileSync(new URL("./hook.mjs", import.meta.url), hookPath);
+
+  const askCalls = [];
+  let phoneLive = true;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const rpc = JSON.parse(body || "{}");
+      const name = rpc.params?.name;
+      const args = rpc.params?.arguments ?? {};
+      let structuredContent = {};
+      if (name === "presence") {
+        structuredContent = { phone_live: phoneLive, phone_connected: phoneLive, stopped: false };
+      } else if (name === "ask") {
+        askCalls.push(args);
+        structuredContent = {
+          id: "q-modal-1",
+          status: phoneLive ? "answered" : "pending",
+          phone_live: phoneLive,
+          answer: phoneLive ? "SQLite" : null,
+        };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id ?? 1, result: { structuredContent } }));
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address();
+  const configPath = join(dir, "config.json");
+  writeFileSync(configPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "test-key" }));
+
+  const prevIgnoreIdle = process.env.JYNX_IGNORE_IDLE;
+  process.env.JYNX_IGNORE_IDLE = "1";
+  try {
+    // 1. Antigravity ask_question while Live
+    const agRes = await runHook(
+      hookPath,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-modal-1",
+        workspacePaths: ["/Users/me/billing-api"],
+        toolCall: {
+          name: "ask_question",
+          args: {
+            questions: [{ question: "Which database?", options: ["(Recommended) PostgreSQL", "SQLite"] }],
+          },
+        },
+      },
+      configPath,
+    );
+    assert.equal(agRes.status, 0);
+    const agOut = JSON.parse(agRes.stdout);
+    assert.equal(agOut.decision, "deny");
+    assert.ok(agOut.reason.includes("SQLite"));
+    assert.equal(askCalls.length, 1);
+    assert.deepEqual(askCalls[0].choices, ["PostgreSQL", "SQLite"]);
+    assert.equal(askCalls[0].recommend, "PostgreSQL");
+
+    // 2. Claude Code AskUserQuestion while Live
+    const ccRes = await runHook(
+      hookPath,
+      "AskQuestion",
+      {
+        session_id: "cc-modal-1",
+        cwd: "/Users/me/billing-api",
+        tool_name: "AskUserQuestion",
+        tool_input: {
+          questions: [
+            {
+              question: "Which store?",
+              options: [
+                { label: "PostgreSQL", description: "Server" },
+                { label: "SQLite", description: "Local" },
+              ],
+            },
+          ],
+        },
+      },
+      configPath,
+    );
+    assert.equal(ccRes.status, 0);
+    const ccOut = JSON.parse(ccRes.stdout);
+    assert.equal(ccOut.hookSpecificOutput.hookEventName, "PreToolUse");
+    assert.equal(ccOut.hookSpecificOutput.permissionDecision, "deny");
+    assert.ok(ccOut.hookSpecificOutput.permissionDecisionReason.includes("SQLite"));
+
+    // 3. When Jynx is offline, hook outputs nothing so the normal desktop modal appears cleanly
+    phoneLive = false;
+    const offlineRes = await runHook(
+      hookPath,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-modal-2",
+        workspacePaths: ["/Users/me/billing-api"],
+        toolCall: {
+          name: "ask_question",
+          args: { questions: [{ question: "Pick one?", options: ["A", "B"] }] },
+        },
+      },
+      configPath,
+    );
+    assert.equal(offlineRes.status, 0);
+    assert.equal(offlineRes.stdout.trim(), "");
+  } finally {
+    if (prevIgnoreIdle === undefined) delete process.env.JYNX_IGNORE_IDLE;
+    else process.env.JYNX_IGNORE_IDLE = prevIgnoreIdle;
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("classifyToolActivity maps Antigravity, Claude Code, Gemini, and Cursor tools with smart priorities", () => {
+  // Antigravity explicit focus & steps
+  const focus = classifyToolActivity("update_focus", { focus: "Inspecting auth token refresh flow" }, "antigravity");
+  assert.equal(focus.doing, "Inspecting auth token refresh flow");
+  assert.equal(focus.phase, "explicit");
+  assert.equal(focus.priority, "high");
+
+  const steps = classifyToolActivity(
+    "update_steps",
+    {
+      steps: [
+        { title: "Create branch", status: "done" },
+        { title: "Add smart status filter", status: "in_progress" },
+        { title: "Run preflight tests", status: "pending" },
+        { title: "Open draft PR", status: "pending" },
+      ],
+    },
+    "antigravity",
+  );
+  assert.equal(steps.doing, "Add smart status filter");
+  assert.equal(steps.step, "Step 2 of 4");
+  assert.equal(steps.progress, 0.25);
+  assert.equal(steps.priority, "high");
+
+  // Claude Code TodoWrite
+  const todo = classifyToolActivity(
+    "TodoWrite",
+    {
+      todos: [
+        { content: "Read code", status: "completed" },
+        { content: "Fix bug", activeForm: "Fixing auth retry bug", status: "in_progress" },
+      ],
+    },
+    "claude",
+  );
+  assert.equal(todo.doing, "Fixing auth retry bug");
+  assert.equal(todo.step, "Step 2 of 2");
+  assert.equal(todo.progress, 0.5);
+
+  // Shell command priority separation: tests = high, git status = low
+  const testCmd = classifyToolActivity("Bash", { command: "swift test" }, "claude");
+  assert.equal(testCmd.phase, "test");
+  assert.equal(testCmd.priority, "high");
+
+  const readCmd = classifyToolActivity("Bash", { command: "git status -sb" }, "claude");
+  assert.equal(readCmd.phase, "explore");
+  assert.equal(readCmd.priority, "low");
+
+  // Rapid reads collapse to Exploring the codebase with low priority
+  const read = classifyToolActivity("read_file", { Path: "/Users/me/app/Signing.xcconfig" }, "antigravity");
+  assert.equal(read.doing, "Exploring the codebase");
+  assert.equal(read.priority, "low");
+
+  // Jynx's own MCP calls are ignored
+  assert.equal(classifyToolActivity("mcp__jynx__status", { doing: "x" }), null);
+  assert.equal(classifyToolActivity("call_mcp_tool", { ServerName: "jynx", ToolName: "tell" }), null);
+
+  // Gemini & Cursor normalization via normalizeHookInvocation
+  const gem = normalizeHookInvocation("BeforeTool", { tool_name: "run_shell_command", tool_input: { command: "pytest" } });
+  assert.equal(gem.harness, "gemini");
+  assert.equal(gem.event.tool_name, "Bash");
+  assert.equal(classifyToolActivity(gem.event.tool_name, gem.event.tool_input, gem.harness).priority, "high");
+
+  const cur = normalizeHookInvocation("afterFileEdit", { conversation_id: "c1", file_path: "/tmp/app.ts" });
+  assert.equal(cur.harness, "grok-build");
+  assert.equal(cur.eventName, "PreToolUse");
+  assert.equal(classifyToolActivity(cur.event.tool_name, cur.event.tool_input, cur.harness).doing, "Editing app.ts");
+});
+
+test("evaluateSmartStatusUpdate throttles rapid bursts while letting phase milestones through", () => {
+  const t0 = 1_000_000;
+  const startState = { text: "Fix login bug", phase: "start", priority: "medium", at: t0 };
+
+  // Rapid low-priority read 2s after start is suppressed (never overwrites start prompt immediately)
+  const r1 = evaluateSmartStatusUpdate(startState, { doing: "Exploring the codebase", phase: "explore", priority: "low" }, t0 + 2_000);
+  assert.equal(r1.send, false);
+
+  // Explicit high-priority phase change 4s after start IS sent
+  const r2 = evaluateSmartStatusUpdate(startState, { doing: "Inspecting auth flow", phase: "explicit", priority: "high" }, t0 + 4_000);
+  assert.equal(r2.send, true);
+  assert.equal(r2.payload.doing, "Inspecting auth flow");
+
+  // Identical status 10s later is deduplicated
+  const r3 = evaluateSmartStatusUpdate(r2.nextState, { doing: "Inspecting auth flow", phase: "explicit", priority: "high" }, t0 + 14_000);
+  assert.equal(r3.send, false);
+
+  // Rapid burst of edits: first edit after phase transition (>=6s) sends, second edit 2s later is coalesced
+  const r4 = evaluateSmartStatusUpdate(r2.nextState, { doing: "Editing Auth.swift", phase: "edit", priority: "medium" }, t0 + 11_000);
+  assert.equal(r4.send, true);
+  const r5 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Editing Login.swift", phase: "edit", priority: "medium" }, t0 + 13_000);
+  assert.equal(r5.send, false);
+
+  // Moving from edit -> running tests (high priority phase transition) sends after >=3s
+  const r6 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Running tests", phase: "test", priority: "high" }, t0 + 15_000);
+  assert.equal(r6.send, true);
+
+  // Quick read 5s after Running tests does NOT clobber Running tests
+  const r7 = evaluateSmartStatusUpdate(r6.nextState, { doing: "Exploring the codebase", phase: "explore", priority: "low" }, t0 + 20_000);
+  assert.equal(r7.send, false);
 });

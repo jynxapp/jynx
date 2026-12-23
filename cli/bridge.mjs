@@ -445,7 +445,8 @@ export class SleepGuard {
 }
 
 export function shellQuotePosix(value) {
-  return `'${String(value).replace(/'/g, "'\\''")}'`;
+  const singleLine = String(value ?? "").replace(/\0/g, "").replace(/\r\n|\r|\n/g, " ");
+  return `'${singleLine.replace(/'/g, "'\\''")}'`;
 }
 
 export function shellQuotePowerShell(value) {
@@ -608,18 +609,30 @@ export function launchInTerminal(
     }
 
     if (plat === "darwin") {
-      const escaped = cmd.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-      const script = `tell application "Terminal" to do script "${escaped}"`;
-      const child = spawnImpl("/usr/bin/osascript", ["-e", script], { detached: true, stdio: "ignore" });
+      const child = spawnImpl(
+        "/usr/bin/osascript",
+        [
+          "-e",
+          "on run argv",
+          "-e",
+          'tell application "Terminal" to do script (item 1 of argv)',
+          "-e",
+          "end run",
+          "--",
+          cmd,
+        ],
+        { detached: true, stdio: "ignore" },
+      );
       child.unref?.();
       return true;
     }
 
     // Linux / WSL: prefer tmux if inside tmux or headless (no DISPLAY), otherwise open native terminal emulator.
+    const safeShell = shellQuotePosix(env?.SHELL || "sh");
     const hasGui = Boolean(env?.DISPLAY || env?.WAYLAND_DISPLAY);
     const tmux = findBinaryImpl("tmux", { plat });
     if (tmux && (env?.TMUX || !hasGui)) {
-      const child = spawnImpl(tmux, ["new-window", "-c", dirPath, "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`], {
+      const child = spawnImpl(tmux, ["new-window", "-c", dirPath, "sh", "-lc", `${cmd}; exec ${safeShell}`], {
         detached: true,
         stdio: "ignore",
       });
@@ -627,12 +640,12 @@ export function launchInTerminal(
       return true;
     }
     const linuxTerms = [
-      ["x-terminal-emulator", ["-e", "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
-      ["gnome-terminal", ["--", "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
-      ["konsole", ["-e", "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
-      ["kitty", ["sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
-      ["alacritty", ["-e", "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
-      ["xterm", ["-e", "sh", "-lc", `${cmd}; exec ${env?.SHELL || "sh"}`]],
+      ["x-terminal-emulator", ["-e", "sh", "-lc", `${cmd}; exec ${safeShell}`]],
+      ["gnome-terminal", ["--", "sh", "-lc", `${cmd}; exec ${safeShell}`]],
+      ["konsole", ["-e", "sh", "-lc", `${cmd}; exec ${safeShell}`]],
+      ["kitty", ["sh", "-lc", `${cmd}; exec ${safeShell}`]],
+      ["alacritty", ["-e", "sh", "-lc", `${cmd}; exec ${safeShell}`]],
+      ["xterm", ["-e", "sh", "-lc", `${cmd}; exec ${safeShell}`]],
     ];
     for (const [bin, args] of linuxTerms) {
       const found = findBinaryImpl(bin, { plat });
@@ -920,6 +933,34 @@ export function buildSafeSpawnSpec(binaryPath, args, { plat = platform(), readFi
   return { command: binaryPath, args };
 }
 
+/**
+ * Extracts a concise, high-signal status milestone from headless CLI stderr/stdout
+ * progress lines (Codex, Gemini, OpenCode, Claude, Grok Build). Returns null for noise.
+ */
+export function extractHeadlessStatusHint(raw) {
+  const s = String(raw ?? "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g, " ");
+  if (!s.trim()) return null;
+  if (/\b(xcodebuild\b.*\btest|pytest|vitest|jest|swift\s+test|cargo\s+test|go\s+test|running\s+tests?)\b/i.test(s)) {
+    return "Running tests";
+  }
+  if (/\b(xcodebuild|swift\s+build|npm\s+run\s+build|cargo\s+build|compiling|building\s+(?:the\s+)?(?:app|project|bundle))\b/i.test(s)) {
+    return "Building the project";
+  }
+  if (/\b(wrangler\s+deploy|vercel\s+deploy|deploying)\b/i.test(s)) {
+    return "Deploying changes";
+  }
+  if (/\b(web\s*search|searching\s+the\s+web|google_web_search|fetching\s+https?:)\b/i.test(s)) {
+    return "Searching the web";
+  }
+  if (/\b(applying\s+patch|edited\s+file|editing\s+files?|writing\s+file|apply_patch)\b/i.test(s)) {
+    return "Editing files";
+  }
+  if (/\b(installing\s+(?:dependencies|packages)|npm\s+install|pnpm\s+install)\b/i.test(s)) {
+    return "Installing dependencies";
+  }
+  return null;
+}
+
 /** Executes a headless voice task with a strict timeout and optional --resume session continuity. */
 export async function runHeadlessVoiceTask({
   prompt,
@@ -933,6 +974,7 @@ export async function runHeadlessVoiceTask({
   home = homedir(),
   companionName = `Jynx ${defaultCompanionLabel(plat)}`,
   sessionsPath,
+  onStatus = null,
   spawnImpl = spawn,
   existsSyncImpl = existsSync,
 } = {}) {
@@ -996,8 +1038,27 @@ export async function runHeadlessVoiceTask({
       }
     }, Math.max(1, timeoutSeconds) * 1000);
 
-    child.stdout?.on("data", (d) => outChunks.push(d));
-    child.stderr?.on("data", (d) => errChunks.push(d));
+    let lastStatusText = "";
+    let lastStatusAt = 0;
+    const maybeEmitStatus = (chunk) => {
+      if (typeof onStatus !== "function") return;
+      const hint = extractHeadlessStatusHint(chunk.toString("utf8"));
+      if (!hint) return;
+      const now = Date.now();
+      if (hint === lastStatusText || now - lastStatusAt < 8_000) return;
+      lastStatusText = hint;
+      lastStatusAt = now;
+      Promise.resolve(onStatus(hint)).catch(() => {});
+    };
+
+    child.stdout?.on("data", (d) => {
+      outChunks.push(d);
+      maybeEmitStatus(d);
+    });
+    child.stderr?.on("data", (d) => {
+      errChunks.push(d);
+      maybeEmitStatus(d);
+    });
     child.on("error", (err) => {
       finish({ status: "failed", tool: found.tool, detail: err?.message || String(err) });
     });
@@ -1691,6 +1752,14 @@ export function createBridgeController({
       personaHint,
       companionName,
       timeoutSeconds: 90,
+      onStatus: (doing) =>
+        callMcpTool({
+          url: cfg.url,
+          key: cfg.key,
+          tool: "status",
+          args: { doing, session: reportSession },
+          fetchImpl,
+        }),
     });
 
     await callMcpTool({

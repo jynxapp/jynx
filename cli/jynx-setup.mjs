@@ -160,8 +160,12 @@ export function installAntigravitySidecar({
                 PreInvocation: [{ type: "command", command: `${guardBase} AntigravityPreInvocation`, timeout: 5 }],
                 PreToolUse: [
                   {
-                    matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command",
+                    matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|update_focus|update_steps|read_file|search_web|invoke_subagent|grep_search|find_by_name|run_workflow",
                     hooks: [{ type: "command", command: `${guardBase} AntigravityPreTool`, timeout: 5 }],
+                  },
+                  {
+                    matcher: "ask_question",
+                    hooks: [{ type: "command", command: `${guardBase} AntigravityAskQuestion`, timeout: 105 }],
                   },
                 ],
               }
@@ -206,9 +210,9 @@ export const JYNX_VOICE_RULE_BLOCK = `<!-- BEGIN JYNX VOICE RULE -->
 Before asking a question, requesting approval, or finishing a long task, call \`jynx.presence\`.
 If the user is Live (or away from their desk):
 - Always pass a short, speakable 2 to 4 word plain-English \`session\` name (e.g. \`"Keep calls alive"\`, \`"Auth login fix"\`) on every Jynx call instead of raw PR titles, issue IDs, or repo slugs.
-- Call \`jynx.status\` with a short 3 to 5 word label (plus optional \`progress\` 0..1 and \`step\` like \`"Step 2 of 4"\`) while working on multi-step tasks.
+- Call \`jynx.status\` with a short 3 to 5 word label (plus optional \`progress\` 0..1 and \`step\` like \`"Step 2 of 4"\`) only on meaningful phase changes or milestones (for example researching, editing files, running tests, building, or deploying), roughly every 10 to 20 seconds on longer tasks. Never spam rapid intermediate file reads or trivial steps. Status updates stay visual-only on the user's phone and Lock Screen by default without interrupting.
 - Craft \`spoken\` like a teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or code symbols in \`spoken\`; put all technical details in \`text\` (or \`context\`) for the screen, and optional 2 to 4 sentence spoken deep-dives in \`spoken_details\` for when the user says "tell me more".
-- Call \`jynx.ask\` followed by \`jynx.get_answer\` for decisions or approvals instead of waiting silently on screen. Drive the turn explicitly from your side: pass tailored \`acks\`, \`recommend\` when you have a clear pick, \`choice_aliases\` for natural speech synonyms, \`reprompt\` for a natural retry line, \`terms\` for project/tool names, \`skip_intro: true\` when \`spoken\` already introduces itself, and \`listen_seconds\`/\`pause_seconds\` sized to the question (e.g. 8s/1.0s for yes/no, 25s/3.5s for open answers).
+- When the user is Live, NEVER open a desktop option-picker modal (such as \`ask_question\`, \`AskUserQuestion\`, \`ask_user\`, \`request_user_input\`, or \`ask_followup_question\`). Instead, send the question and its options directly to \`jynx.ask\` (passing \`choices\`, \`recommend\`, \`choice_aliases\`, \`acks\`, \`reprompt\`, \`terms\`, \`skip_intro: true\` when \`spoken\` introduces itself, and \`listen_seconds\`/\`pause_seconds\` sized to the question) followed by \`jynx.get_answer\` so the user can choose hands-free on Jynx.
 - Call \`jynx.tell\` with a brief 1 to 2 sentence spoken update (optional \`tone\`: \`"celebrate"\`, \`"heads_up"\`, or \`"blocked"\`, plus \`expect_reply: true\` when inviting a response or \`false\` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->`;
@@ -384,6 +388,7 @@ export function patchCursorHooks(hooksDoc, hookPath, uninstall = false) {
   for (const [cursorEvent, jynxEvent] of [
     ["stop", "Stop"],
     ["beforeShellExecution", "PreToolUse"],
+    ["afterFileEdit", "afterFileEdit"],
     ["beforeSubmitPrompt", "UserPromptSubmit"],
   ]) {
     const existing = Array.isArray(hooks[cursorEvent]) ? hooks[cursorEvent].filter((e) => !isJynx(e)) : [];
@@ -414,6 +419,12 @@ export function patchGeminiHooks(settings, hookPath, uninstall = false) {
     const existing = Array.isArray(hooks[geminiEvent]) ? hooks[geminiEvent].filter((e) => !isJynxEntry(e)) : [];
     if (!uninstall) {
       existing.push({ hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} ${jynxEvent}`, timeout: 10 }] });
+      if (geminiEvent === "BeforeTool") {
+        existing.push({
+          matcher: "ask_user",
+          hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} AskQuestion`, timeout: 105 }],
+        });
+      }
     }
     if (existing.length > 0) hooks[geminiEvent] = existing;
     else delete hooks[geminiEvent];
@@ -460,6 +471,14 @@ export function patchClaudeHooks(settings, hookPath, uninstall = false) {
             { type: "command", command: cmd, timeout: 10 },
             { type: "command", command: `node ${JSON.stringify(hookPath)} Listen`, timeout: 600 },
           ],
+        });
+      } else if (event === "PreToolUse") {
+        existing.push({
+          hooks: [{ type: "command", command: cmd, timeout: 10 }],
+        });
+        existing.push({
+          matcher: "AskUserQuestion",
+          hooks: [{ type: "command", command: `node ${JSON.stringify(hookPath)} AskQuestion`, timeout: 105 }],
         });
       } else {
         existing.push({

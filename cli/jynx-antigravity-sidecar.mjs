@@ -102,11 +102,18 @@ function friendlyLiveSessionName(raw) {
   let clean = words.join(" ").replace(/[:,\-–—]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
   clean = clean[0].toUpperCase() + clean.slice(1);
-  return clean.slice(0, 32).trim();
+  if (clean.length <= 40) return clean;
+  const cut = clean.slice(0, 40);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace >= 12 ? cut.slice(0, lastSpace) : cut).trim();
 }
 
-/** Fetches Antigravity's live unarchived conversations using sanctioned ConversationService env vars. */
-export async function fetchLiveAntigravityConversations(env = process.env, fetchImpl = fetch) {
+/** Fetches Antigravity's live conversations using sanctioned ConversationService env vars. */
+export async function fetchLiveAntigravityConversations(
+  env = process.env,
+  fetchImpl = fetch,
+  { includeArchived = false } = {},
+) {
   const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
   const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
   if (!addr || !csrf) return null;
@@ -118,14 +125,14 @@ export async function fetchLiveAntigravityConversations(env = process.env, fetch
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": csrf,
       },
-      body: JSON.stringify({ pageSize: 30, includeArchived: false }),
+      body: JSON.stringify({ pageSize: 30, includeArchived }),
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return null;
     const body = await res.json();
     const list = Array.isArray(body?.conversations) ? body.conversations : [];
     return list
-      .filter((c) => c && c.id && c.annotations?.archived !== true)
+      .filter((c) => c && c.id && (includeArchived || c.annotations?.archived !== true))
       .map((c) => {
         const rawTitle = String(c.annotations?.title || c.state?.summary || "").replace(/\s+/g, " ").trim();
         const name = friendlyLiveSessionName(rawTitle || "Antigravity Chat");
@@ -135,10 +142,136 @@ export async function fetchLiveAntigravityConversations(env = process.env, fetch
           id: String(c.metadata?.rootConversationId || c.id),
           name,
           rawTitle: rawTitle.slice(0, 40),
+          summary: String(c.state?.summary || ""),
+          projectId: String(c.metadata?.projectId || ""),
+          environmentId: String(c.metadata?.environmentId || ""),
+          archived: c.annotations?.archived === true,
           updatedAt: updatedMs,
           running,
         };
       });
+  } catch {
+    return null;
+  }
+}
+
+function isRealWorkspaceCwd(cwd) {
+  const s = String(cwd || "").trim();
+  if (!s) return false;
+  return !s.includes("/.gemini/antigravity/brain/");
+}
+
+function isVoiceSpawnedSummary(summary) {
+  return /^live voice request from the user via jynx/i.test(String(summary || "").trim());
+}
+
+/**
+ * Resolves the active workspace-backed Antigravity `projectId` so Jynx-created chats
+ * inherit the user's open project workspace and file-edit permissions instead of landing
+ * in the workspace-less Playground project.
+ */
+export async function resolveActiveProjectTarget(
+  liveConvs = null,
+  { home = homedir(), env = process.env, fetchImpl = fetch } = {},
+) {
+  const envProj = String(env?.ANTIGRAVITY_PROJECT_ID || "").trim();
+  if (envProj) {
+    return {
+      projectId: envProj,
+      environmentId: String(env?.ANTIGRAVITY_ENVIRONMENT_ID || "").trim(),
+    };
+  }
+
+  let sessionsById = {};
+  const regPath = join(home, ".jynx", "sessions.json");
+  try {
+    if (existsSync(regPath)) {
+      const parsed = JSON.parse(readFileSync(regPath, "utf8"));
+      if (parsed && typeof parsed.sessions === "object") {
+        for (const entry of Object.values(parsed.sessions)) {
+          if (entry?.tool === "antigravity" && entry?.id) {
+            sessionsById[String(entry.id)] = entry;
+          }
+        }
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+
+  const pickFrom = (list) => {
+    if (!Array.isArray(list) || list.length === 0) return null;
+    const withProject = list
+      .filter((c) => c && c.projectId)
+      .sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    if (withProject.length === 0) return null;
+
+    // 1. Prefer a conversation known to have a real workspace cwd (outside ~/.gemini/antigravity/brain/).
+    const workspaceBacked = withProject.find((c) => isRealWorkspaceCwd(sessionsById[c.id]?.cwd));
+    if (workspaceBacked) {
+      return { projectId: workspaceBacked.projectId, environmentId: workspaceBacked.environmentId || "" };
+    }
+    // 2. Next prefer a conversation started directly in the Antigravity UI (not a voice-spawned playground chat).
+    const ideStarted = withProject.find((c) => !isVoiceSpawnedSummary(c.summary));
+    if (ideStarted) {
+      return { projectId: ideStarted.projectId, environmentId: ideStarted.environmentId || "" };
+    }
+    return null;
+  };
+
+  const fromLive = pickFrom(liveConvs);
+  if (fromLive) return fromLive;
+
+  const allRecent = await fetchLiveAntigravityConversations(env, fetchImpl, { includeArchived: true });
+  const fromAll = pickFrom(allRecent);
+  if (fromAll) return fromAll;
+
+  const fallback = (Array.isArray(liveConvs) ? liveConvs : allRecent || []).find((c) => c && c.projectId);
+  return fallback ? { projectId: fallback.projectId, environmentId: fallback.environmentId || "" } : null;
+}
+
+/** Creates a new Antigravity conversation via ConversationService so it inherits projectId and canonical title. */
+export async function createAntigravityConversation({
+  prompt,
+  title = "",
+  projectId = "",
+  environmentId = "",
+  env = process.env,
+  fetchImpl = fetch,
+}) {
+  const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!addr || !csrf) return null;
+  const body = {
+    prompt: [{ text: String(prompt || "") }],
+  };
+  if (projectId) {
+    body.projectId = String(projectId);
+    if (environmentId) body.environmentId = String(environmentId);
+  }
+  if (title) body.title = String(title);
+
+  try {
+    const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-antigravity-csrf-token": csrf,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const conv = data?.conversation;
+    const convId = String(conv?.metadata?.rootConversationId || conv?.id || "").trim();
+    if (!convId) return null;
+    return {
+      convId,
+      title: String(conv?.annotations?.title || title || "").trim(),
+      projectId: String(conv?.metadata?.projectId || projectId || "").trim(),
+    };
   } catch {
     return null;
   }
@@ -477,7 +610,7 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null) {
     `"${cleaned}"`,
     "",
     "Instructions:",
-    "1. Call `jynx.status` with a brief 3 to 5 word progress label while working.",
+    "1. Call `jynx.status` with a brief 3 to 5 word progress label only on meaningful milestones or phase shifts (for example researching, editing files, building, or running tests), not on every rapid tool call. Status updates stay visual on the user's phone by default so they know what is happening without being interrupted.",
     "2. Complete the request thoroughly using your available tools (web search, browser, workspace files, MCP tools, or commands as needed).",
     `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose (no markdown, backticks, bullet lists, raw URLs, or em-dashes) so the user hears your answer in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
     "4. If you hit a genuine decision or approval gate, call `jynx.ask` followed by `jynx.get_answer`.",
@@ -485,8 +618,29 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null) {
   ].join("\n");
 }
 
-/** Builds `agentapi new-conversation` args without `--title` so Antigravity's own agent generates a smart summary title. */
-export function buildNewConversationArgs(prompt) {
+/** Derives a single canonical 2-4 word title shared by Antigravity and Jynx so one chat never splits into two sessions. */
+export function deriveCanonicalSessionTitle(rawText) {
+  let cleaned = String(rawText || "")
+    .replace(/^\[NEW_SESSION\]\s*/i, "")
+    .replace(/\s*\(or maybe:[^)]*\)\s*$/i, "")
+    .replace(/\s*\(Heard by voice[^)]*\)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  cleaned = cleaned
+    .replace(/^(?:hey|hi|hello)\s+(?:jynx|antigravity)[,!\s]+/i, "")
+    .replace(/^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?/i, "")
+    .replace(/^(?:help\s+me\s+|i\s+want\s+you\s+to\s+)/i, "")
+    .trim();
+  const title = friendlyLiveSessionName(cleaned || "Antigravity Chat");
+  return isPlaceholderSessionName(title) ? "Voice Request" : title;
+}
+
+/** Builds `agentapi new-conversation` args, optionally pinning `--title` to the canonical session name. */
+export function buildNewConversationArgs(prompt, title = "") {
+  const cleanTitle = String(title || "").trim();
+  if (cleanTitle) {
+    return ["new-conversation", `--title=${cleanTitle}`, "--", prompt];
+  }
   return ["new-conversation", "--", prompt];
 }
 
@@ -643,27 +797,55 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
       log(`Continued existing conversation ${targetConvId} (${sessionLabel || "agent-named"})`);
       const resolvedId = extractConversationId(stdout) || extractConversationId(stderr) || targetConvId;
       registerVoiceSession({ id: resolvedId, name: sessionLabel });
+      if (conn && cleanSessionName && sessionLabel && normalizeName(cleanSessionName) !== normalizeName(sessionLabel)) {
+        syncLiveAntigravitySessions(conn, { force: true }).catch(() => {});
+      }
       return { convId: resolvedId, name: sessionLabel };
     } catch (err) {
       log(`send-message to ${targetConvId} failed (${err.message}); creating a new conversation instead.`);
     }
   }
 
-  // Brand-new conversation: omit `--title` so Antigravity's own agent generates a smart summary
-  // title from the first message, and pass an empty sessionLabel so the agent picks a crisp 2-4
-  // word topic name for its Jynx tool calls.
-  const newPrompt = buildVoicePrompt(rawText, "", persona);
-  const { stdout, stderr } = await execFileAsync(
-    "agentapi",
-    buildNewConversationArgs(newPrompt),
-    { timeout: 60_000 },
-  );
-  const convId = extractConversationId(stdout) || extractConversationId(stderr);
-  if (convId) {
-    registerVoiceSession({ id: convId, name: "" });
+  // Brand-new conversation: lock a single canonical title across Antigravity and Jynx tool calls
+  // so one conversation never splits into two differently named sessions, and inherit the active
+  // Antigravity workspace projectId so the new chat has full workspace permissions.
+  const canonicalTitle = deriveCanonicalSessionTitle(rawText);
+  const newPrompt = buildVoicePrompt(rawText, canonicalTitle, persona);
+  const projectTarget = await resolveActiveProjectTarget(liveConvs).catch(() => null);
+  let convId = null;
+  let finalTitle = canonicalTitle;
+
+  const created = await createAntigravityConversation({
+    prompt: newPrompt,
+    title: canonicalTitle,
+    projectId: projectTarget?.projectId || "",
+    environmentId: projectTarget?.environmentId || "",
+  });
+  if (created?.convId) {
+    convId = created.convId;
+    if (created.title && !isPlaceholderSessionName(created.title)) {
+      finalTitle = friendlyLiveSessionName(created.title);
+    }
+    log(
+      `Started new Antigravity conversation ${convId} ("${finalTitle}", project=${created.projectId || "default"}) via ConversationService`,
+    );
+  } else {
+    const { stdout, stderr } = await execFileAsync(
+      "agentapi",
+      buildNewConversationArgs(newPrompt, canonicalTitle),
+      { timeout: 60_000 },
+    );
+    convId = extractConversationId(stdout) || extractConversationId(stderr);
+    log(`Started new Antigravity conversation ${convId || "(id-pending)"} ("${finalTitle}") via agentapi fallback`);
   }
-  log(`Started new Antigravity conversation ${convId || "(id-pending)"} (agent-generated title)`);
-  return { convId, name: "" };
+
+  if (convId) {
+    registerVoiceSession({ id: convId, name: finalTitle });
+  }
+  if (conn) {
+    syncLiveAntigravitySessions(conn, { force: true }).catch(() => {});
+  }
+  return { convId, name: finalTitle };
 }
 
 /** Builds the `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
@@ -748,6 +930,13 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
           8_000,
         ).catch(() => {});
       } else {
+        if (dispatched?.name && normalizeName(statusSession) !== normalizeName(dispatched.name)) {
+          if (normalizeName(statusSession) === "voice") {
+            await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+          } else {
+            await syncLiveAntigravitySessions(conn, { force: true }).catch(() => {});
+          }
+        }
         stateRef.lastState = { convId: dispatched.convId, name: dispatched.name, at: Date.now() };
         saveLastState(stateRef.lastState);
       }

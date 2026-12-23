@@ -38,7 +38,7 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
 import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
@@ -807,6 +807,118 @@ test("Antigravity hook and sidecar skip raw prompt presence pings and prune arch
   }
 });
 
+test("deriveCanonicalSessionTitle, resolveActiveProjectTarget, and createAntigravityConversation prevent duplicate sessions and inherit workspace projectId", async () => {
+  assert.equal(
+    deriveCanonicalSessionTitle("[NEW_SESSION] When sliding my thumb to open the side drawer it's extremely jittery"),
+    "When sliding my thumb",
+  );
+  assert.equal(
+    deriveCanonicalSessionTitle("Hey Antigravity, can you please fix the side drawer jitter"),
+    "Fix the side drawer",
+  );
+  // Titles up to 40 chars stay intact and never chop mid-word (e.g. "Automations" -> "Autom").
+  assert.equal(
+    deriveCanonicalSessionTitle("Jynx Article Summarization Automations"),
+    "Jynx Article Summarization Automations",
+  );
+  assert.equal(
+    deriveCanonicalSessionTitle("Supercalifragilistic Comprehensive Authentication Architecture"),
+    "Supercalifragilistic Comprehensive",
+  );
+  assert.deepEqual(
+    buildNewConversationArgs("hello", "Side Drawer Jitter"),
+    ["new-conversation", "--title=Side Drawer Jitter", "--", "hello"],
+  );
+
+  const home = mkdtempSync(join(tmpdir(), "jynx-proj-resolve-"));
+  try {
+    mkdirSync(join(home, ".jynx"), { recursive: true });
+    const ideConvId = "5b8b52d0-53d5-4b08-8cbd-a5109f81dc87";
+    const playgroundConvId = "16892d68-72f0-4686-8aae-8dc828de873e";
+    writeFileSync(
+      join(home, ".jynx", "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [`antigravity:${playgroundConvId}`]: {
+            tool: "antigravity",
+            id: playgroundConvId,
+            name: "Feedback On Today Tab",
+            cwd: `/Users/nick/.gemini/antigravity/brain/${playgroundConvId}/scratch`,
+            updatedAt: 2000,
+          },
+          [`antigravity:${ideConvId}`]: {
+            tool: "antigravity",
+            id: ideConvId,
+            name: "Jynx Session Fix",
+            cwd: "/Users/nick/Apps/jynx-server",
+            updatedAt: 1500,
+          },
+        },
+      }),
+    );
+
+    // Even though playground chat is newer, resolveActiveProjectTarget must pick the workspace-backed project.
+    const liveConvs = [
+      {
+        id: playgroundConvId,
+        projectId: "proj-playground",
+        environmentId: "",
+        summary: "Live voice request from the user via Jynx AirPods:",
+        updatedAt: 2000,
+      },
+      {
+        id: ideConvId,
+        projectId: "proj-jynx-workspace",
+        environmentId: "env-local",
+        summary: "Look at the logs",
+        updatedAt: 1500,
+      },
+    ];
+    const resolved = await resolveActiveProjectTarget(liveConvs, { home, env: {} });
+    assert.deepEqual(resolved, { projectId: "proj-jynx-workspace", environmentId: "env-local" });
+
+    // createAntigravityConversation sends projectId + canonical title to ConversationService.
+    let capturedBody = null;
+    const fakeFetch = async (url, opts) => {
+      assert.ok(String(url).endsWith("/product.v1.ConversationService/CreateConversation"));
+      capturedBody = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          conversation: {
+            id: "new-conv-123",
+            metadata: { projectId: "proj-jynx-workspace", rootConversationId: "new-conv-123" },
+            annotations: { title: "Side Drawer Jitter" },
+          },
+        }),
+      };
+    };
+    const created = await createAntigravityConversation({
+      prompt: "Fix side drawer",
+      title: "Side Drawer Jitter",
+      projectId: "proj-jynx-workspace",
+      environmentId: "env-local",
+      env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:63917", ANTIGRAVITY_CSRF_TOKEN: "tok" },
+      fetchImpl: fakeFetch,
+    });
+    assert.deepEqual(capturedBody, {
+      prompt: [{ text: "Fix side drawer" }],
+      projectId: "proj-jynx-workspace",
+      environmentId: "env-local",
+      title: "Side Drawer Jitter",
+    });
+    assert.deepEqual(created, {
+      convId: "new-conv-123",
+      title: "Side Drawer Jitter",
+      projectId: "proj-jynx-workspace",
+    });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("parseArgs parses undo and checkpoints commands with flags", () => {
   const undoArgs = parseArgs(["undo", "my-app", "--dry-run", "--force", "--json"]);
   assert.equal(undoArgs.command, "undo");
@@ -901,9 +1013,19 @@ test("patchCursorHooks and patchGeminiHooks wire PreToolUse and UserPromptSubmit
   assert.ok(gemini.hooks.Notification.some((e) => e.hooks[0].command.includes("Notification")));
   assert.ok(gemini.hooks.BeforeAgent.some((e) => e.hooks[0].command.includes("UserPromptSubmit")));
   assert.ok(gemini.hooks.BeforeTool.some((e) => e.hooks[0].command.includes("PreToolUse")));
+  assert.ok(gemini.hooks.BeforeTool.some((e) => e.matcher === "ask_user" && e.hooks[0].command.includes("AskQuestion") && e.hooks[0].timeout === 105));
   assert.ok(gemini.hooks.AfterAgent.some((e) => e.hooks[0].command.includes("Stop")));
   const geminiRemoved = patchGeminiHooks(gemini, hookPath, true);
   assert.equal(geminiRemoved.hooks, undefined);
+
+  const claude = patchClaudeHooks({}, hookPath);
+  assert.ok(
+    claude.hooks.PreToolUse.some(
+      (e) => e.matcher === "AskUserQuestion" && e.hooks[0].command.includes("AskQuestion") && e.hooks[0].timeout === 105,
+    ),
+  );
+  const claudeRemoved = patchClaudeHooks(claude, hookPath, true);
+  assert.equal(claudeRemoved.hooks, undefined);
 });
 
 test("installAntigravitySidecar wires PreInvocation and PreToolUse guard-hook parity", () => {
@@ -916,6 +1038,11 @@ test("installAntigravitySidecar wires PreInvocation and PreToolUse guard-hook pa
     const tracker = hooks["jynx-session-tracker"];
     assert.ok(tracker.PreInvocation?.[0]?.command.includes("AntigravityPreInvocation"));
     assert.ok(tracker.PreToolUse?.[0]?.hooks?.[0]?.command.includes("AntigravityPreTool"));
+    assert.ok(
+      tracker.PreToolUse?.some(
+        (e) => e.matcher === "ask_question" && e.hooks?.[0]?.command.includes("AntigravityAskQuestion") && e.hooks?.[0]?.timeout === 105,
+      ),
+    );
     assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "guard-hook.mjs")));
   } finally {
     rmSync(home, { recursive: true, force: true });

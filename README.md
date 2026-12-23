@@ -24,7 +24,7 @@ The plan is a Claude Doc: [AirPods agent app: build plan](https://claude.ai/arti
 - You answer by voice, a nod or a shake, or by tapping on the phone or lock screen. A serious question takes only a spoken "yes, do it".
 - Say **"Jynx"** to speak first: "Jynx, tell Claude Code to run the tests", "Jynx, what did I miss?", "Jynx, quiet for an hour".
 - Agents connect over [MCP](https://modelcontextprotocol.io). Each has its own key, and an answer goes back only to the agent that asked.
-- What agents say is spoken by a voice that runs on the phone. Nothing is sent to a cloud model. Local hooks and webhooks also automatically scrub API keys, bearer tokens, JWTs, private keys, and `.env` diffs before payloads leave your Mac or enter your inbox.
+- What agents say is spoken by a voice that runs on the phone. Nothing is sent to a cloud model. **Teach Jynx your voice** also learns a local 192-d CAM++ voiceprint on your iPhone so **Only my voice** ignores other people in the room and TV dialogue. Local hooks and webhooks also automatically scrub API keys, bearer tokens, JWTs, private keys, and `.env` diffs before payloads leave your Mac or enter your inbox.
 
 ## Run the app on your iPhone
 
@@ -48,7 +48,7 @@ To point the app at another server, or at an inbox you already have, add `App/Jy
 - **Human setup guide:** [getjynx.app/setup](https://getjynx.app/setup)
 - **1-scan QR terminal pairing:** Run `npx -y getjynx pair` on your Mac and scan the QR code with your iPhone camera (or pass your 8-letter code directly with `npx -y getjynx pair ABCD2345`).
 - **Let your AI agent set itself up:** Paste `Read https://getjynx.app/setup.md and set up Jynx across all my coding agents, hooks, Mac Companion, and voice rules.` into Claude Code, Antigravity, Codex, Grok Build, or any coding agent (installable skill at `https://getjynx.app/skill.md`).
-- **1-line CLI & Work/Personal profiles:** `npx -y getjynx --preserve-existing --skill --with-rules` (verify with `npx -y getjynx doctor --ping && npx -y getjynx test`, and switch profiles anytime with `npx -y getjynx profile save work` / `use personal`).
+- **1-line CLI, profiles & safety checkpoints:** `npx -y getjynx --preserve-existing --skill --with-rules` (verify with `npx -y getjynx doctor --ping && npx -y getjynx test`, switch Work/Personal keys with `npx -y getjynx profile save work` / `use personal`, and roll back the last agent turn anytime with `npx -y getjynx undo`). Local hooks also guard edits outside your workspace and report diff blast-radius digests in AirPods.
 - **Windows, WSL2 & Linux Desktop Bridge:** `irm https://getjynx.app/install-windows.ps1 | iex` on Windows PowerShell, or `npx -y getjynx bridge add <folder> && npx -y getjynx bridge install` on Windows/WSL2/Linux (guide at [getjynx.app/windows](https://getjynx.app/windows)). On macOS, use [getjynx.app/mac](https://getjynx.app/mac).
 - **Always-On Cloud Agents (Computer-Off Mode):** In the iOS app (**Agents -> Cloud Agents** or Step 6 of onboarding), add your own Claude, OpenAI, Gemini, or Grok API key (stored strictly in Apple Keychain, direct phone-to-provider HTTPS) for 2-second voice Q&A, live web search, and optional read-only GitHub PR and CI checks when your laptop is shut. Pro also unlocks automatic offline cloud fallback and Cloud Coding Mode (Claude Managed Agents, Cursor Cloud Agents with webhooks, and GitHub Copilot Coding Agent).
 

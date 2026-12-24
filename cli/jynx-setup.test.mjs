@@ -17,6 +17,7 @@ import {
   inspectToolConfig,
   installAntigravitySidecar,
   installSkill,
+  installSyncRuntime,
   installVoiceRules,
   listCheckpoints,
   listProfiles,
@@ -38,8 +39,8 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
-import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
+import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, syncLiveAntigravitySessions as hookSyncLiveAntigravitySessions, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -1044,6 +1045,102 @@ test("installAntigravitySidecar wires PreInvocation and PreToolUse guard-hook pa
       ),
     );
     assert.ok(existsSync(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "guard-hook.mjs")));
+    assert.ok(existsSync(join(home, ".jynx", "session-history-sync.mjs")));
+    assert.ok(existsSync(join(home, ".jynx", "node-path")));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("installSyncRuntime, harness-keys profile isolation, doctor mixed-auth warnings, and Antigravity OAuth/external_id safety", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-sync-setup-"));
+  const fakeHook = join(home, "hook.mjs");
+  writeFileSync(fakeHook, "// hook\n");
+  try {
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+
+    // 1. installSyncRuntime writes session-history-sync.mjs and node-path, and uninstalls cleanly
+    const syncRes = installSyncRuntime({ home, nodeBin: "/usr/local/bin/node" });
+    assert.equal(syncRes.action, "installed");
+    assert.equal(readFileSync(join(home, ".jynx", "node-path"), "utf8").trim(), "/usr/local/bin/node");
+    assert.equal(existsSync(join(home, ".jynx", "session-history-sync.mjs")), true);
+
+    // 2. Profile save/use isolates harness-keys.json
+    writeJynxConfig({ url: DEFAULT_MCP_URL, key: "agt_work_mac", home });
+    configureTool("claude", { url: DEFAULT_MCP_URL, key: "agt_work_claude", home, hookSource: fakeHook });
+    saveProfile("work", { home });
+
+    writeJynxConfig({ url: DEFAULT_MCP_URL, key: "agt_pers_mac", home });
+    configureTool("claude", { url: DEFAULT_MCP_URL, key: "", home, hookSource: fakeHook }); // OAuth in personal
+    saveProfile("personal", { home });
+
+    // Switching to personal must NOT leave work's claude bearer key in harness-keys.json
+    let hk = JSON.parse(readFileSync(join(home, ".jynx", "harness-keys.json"), "utf8"));
+    assert.equal(hk.harnesses.claude, undefined);
+
+    // Doctor warns on mixed OAuth native config + ~/.jynx/config.json split-agent hooks
+    const doc = await diagnoseSetup({ home, macAppPath: join(home, "None.app") });
+    assert.equal(doc.sessionSync.installed, true);
+    assert.ok(doc.mixedAuthWarnings.some((w) => w.includes("claude")));
+    assert.match(formatDoctorReport(doc), /Mixed Auth Warnings:/);
+
+    // Switching back to work restores harness-keys.json
+    useProfile("work", { home, hookSource: fakeHook });
+    hk = JSON.parse(readFileSync(join(home, ".jynx", "harness-keys.json"), "utf8"));
+    assert.equal(hk.harnesses.claude.key, "agt_work_claude");
+
+    // 3. Shared Mac key passed to configureTool must NOT duplicate into harness-keys.json
+    configureTool("codex", { url: DEFAULT_MCP_URL, key: "agt_work_mac", home, hookSource: fakeHook });
+    hk = JSON.parse(readFileSync(join(home, ".jynx", "harness-keys.json"), "utf8"));
+    assert.equal(hk.harnesses.codex, undefined);
+
+    // 4. Antigravity sidecar loadConnection must NOT fall back to Mac's config.json when mcp_config.json is missing, corrupt, or OAuth
+    assert.equal(loadConnection(home), null);
+    writeFileSync(
+      join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { jynx: { serverUrl: DEFAULT_MCP_URL } } }),
+    );
+    assert.equal(loadConnection(home), null);
+    writeFileSync(join(home, ".gemini", "config", "mcp_config.json"), "{corrupt");
+    assert.equal(loadConnection(home), null);
+
+    // 5. Antigravity hook & sidecar pass external_id on PUT /v1/agent/sessions
+    writeFileSync(
+      join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { jynx: { serverUrl: DEFAULT_MCP_URL, headers: { Authorization: "Bearer agt_ag_test" } } } }),
+    );
+    const putPayloads = [];
+    const fakeFetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("ListConversations")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversations: [
+              { id: "conv-ext-1", annotations: { title: "Fix Sync" }, state: { runState: "RUN_STATE_RUNNING", updateTime: new Date().toISOString() } },
+            ],
+          }),
+        };
+      }
+      if (u.endsWith("/v1/agent/sessions")) {
+        putPayloads.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+    await syncLiveAntigravitySessions({ url: DEFAULT_MCP_URL, key: "agt_ag_test" }, { home, env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:9999", ANTIGRAVITY_CSRF_TOKEN: "tok" }, fetchImpl: fakeFetch });
+    assert.equal(putPayloads[0]?.sessions?.[0]?.external_id, "conv-ext-1");
+
+    // validateSidecarControlMeta rejects unapproved project_id, unsafe mode keys, and flag injection
+    assert.equal(validateSidecarControlMeta({ project_id: "not-approved" }, { home }).ok, false);
+    assert.equal(validateSidecarControlMeta({ command: "--bad" }, { home }).ok, false);
+    assert.equal(validateSidecarControlMeta({ mode_values: { sandbox_mode: "danger-full-access" } }, { home }).ok, false);
+
+    // installSyncRuntime uninstall cleans up
+    installSyncRuntime({ home, uninstall: true });
+    assert.equal(existsSync(join(home, ".jynx", "session-history-sync.mjs")), false);
+    assert.equal(existsSync(join(home, ".jynx", "node-path")), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

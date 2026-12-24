@@ -17,7 +17,7 @@ Connect every coding agent on the user's machine to **Jynx** (`https://api.getjy
 ## Prerequisites
 - The user has the **Jynx** iOS app installed (iOS 18+, no account required).
 - Node.js 20+ for `npx` setup commands.
-- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, Option+Space Push-to-Talk, voice session launcher, and webhook auto-fix).
+- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, Option+Space Push-to-Talk, voice session launcher, and webhook auto-fix), or Windows / WSL2 / Linux for the **Jynx Desktop Bridge** (`npx -y getjynx bridge`).
 
 ## Step 0: Quick Cold-Start Check (Ask Before Mutating)
 
@@ -59,8 +59,10 @@ npx -y getjynx doctor --ping
 - **Per-agent distinct voices (optional Pro upgrade):**
   If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--tools <tool> --key <AGENT_KEY>`.
 
-## Step 3: Install Hooks & Always-On Voice Listeners
+## Step 3: Install Hooks, Silent History Sync & Always-On Voice Listeners
 
+- **Universal Session History Sync & Dynamic Harness Capabilities (automatic):** Local hooks and desktop sweeps silently sync recent conversational turns across Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, VS Code Copilot, Cline, and Roo Code (7-day retention, up to 60 turns/session, hardened secret redaction, optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption) and publish each harness's models, modes (Turbo, Fast Mode, Plan Mode), projects (opaque IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations via `PUT /v1/agent/capabilities` while preserving all existing user hooks.
+- **MCP-Only / OAuth Clients (Windsurf, Claude Desktop, Custom MCP):** Call the `register_capabilities` MCP tool once per session and `sync_history` after key turns (part of Jynx's 9 MCP tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`) so threads started without local hooks stay silently in sync too.
 - **Antigravity Voice Sidecar (automatic):** Whenever `antigravity` is configured with `npx -y getjynx` (or run `npx -y getjynx --sidecar`), Jynx installs and enables `~/.gemini/config/sidecars/jynx-voice-listener/`. This native Antigravity sidecar runs in the background with zero LLM tokens while idle, listens on Antigravity's Jynx key, and wakes a real Antigravity conversation via `agentapi` the moment you speak to Antigravity through AirPods.
 - **Claude Code Voice Hooks:** If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
 
@@ -96,6 +98,13 @@ npx -y getjynx bridge
 
 Windows users can also run `irm https://getjynx.app/install-windows.ps1 | iex` in PowerShell (full guide at `https://getjynx.app/windows`).
 
+**Composable Automation Chains (`[FLOW_ACTION]`, Allowlist, APNs Wakes, `flow_managed` Webhooks & Deep Links):**
+- **`[FLOW_ACTION ... ttl_sec="N" created_at="ms"]`:** Structured cross-platform actions for `JynxMac` and `cli/bridge.mjs` (macOS, Windows, WSL2, Linux). TTL is enforced server-side and client-side so stale triggers never fire late. Supports `agent` (headless read-only `[VOICE_TASK]` or interactive `[AUTO_LAUNCH]`), `script` (argv-safe, allowlisted IDs only), and Darwin-only `imessage` (argv-safe `osascript`, allowlisted recipients only).
+- **Zero-trust allowlist (`~/.jynx/flow-allowlist.json`):** Maps `scripts` (by ID) and `imessage_recipients`. Unlisted targets are always rejected.
+- **Multi-slot APNs wakes (`watcher_wake`):** Stores the next 3 upcoming scheduled Flow timestamps so silent wakes self-heal automatically.
+- **Webhook dedupe (`flow_managed`):** Tag incoming webhook sources as `flow_managed` so Automation Chains handle them quietly without double-alerting.
+- **Shareable Flow deep links (`jynx://flow/import`):** Preview-before-save Flow sharing capped at 16 KB, stripped to disabled until reviewed, and URL-validated by `FlowSecurity.isSafePublicUrl`.
+
 ## Step 5: Add the Proactive "Talk Through Jynx When Live" Global Rule
 
 Connecting MCP gives agents the tools, but adding a short global rule ensures every agent *proactively* checks `jynx.presence` and speaks through Jynx whenever the user is Live.
@@ -122,6 +131,7 @@ If the user is Live (or away from their desk):
 - Craft `spoken` like a smart teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put git branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or raw symbols (like `$-15`) in `spoken`; put all technical details in `text` (or `context`) for the screen, and optional 2 to 4 sentence spoken deep-dives in `spoken_details` for "tell me more".
 - When the user is Live, NEVER open a desktop option-picker modal (such as `ask_question`, `AskUserQuestion`, `ask_user`, `request_user_input`, or `ask_followup_question`). Instead, send the question and its options directly to `jynx.ask` (passing `choices`, `recommend`, `choice_aliases`, `acks`, `reprompt`, `terms`, `skip_intro: true` when `spoken` introduces itself, and `listen_seconds`/`pause_seconds` sized to the question) followed by `jynx.get_answer` so the user can choose hands-free on Jynx.
 - Call `jynx.tell` with a brief 1 to 2 sentence spoken update (optional `tone`: `"celebrate"`, `"heads_up"`, or `"blocked"`, plus `expect_reply: true` when inviting a reply or `false` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
+- If this client connects over MCP without local Jynx hooks (such as Windsurf, Claude Desktop, or OAuth-only sessions), call `jynx.register_capabilities` once per session and `jynx.sync_history` after key turns so your mobile thread stays silently in sync.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->
 ```

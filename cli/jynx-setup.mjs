@@ -27,11 +27,18 @@
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { encodeQrMatrix, renderQrUnicode } from "./qr.mjs";
+import {
+  atomicWriteFileSync,
+  atomicWriteJsonSync,
+  harnessKeysPath,
+  readHarnessKeys,
+  writeHarnessKey,
+} from "./session-history-sync.mjs";
 import {
   addApprovedProject,
   agentDisplayName,
@@ -67,6 +74,59 @@ function defaultSidecarSource() {
 
 function defaultAntigravityHookSource() {
   return resolve(__dirname, "jynx-antigravity-hook.mjs");
+}
+
+function defaultSyncSource() {
+  return resolve(__dirname, "session-history-sync.mjs");
+}
+
+/**
+ * Installs or removes ~/.jynx/session-history-sync.mjs and persists process.execPath
+ * to ~/.jynx/node-path (used by Jynx Mac Companion for background sweeps).
+ */
+export function installSyncRuntime({
+  home = homedir(),
+  dryRun = false,
+  uninstall = false,
+  syncSource,
+  nodeBin = process.execPath,
+} = {}) {
+  const jynxDir = join(home, ".jynx");
+  const syncDest = join(jynxDir, "session-history-sync.mjs");
+  const nodePathFile = join(jynxDir, "node-path");
+  const hkPath = harnessKeysPath(home);
+  const src = syncSource ?? defaultSyncSource();
+
+  if (!dryRun) {
+    if (uninstall) {
+      for (const p of [syncDest, nodePathFile, hkPath]) {
+        try {
+          if (existsSync(p) && !lstatSync(p).isSymbolicLink()) rmSync(p, { force: true });
+        } catch {
+          // Ignore.
+        }
+      }
+    } else {
+      mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+      try {
+        chmodSync(jynxDir, 0o700);
+      } catch {
+        // Ignore on Windows.
+      }
+      if (existsSync(src)) {
+        const content = readFileSync(src);
+        atomicWriteFileSync(syncDest, content, 0o755);
+      }
+      if (nodeBin) {
+        atomicWriteFileSync(nodePathFile, `${String(nodeBin).trim()}\n`, 0o600);
+      }
+    }
+  }
+
+  return {
+    files: [syncDest, nodePathFile],
+    action: uninstall ? "removed" : "installed",
+  };
 }
 
 /**
@@ -199,6 +259,7 @@ export function installAntigravitySidecar({
         schemaVersion: existing.schemaVersion ?? 1,
       };
       writeJsonSafe(configJsonPath, cfg);
+      installSyncRuntime({ home, dryRun, uninstall: false, nodeBin });
     }
   }
 
@@ -214,6 +275,7 @@ If the user is Live (or away from their desk):
 - Craft \`spoken\` like a teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or code symbols in \`spoken\`; put all technical details in \`text\` (or \`context\`) for the screen, and optional 2 to 4 sentence spoken deep-dives in \`spoken_details\` for when the user says "tell me more".
 - When the user is Live, NEVER open a desktop option-picker modal (such as \`ask_question\`, \`AskUserQuestion\`, \`ask_user\`, \`request_user_input\`, or \`ask_followup_question\`). Instead, send the question and its options directly to \`jynx.ask\` (passing \`choices\`, \`recommend\`, \`choice_aliases\`, \`acks\`, \`reprompt\`, \`terms\`, \`skip_intro: true\` when \`spoken\` introduces itself, and \`listen_seconds\`/\`pause_seconds\` sized to the question) followed by \`jynx.get_answer\` so the user can choose hands-free on Jynx.
 - Call \`jynx.tell\` with a brief 1 to 2 sentence spoken update (optional \`tone\`: \`"celebrate"\`, \`"heads_up"\`, or \`"blocked"\`, plus \`expect_reply: true\` when inviting a response or \`false\` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
+- If this client connects over MCP without local Jynx hooks (such as Windsurf, Claude Desktop, or OAuth-only sessions), call \`jynx.register_capabilities\` once per session and \`jynx.sync_history\` after key turns so your mobile thread stays in sync.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->`;
 
@@ -333,8 +395,7 @@ function readJsonSafe(path) {
 }
 
 function writeJsonSafe(path, data, mode) {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(data, null, 2)}\n`, mode ? { mode } : undefined);
+  atomicWriteJsonSync(path, data, mode ?? 0o600);
 }
 
 function vsCodeUserDir(home) {
@@ -640,6 +701,22 @@ export function configureTool(
     }
   }
   const mcpHeader = key ? { Authorization: `Bearer ${key}` } : null;
+  const sharedCfg = tryReadJson(join(home, ".jynx", "config.json")).data;
+  const sharedKey = typeof sharedCfg?.key === "string" ? sharedCfg.key.trim() : "";
+  const isDistinctPerHarnessKey = Boolean(key && sharedKey && key !== sharedKey);
+
+  if (!dryRun) {
+    if (uninstall || !key || !isDistinctPerHarnessKey) {
+      if (existsSync(harnessKeysPath(home))) {
+        writeHarnessKey(home, tool, null);
+      }
+    } else {
+      writeHarnessKey(home, tool, { url, key });
+    }
+    if (!uninstall) {
+      installSyncRuntime({ home, dryRun: false, uninstall: false });
+    }
+  }
 
   switch (tool) {
     case "claude": {
@@ -654,8 +731,8 @@ export function configureTool(
       if (!dryRun) {
         if (key || uninstall) {
           if (!uninstall && key) {
-            mkdirSync(jynxDir, { recursive: true });
-            writeJsonSafe(configPath, { url, key }, 0o600);
+            mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+            if (!isDistinctPerHarnessKey) writeJsonSafe(configPath, { url, key }, 0o600);
             if (existsSync(src)) copyFileSync(src, hookDest);
           }
           if (key || existsSync(settingsPath)) {
@@ -679,8 +756,8 @@ export function configureTool(
       const src = hookSource ?? defaultHookSource();
       if (!dryRun) {
         if (!uninstall && key) {
-          mkdirSync(jynxDir, { recursive: true });
-          writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
+          mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+          if (!isDistinctPerHarnessKey) writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
           if (existsSync(src)) copyFileSync(src, hookDest);
         }
         const existing = existsSync(path) ? readFileSync(path, "utf8") : "";
@@ -699,8 +776,8 @@ export function configureTool(
       const files = [path];
       if (!dryRun) {
         if (!uninstall && key) {
-          mkdirSync(jynxDir, { recursive: true });
-          writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
+          mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+          if (!isDistinctPerHarnessKey) writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
           if (existsSync(src)) copyFileSync(src, hookDest);
           writeJsonSafe(hooksPath, patchCursorHooks(readJsonSafe(hooksPath), hookDest, false));
         } else if (uninstall && existsSync(hooksPath)) {
@@ -760,8 +837,8 @@ export function configureTool(
       const src = hookSource ?? defaultHookSource();
       if (!dryRun) {
         if (!uninstall && key) {
-          mkdirSync(jynxDir, { recursive: true });
-          writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
+          mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+          if (!isDistinctPerHarnessKey) writeJsonSafe(join(jynxDir, "config.json"), { url, key }, 0o600);
           if (existsSync(src)) copyFileSync(src, hookDest);
         }
         let doc = readJsonSafe(path);
@@ -991,6 +1068,39 @@ export async function diagnoseSetup({
     approvedProjects: loadApprovedProjects({ home }).length,
   };
   const profileSummary = listProfiles({ home });
+  const harnessKeys = readHarnessKeys(home);
+  const sessionSync = {
+    installed: existsSync(join(home, ".jynx", "session-history-sync.mjs")),
+    nodePathRecorded: existsSync(join(home, ".jynx", "node-path")),
+    harnessKeysPath: harnessKeysPath(home),
+    harnessKeys: Object.entries(harnessKeys).map(([tool, entry]) => ({
+      tool,
+      url: entry.url,
+      keyHint: maskSecret(entry.key),
+    })),
+  };
+
+  const mixedAuthWarnings = [];
+  for (const t of tools) {
+    if (t.configured && t.auth === "oauth") {
+      if (harnessKeys[t.tool]) {
+        mixedAuthWarnings.push(
+          `${t.tool} uses OAuth in its native config while ~/.jynx/harness-keys.json has a bearer key (history sync and MCP calls may split across two agents).`,
+        );
+      } else if (
+        rawKey &&
+        ((t.tool === "claude" && claudeHooksInstalled) ||
+          (t.tool === "grok-build" && cursorHooksInstalled) ||
+          (t.tool === "gemini" && geminiHooksInstalled) ||
+          (t.tool === "codex" && codexHooksInstalled) ||
+          (t.tool === "antigravity" && antigravitySidecar.enabled))
+      ) {
+        mixedAuthWarnings.push(
+          `${t.tool} uses OAuth in its native config while local hooks/sidecar fall back to ~/.jynx/config.json (separate agent_id). Reconfigure ${t.tool} with a dedicated bearer key or remove the split hook.`,
+        );
+      }
+    }
+  }
 
   let pingResult = null;
   if (ping) {
@@ -1059,6 +1169,9 @@ export async function diagnoseSetup({
   if (platform() !== "darwin" && !desktopBridge.installed) {
     recommendations.push("Install Jynx Desktop Bridge for keep-awake, voice launching, and session resume: npx getjynx bridge install");
   }
+  for (const warn of mixedAuthWarnings) {
+    recommendations.push(warn);
+  }
 
   const checkpoints = listCheckpoints({ home });
   return {
@@ -1071,6 +1184,8 @@ export async function diagnoseSetup({
       codex: codexHooksInstalled,
     },
     antigravitySidecar,
+    sessionSync,
+    mixedAuthWarnings,
     skills,
     voiceRules,
     macApp,
@@ -1119,6 +1234,15 @@ export function formatDoctorReport(report) {
   lines.push(
     `Antigravity sidecar: installed=${report.antigravitySidecar.installed ? "yes" : "no"}, enabled=${report.antigravitySidecar.enabled ? "yes" : "no"}, session-tracker=${report.antigravitySidecar.sessionTrackerEnabled ? "yes" : "no"}`,
   );
+  if (report.sessionSync) {
+    lines.push(
+      `Session history sync: installed=${report.sessionSync.installed ? "yes" : "no"}, node-path=${report.sessionSync.nodePathRecorded ? "yes" : "no"}, per-harness-keys=${report.sessionSync.harnessKeys.length}`,
+    );
+  }
+  if (Array.isArray(report.mixedAuthWarnings) && report.mixedAuthWarnings.length > 0) {
+    lines.push("Mixed Auth Warnings:");
+    for (const w of report.mixedAuthWarnings) lines.push(`  ! ${w}`);
+  }
   lines.push(`Skills installed: ${report.skills.length} | Voice rules installed: ${report.voiceRules.length}`);
   lines.push(`Jynx Mac Companion: ${report.macApp.installed ? "installed" : "not installed"} (${report.macApp.path})`);
   if (report.desktopBridge) {
@@ -1236,6 +1360,21 @@ export function saveProfile(
     throw new Error("Nothing to save: no ~/.jynx/config.json key or configured tools found. Pass --key <agent_key> or configure Jynx first.");
   }
 
+  const existingHarnessKeys = readHarnessKeys(home);
+  const harnessKeysSnapshot = {};
+  for (const [tool, entry] of Object.entries(existingHarnessKeys)) {
+    if (!tools || tools.map(normalizeTool).includes(tool)) {
+      harnessKeysSnapshot[tool] = entry;
+    }
+  }
+  for (const [tool, entry] of Object.entries(toolMap)) {
+    if (entry.auth === "bearer" && entry.key) {
+      harnessKeysSnapshot[tool] = { url: entry.url, key: entry.key };
+    } else {
+      delete harnessKeysSnapshot[tool];
+    }
+  }
+
   const record = {
     updatedAt: new Date().toISOString(),
     config: {
@@ -1244,6 +1383,7 @@ export function saveProfile(
       ...(e2eePublicKey ? { e2eePublicKey } : {}),
     },
     tools: toolMap,
+    harnessKeys: harnessKeysSnapshot,
   };
 
   if (!dryRun) {
@@ -1315,6 +1455,25 @@ export function useProfile(rawName, { home = homedir(), dryRun = false, hookSour
       keyHint: maskSecret(entryKey),
       files: res.files,
     });
+  }
+
+  // Restore ~/.jynx/harness-keys.json from the target profile so switching profiles never leaks keys.
+  if (!dryRun) {
+    const nextHarnessKeys = {};
+    if (profile.harnessKeys && typeof profile.harnessKeys === "object" && !Array.isArray(profile.harnessKeys)) {
+      for (const [tool, entry] of Object.entries(profile.harnessKeys)) {
+        if (entry?.url && entry?.key) {
+          nextHarnessKeys[tool] = { url: String(entry.url).trim(), key: String(entry.key).trim() };
+        }
+      }
+    } else {
+      for (const [tool, entry] of Object.entries(savedTools)) {
+        if (entry?.auth !== "oauth" && entry?.key) {
+          nextHarnessKeys[tool] = { url: String(entry.url || cfgUrl || DEFAULT_MCP_URL).trim(), key: String(entry.key).trim() };
+        }
+      }
+    }
+    atomicWriteJsonSync(harnessKeysPath(home), { version: 1, harnesses: nextHarnessKeys }, 0o600);
   }
 
   // Re-write ~/.jynx/config.json last so hooks/sidecar keep the profile's shared key and E2EE key even if a tool used a distinct per-agent key.
@@ -2036,6 +2195,7 @@ async function main() {
     }
 
     const cfgPath = writeJynxConfig({ url: pairResult.mcpUrl, key: pairResult.agentToken, dryRun: opts.dryRun });
+    installSyncRuntime({ dryRun: opts.dryRun, uninstall: false });
     const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();
     const configuredTools = [];
     for (const tool of tools) {
@@ -2133,6 +2293,12 @@ async function main() {
   if (opts.key && !opts.uninstall) {
     const cfg = writeJynxConfig({ url: opts.url, key: opts.key, dryRun: opts.dryRun });
     if (cfg) console.log(`  ok  jynx: ${opts.dryRun ? "[dry-run] would write" : "saved"} (${cfg})`);
+  }
+
+  if (opts.uninstall && !opts.tools) {
+    installSyncRuntime({ dryRun: opts.dryRun, uninstall: true });
+  } else if (!opts.uninstall) {
+    installSyncRuntime({ dryRun: opts.dryRun, uninstall: false });
   }
 
   const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();

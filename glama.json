@@ -2,7 +2,7 @@
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "maintainers": ["nickmccomb"],
   "name": "Jynx",
-  "description": "The hands-free interface for the agentic computer: concise voice summaries, two-way per-session control, and 20 personalities layered on top of all your AI coding agents, 100% on-device.",
+  "description": "The hands-free interface for the agentic computer: 9 MCP tools (including sync_history and register_capabilities) delivering concise voice summaries, silent cross-harness history sync, dynamic per-harness controls, two-way per-session control, and multiple personalities, 100% on-device.",
   "homepage": "https://getjynx.app",
   "documentation": "https://getjynx.app/llms-full.txt",
   "remote": {

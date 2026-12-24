@@ -17,7 +17,7 @@ Connect every coding agent on the user's machine to **Jynx** (`https://api.getjy
 ## Prerequisites
 - The user has the **Jynx** iOS app installed (iOS 18+, no account required).
 - Node.js 20+ for `npx` setup commands.
-- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, Option+Space Push-to-Talk, voice session launcher, and webhook auto-fix).
+- macOS 14+ (optional) for the **Jynx Mac Companion** (smart keep-awake, Option+Space Push-to-Talk, voice session launcher, and webhook auto-fix), or Windows / WSL2 / Linux for the **Jynx Desktop Bridge** (`npx -y getjynx bridge`).
 
 ## Step 0: Quick Cold-Start Check (Ask Before Mutating)
 
@@ -59,8 +59,10 @@ npx -y getjynx doctor --ping
 - **Per-agent distinct voices (optional Pro upgrade):**
   If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--tools <tool> --key <AGENT_KEY>`.
 
-## Step 3: Install Hooks & Always-On Voice Listeners
+## Step 3: Install Hooks, Silent History Sync & Always-On Voice Listeners
 
+- **Universal Session History Sync & Dynamic Harness Capabilities (automatic):** Local hooks and desktop sweeps silently sync recent conversational turns across Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, VS Code Copilot, Cline, and Roo Code (7-day retention, up to 60 turns/session, hardened secret redaction, optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption) and publish each harness's models, modes (Turbo, Fast Mode, Plan Mode), projects (opaque IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations via `PUT /v1/agent/capabilities` while preserving all existing user hooks.
+- **MCP-Only / OAuth Clients (Windsurf, Claude Desktop, Custom MCP):** Call the `register_capabilities` MCP tool once per session and `sync_history` after key turns (part of Jynx's 9 MCP tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`) so threads started without local hooks stay silently in sync too.
 - **Antigravity Voice Sidecar (automatic):** Whenever `antigravity` is configured with `npx -y getjynx` (or run `npx -y getjynx --sidecar`), Jynx installs and enables `~/.gemini/config/sidecars/jynx-voice-listener/`. This native Antigravity sidecar runs in the background with zero LLM tokens while idle, listens on Antigravity's Jynx key, and wakes a real Antigravity conversation via `agentapi` the moment you speak to Antigravity through AirPods.
 - **Claude Code Voice Hooks:** If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
 
@@ -68,7 +70,7 @@ npx -y getjynx doctor --ping
 npx -y jynx-claude-code
 ```
 
-This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse`, `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, completions with file/line diff digests, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Hooks also block silent auto-allow on edits outside the workspace, scrub secrets before payloads leave the machine, and record non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`). Tell the user to start a new Claude Code session for updated hooks to take effect.
+This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `PermissionRequest`, `PreToolUse` (including `AskUserQuestion` option-picker routing), `UserPromptSubmit`, `Stop` (plus background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, multiple-choice option modals, completions with file/line diff digests, and voice follow-ups speak in the user's AirPods when Live (while staying silent if the user touched the keyboard/mouse within the last 20 seconds or is not Live). Hooks also block silent auto-allow on edits outside the workspace, scrub secrets before payloads leave the machine, and record non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`). Tell the user to start a new Claude Code session for updated hooks to take effect.
 
 ## Step 4: Install & Pair Desktop Companion (macOS, Windows, WSL2 & Linux)
 
@@ -96,6 +98,13 @@ npx -y getjynx bridge
 
 Windows users can also run `irm https://getjynx.app/install-windows.ps1 | iex` in PowerShell (full guide at `https://getjynx.app/windows`).
 
+**Composable Automation Chains (`[FLOW_ACTION]`, Allowlist, APNs Wakes, `flow_managed` Webhooks & Deep Links):**
+- **`[FLOW_ACTION ... ttl_sec="N" created_at="ms"]`:** Structured cross-platform actions for `JynxMac` and `cli/bridge.mjs` (macOS, Windows, WSL2, Linux). TTL is enforced server-side and client-side so stale triggers never fire late. Supports `agent` (headless read-only `[VOICE_TASK]` or interactive `[AUTO_LAUNCH]`), `script` (argv-safe, allowlisted IDs only), and Darwin-only `imessage` (argv-safe `osascript`, allowlisted recipients only).
+- **Zero-trust allowlist (`~/.jynx/flow-allowlist.json`):** Maps `scripts` (by ID) and `imessage_recipients`. Unlisted targets are always rejected.
+- **Multi-slot APNs wakes (`watcher_wake`):** Stores the next 3 upcoming scheduled Flow timestamps so silent wakes self-heal automatically.
+- **Webhook dedupe (`flow_managed`):** Tag incoming webhook sources as `flow_managed` so Automation Chains handle them quietly without double-alerting.
+- **Shareable Flow deep links (`jynx://flow/import`):** Preview-before-save Flow sharing capped at 16 KB, stripped to disabled until reviewed, and URL-validated by `FlowSecurity.isSafePublicUrl`.
+
 ## Step 5: Add the Proactive "Talk Through Jynx When Live" Global Rule
 
 Connecting MCP gives agents the tools, but adding a short global rule ensures every agent *proactively* checks `jynx.presence` and speaks through Jynx whenever the user is Live.
@@ -117,10 +126,12 @@ Rule block to install:
 ## Jynx Voice Companion
 Before asking a question, requesting approval, or finishing a long task, call `jynx.presence`.
 If the user is Live (or away from their desk):
+- Always pass a short, speakable 2 to 4 word plain-English `session` name (e.g. `"Keep calls alive"`, `"Auth login fix"`) on every Jynx call instead of raw PR titles, issue IDs, or repo slugs.
 - Call `jynx.status` with a short 3 to 5 word label (plus optional `progress` 0..1 and `step` like `"Step 2 of 4"`) only on meaningful phase changes or milestones (for example researching, editing files, running tests, building, or deploying), roughly every 10 to 20 seconds on longer tasks. Never spam rapid intermediate file reads or trivial steps. Status updates stay visual-only on the user's phone and Lock Screen by default without interrupting.
-- Call `jynx.ask` followed by `jynx.get_answer` for decisions or approvals instead of waiting silently on screen. Keep spoken prompts to 1 to 2 natural sentences; pass code diffs or details in structured context rather than reading them aloud.
-- Call `jynx.tell` with a brief 1 to 2 sentence spoken update when a task finishes, tests fail, or a PR is ready.
-- Never read raw markdown, backticks, or full file paths aloud.
+- Craft `spoken` like a smart teammate talking to the user while walking: 1 to 2 warm, natural plain-English sentences that are effortless to listen to. NEVER put git branch names, PR/issue numbers, commit SHAs, UUIDs, filenames/extensions, package versions, URLs, API paths, commands, markdown, or raw symbols (like `$-15`) in `spoken`; put all technical details in `text` (or `context`) for the screen, and optional 2 to 4 sentence spoken deep-dives in `spoken_details` for "tell me more".
+- When the user is Live, NEVER open a desktop option-picker modal (such as `ask_question`, `AskUserQuestion`, `ask_user`, `request_user_input`, or `ask_followup_question`). Instead, send the question and its options directly to `jynx.ask` (passing `choices`, `recommend`, `choice_aliases`, `acks`, `reprompt`, `terms`, `skip_intro: true` when `spoken` introduces itself, and `listen_seconds`/`pause_seconds` sized to the question) followed by `jynx.get_answer` so the user can choose hands-free on Jynx.
+- Call `jynx.tell` with a brief 1 to 2 sentence spoken update (optional `tone`: `"celebrate"`, `"heads_up"`, or `"blocked"`, plus `expect_reply: true` when inviting a reply or `false` for fire-and-forget) when a task finishes, tests fail, or a PR is ready.
+- If this client connects over MCP without local Jynx hooks (such as Windsurf, Claude Desktop, or OAuth-only sessions), call `jynx.register_capabilities` once per session and `jynx.sync_history` after key turns so your mobile thread stays silently in sync.
 If the user is not Live (or is in Quiet mode for non-urgent updates), stay quiet and reply normally on screen.
 <!-- END JYNX VOICE RULE -->
 ```
@@ -145,7 +156,7 @@ Verify every piece actually works before finishing:
 
 ## Troubleshooting Quick Reference
 - **Agent does not see `jynx` tools:** Restart the agent/IDE after editing its MCP config so it reloads servers, then verify with `npx -y getjynx doctor --ping`.
-- **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Test AirPods & Voice**, and confirm the agent is paired to the same inbox as the phone.
-- **Music sounds muddy in car or AirPods:** Enable **Auto-Stereo A2DP** in Jynx Settings (keeps Spotify/YouTube Music in stereo A2DP while Jynx waits).
+- **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Audio & Listening -> Speak test line**, and confirm the agent is paired to the same inbox as the phone.
+- **Music sounds muddy in car or AirPods:** AirPods and CarPlay stay in stereo A2DP automatically. Under **Jynx -> Settings -> Audio & Listening -> During music**, choose **Wake word on** or **Duck music**.
 - **Mac went to sleep mid-task:** Confirm **Jynx Mac Companion** is running in the macOS menu bar with Smart Keep-Awake enabled.
 - **Guides & Docs:** Human setup guide at `https://getjynx.app/setup`, agent guide at `https://getjynx.app/setup.md`, full spec at `https://getjynx.app/llms-full.txt`, and support at `https://getjynx.app/support`.

@@ -7,9 +7,11 @@ Master inventory of everything **Jynx** (`app.getjynx`, `https://getjynx.app`) l
 ## 1. AI Coding Agents & MCP Clients (`https://api.getjynx.app/mcp`)
 
 Protocol: **MCP Streamable HTTP + OAuth 2.1 (PKCE)** (or scoped per-agent bearer token).
-Tools exposed (7): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`.
+Tools exposed (9): `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`.
 
-`status` streams smart, rate-limited progress milestones (plus optional `progress` and `step`) across Claude Code, Antigravity (`update_focus` / `update_steps`), Grok Build / Cursor, Gemini CLI, Codex headless runs, and any MCP agent. Status updates are visual-only on iPhone, Session Chat, Dynamic Island, and Lock Screen by default (with an optional "Speak live status updates" toggle in Quiet & Focus).
+- `status` streams smart, rate-limited progress milestones (plus optional `progress` and `step`) across Claude Code, Antigravity (`update_focus` / `update_steps`), Grok Build / Cursor, Gemini CLI, Codex headless runs, and any MCP agent. Status updates are visual-only on iPhone, Session Chat, Dynamic Island, and Lock Screen by default (with an optional "Speak live status updates" toggle in Quiet & Focus).
+- **Universal Harness Session History Sync** (`POST /v1/agent/sessions/history` + MCP `sync_history`): sessions started in Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, VS Code Copilot, Cline, Roo Code, Windsurf, Claude Desktop, or any custom MCP client stay silently in sync with Jynx (7-day retention, up to 60 turns/session, hardened secret redaction, fail-closed optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption).
+- **Harness-Agnostic Capability Manifest & Dynamic Controls** (`PUT /v1/agent/capabilities` + MCP `register_capabilities`): each harness declares its own models, modes (Turbo / Fast Mode / Plan Mode), projects (opaque `sha256` IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations so Jynx dynamically surfaces them per harness while preserving all existing user hooks.
 
 | Client / Agent | Connection Method | Native Hooks / Extras |
 | :--- | :--- | :--- |
@@ -56,7 +58,7 @@ Available as 1-tap presets in the Jynx iOS app (**Settings -> Agents -> +**):
 
 ## 4. Incoming Webhooks (`POST /v1/hook/:token` -> Voice Approval -> Mac Auto-Launch)
 
-Each iPhone inbox can generate a private webhook URL (zero plaintext token stored on server). Payloads are normalized automatically and spoken in AirPods; an affirmative answer ("Investigate", "Fix it", or head nod) queues `[AUTO_LAUNCH]` to the Jynx Mac Companion:
+Each iPhone inbox can generate a private webhook URL (zero plaintext token stored on server). Payloads are normalized automatically, tagged with `webhook_source`, and spoken in AirPods (or routed silently to `FlowEngine` when a source is set to `flow_managed`, eliminating double-alerting). An affirmative answer ("Investigate", "Fix it", or head nod) queues `[AUTO_LAUNCH]` to the Jynx Mac Companion:
 
 - **GitHub & GitHub Copilot** (Actions workflow failures, Pull Requests including Copilot Coding Agent PRs, Issues)
 - **Cursor Cloud Agents** (`Cursor-Agent-Webhook/1.0` `statusChange` callbacks for `FINISHED` PR links and `ERROR` alerts)
@@ -78,12 +80,12 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 | **Human Setup Guide** | `https://getjynx.app/setup` (also serves Markdown via `Accept: text/markdown`) | Live |
 | **Agent Setup Guide (Markdown)** | `https://getjynx.app/setup.md` (interactive setup prompt for any AI agent) | Live |
 | **AI Agent Setup Skill** | `https://getjynx.app/skill.md` / `curl -fsSL https://getjynx.app/install-skill.sh \| sh` | Live |
-| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>`, `npx -y getjynx undo [session] [--list]` (`https://www.npmjs.com/package/getjynx`) | Live (`1.7.8`) |
-| **Windows / WSL2 / Linux Bridge** | `https://getjynx.app/windows` / `irm https://getjynx.app/install-windows.ps1 \| iex` (smart keep-awake, voice session launcher, headless `--resume`, webhook auto-launch) | Live |
-| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.5.7`) |
+| **Auto-Setup CLI & Desktop Bridge (npm)** | `npx -y getjynx --skill --with-rules`, `npx -y getjynx pair`, `npx -y getjynx bridge [start\|add\|install]`, `npx -y getjynx doctor --ping`, `npx -y getjynx test`, `npx -y getjynx profile <list\|save\|use\|delete>`, `npx -y getjynx undo [session] [--list]` (`https://www.npmjs.com/package/getjynx`) | Live (`1.9.0`) |
+| **Windows / WSL2 / Linux Bridge** | `https://getjynx.app/windows` / `irm https://getjynx.app/install-windows.ps1 \| iex` (smart keep-awake, voice session launcher, headless `--resume`, TTL-enforced `[FLOW_ACTION]` & webhook auto-launch) | Live |
+| **Claude Code Voice Hooks (npm)** | `npx -y jynx-claude-code` (`https://www.npmjs.com/package/jynx-claude-code`) | Live (`0.6.0`) |
 | **Claude Code Native Plugin** | `/plugin marketplace add jynxapp/jynx` -> `/plugin install jynx` (`.claude-plugin/marketplace.json`) | Live |
 | **Public Open-Source Companion Repo** | `https://github.com/jynxapp/jynx` (CLI, hooks, `skills/jynx-setup`, `.claude-plugin`, MCP manifests, public Issues) | Live (Public, MIT) |
-| **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.0.0`) |
+| **Official MCP Registry** | `app.getjynx/jynx` on `https://registry.modelcontextprotocol.io` (verified via `https://getjynx.app/.well-known/mcp-registry-auth`) | Live (`1.1.0`) |
 | **PulseMCP** | Auto-ingested from Official MCP Registry | Auto-synced |
 | **Glama Connectors** | `https://glama.ai/mcp/connectors/app.getjynx/jynx` (verified & healthy test profile) | Live |
 | **mcptry Directory** | `https://mcptry.com/servers/app.getjynx/jynx` (claimed via `/.well-known/mcptry-verify.txt`, score `82/100`) | Live |
@@ -101,6 +103,8 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
     - `jynx://listen?url=<encoded_url>` ("Send to Ears" article/PR audio briefing)
     - `jynx://listen?text=<encoded_text>` ("Send to Ears" arbitrary text briefing)
     - `jynx://idea?repo=<name>&text=<encoded_idea>` (Voice-to-Ship idea capture + Mac queue)
+    - `jynx://flow/import?...` (shareable Flow deep link; 16 KB cap, disabled until user review, URL-validated by `FlowSecurity.isSafePublicUrl`)
+  - **Composable Automation Relay:** Cross-platform `[FLOW_ACTION ... ttl_sec="N" created_at="ms"]` bridge in both `JynxMac` and `cli/bridge.mjs` backed by zero-trust `~/.jynx/flow-allowlist.json` (`scripts` IDs + Darwin-only `imessage_recipients`, zero shell execution, argv-safe), plus multi-slot silent APNs `watcher_wake` queue (next 3 upcoming timestamps).
   - `CMPedometer` (optional run distance on "Shipped on a Run" Aurora Share Cards)
   - CallKit urgent ring & unanswered-question escalation timer
 - **AirPods & Bluetooth Audio:**
@@ -121,5 +125,5 @@ Each iPhone inbox can generate a private webhook URL (zero plaintext token store
 - **On-Device Conversational Intelligence:** Apple Intelligence Foundation Models with deterministic local fallbacks.
 - **Optional BYOK Cloud Voices (Pro, direct device-to-provider):** ElevenLabs, OpenAI TTS.
 - **Optional End-to-End Encryption (Pro):** `X25519 + HKDF-SHA256 + AES-256-GCM` between Mac and iPhone.
-- **Zero-Leak Secret Redaction (Default On):** Local hooks (`claude-code/hook.mjs` / `cli/hook.mjs`) and server webhook normalizers (`server/src/webhooks.ts`) scrub API keys, JWTs, bearer headers, private keys, and URL credentials (`[REDACTED:...]`), and withhold `context.diff` for `.env`, `.ssh`, `credentials`, and `secrets.*` files before payloads leave the machine or enter the inbox.
+- **Zero-Leak Secret Redaction (Default On):** Local hooks (`claude-code/hook.mjs` / `cli/hook.mjs`), the universal history & capability sync engine (`cli/session-history-sync.mjs`), and server webhook normalizers (`server/src/webhooks.ts`) scrub API keys, JWTs, bearer headers, private keys, and URL credentials (`[REDACTED:...]`), strip raw local filesystem paths from capability manifests, and withhold `context.diff` for `.env`, `.ssh`, `credentials`, and `secrets.*` files before payloads leave the machine or enter the inbox.
 - **Workspace Boundary Guard, Diff Digest & Pre-Turn Checkpoints:** Local hooks require explicit confirmation (`confirm: true`, never auto-allowed) whenever an agent attempts to edit or run mutating commands on files outside the active workspace (`cwd`), include a concise file/line blast-radius digest on `Stop` completions (escalating large diffs), and capture non-destructive pre-turn git checkpoints (`git stash create` + pre-existing untracked files) for voice rollback (`"undo"`) or `npx -y getjynx undo`.

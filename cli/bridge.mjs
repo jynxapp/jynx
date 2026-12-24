@@ -12,12 +12,12 @@
  *   - Background login auto-start installer (Windows Task Scheduler, Linux systemd, macOS LaunchAgent)
  */
 
-import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -123,8 +123,24 @@ export function loadApprovedProjects({ home = homedir(), projectsPath } = {}) {
 
 export function saveApprovedProjects(projects, { home = homedir(), projectsPath } = {}) {
   const file = projectsPath ?? defaultProjectsPath(home);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, `${JSON.stringify(projects, null, 2)}\n`, "utf8");
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Windows ignores POSIX mode bits.
+  }
+  if (isSymbolicLinkPath(file)) {
+    throw new Error(`Refusing to write symlinked projects file: ${file}`);
+  }
+  const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
+  const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+  try {
+    writeSync(fd, `${JSON.stringify(projects, null, 2)}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(tmp, file);
   try {
     chmodSync(file, 0o600);
   } catch {
@@ -457,32 +473,165 @@ export function encodePowerShellCommand(script) {
   return Buffer.from(String(script), "utf16le").toString("base64");
 }
 
+const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+const CONTROL_PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+const UNSAFE_REMOTE_MODE_KEYS = new Set([
+  "sandbox_mode",
+  "sandbox",
+  "permission_mode",
+  "approval_policy",
+  "auto_approve",
+  "dangerously_skip_permissions",
+  "bypass_permissions",
+]);
+
+function opaqueProjectHash(dirPath) {
+  try {
+    return createHash("sha256").update(realpathSync(dirPath)).digest("hex").slice(0, 16);
+  } catch {
+    return createHash("sha256").update(resolve(dirPath)).digest("hex").slice(0, 16);
+  }
+}
+
+/**
+ * Strictly validates Phase 2 `control_meta` against allowlist regexes, registered
+ * capabilities (`controllable === true`), and explicitly user-approved projects ONLY.
+ */
+export function validateControlMeta(rawMeta, { approvedProjects = [], capabilities = null } = {}) {
+  if (rawMeta === undefined || rawMeta === null || rawMeta === "") {
+    return { ok: true, value: null };
+  }
+  let meta = rawMeta;
+  if (typeof meta === "string") {
+    if (meta.length > 4096) return { ok: false, reason: "control_meta_too_large" };
+    try {
+      meta = JSON.parse(meta);
+    } catch {
+      return { ok: false, reason: "invalid_control_meta_json" };
+    }
+  }
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
+    return { ok: false, reason: "invalid_control_meta" };
+  }
+
+  const out = {};
+  for (const field of ["model", "plugin", "command"]) {
+    if (meta[field] !== undefined && meta[field] !== null && meta[field] !== "") {
+      const val = String(meta[field]).trim();
+      if (val.startsWith("-") || !CONTROL_TOKEN_RE.test(val)) {
+        return { ok: false, reason: `invalid_${field}` };
+      }
+      if (field === "model" && Array.isArray(capabilities?.models)) {
+        const allowed = capabilities.models.some((m) => m && m.id === val && m.controllable === true);
+        if (!allowed) return { ok: false, reason: "model_not_controllable" };
+      }
+      if (field === "plugin" && Array.isArray(capabilities?.plugins)) {
+        const allowed = capabilities.plugins.some((p) => p && (p.id === val || p.name === val));
+        if (!allowed) return { ok: false, reason: "plugin_not_registered" };
+      }
+      out[field] = val;
+    }
+  }
+
+  if (meta.project_id !== undefined && meta.project_id !== null && meta.project_id !== "") {
+    const pid = String(meta.project_id).trim();
+    if (!CONTROL_PROJECT_ID_RE.test(pid)) {
+      return { ok: false, reason: "invalid_project_id" };
+    }
+    const match = (Array.isArray(approvedProjects) ? approvedProjects : []).find(
+      (p) => p && typeof p.path === "string" && (p.id === pid || opaqueProjectHash(p.path) === pid),
+    );
+    if (!match || !existsSync(match.path)) {
+      return { ok: false, reason: "unapproved_project" };
+    }
+    try {
+      const real = realpathSync(match.path);
+      out.project = { ...match, path: real };
+      out.project_id = pid;
+    } catch {
+      return { ok: false, reason: "unapproved_project" };
+    }
+  }
+
+  if (meta.mode_values !== undefined && meta.mode_values !== null) {
+    if (typeof meta.mode_values !== "object" || Array.isArray(meta.mode_values)) {
+      return { ok: false, reason: "invalid_mode_values" };
+    }
+    const safeModes = {};
+    for (const [k, v] of Object.entries(meta.mode_values).slice(0, 20)) {
+      if (!/^[a-zA-Z0-9._-]{1,60}$/.test(k)) return { ok: false, reason: "invalid_mode_key" };
+      if (UNSAFE_REMOTE_MODE_KEYS.has(k.toLowerCase())) {
+        return { ok: false, reason: "unsafe_mode_override" };
+      }
+      if (typeof v === "boolean") {
+        safeModes[k] = v;
+      } else if (typeof v === "string") {
+        const sv = v.trim();
+        if (sv.startsWith("-") || !CONTROL_TOKEN_RE.test(sv)) {
+          return { ok: false, reason: "invalid_mode_value" };
+        }
+        safeModes[k] = sv;
+      } else {
+        return { ok: false, reason: "invalid_mode_value" };
+      }
+    }
+    if (Object.keys(safeModes).length > 0) out.mode_values = safeModes;
+  }
+
+  return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+}
+
 /** Builds an injection-safe terminal launch command for Windows PowerShell or POSIX shells. */
 export function buildLaunchCommand(request, plat = platform()) {
-  const prompt = String(request?.initialPrompt || "").trim();
+  const basePrompt = String(request?.initialPrompt || "").trim();
   const tool = getAgentTool(request?.tool)?.id || "claude";
   const dirPath = String(request?.project?.path || "");
+  const validatedMeta = request?.controlMeta
+    ? validateControlMeta(request.controlMeta, {
+        approvedProjects: request?.project ? [request.project] : [],
+      })
+    : { ok: true, value: null };
+  if (!validatedMeta.ok) {
+    throw new Error(`Unsafe control_meta: ${validatedMeta.reason}`);
+  }
+  const meta = validatedMeta.value;
+  const prompt = meta?.command
+    ? basePrompt
+      ? `/${meta.command} ${basePrompt}`
+      : `/${meta.command}`
+    : basePrompt;
+  const hasControls = Boolean(meta?.model || meta?.mode_values);
 
   if (plat === "win32") {
     const dir = shellQuotePowerShell(dirPath);
     const p = shellQuotePowerShell(prompt);
+    const modelFlag = meta?.model ? `--model ${shellQuotePowerShell(meta.model)} ` : "";
+    const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
     switch (tool) {
       case "claude":
-        return prompt ? `Set-Location -LiteralPath ${dir}; claude ${p}` : `Set-Location -LiteralPath ${dir}; claude`;
+        return prompt
+          ? hasControls
+            ? `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${planFlag}-- ${p}`
+            : `Set-Location -LiteralPath ${dir}; claude ${p}`
+          : `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${planFlag}`.trimEnd();
       case "codex":
-        return prompt ? `Set-Location -LiteralPath ${dir}; codex ${p}` : `Set-Location -LiteralPath ${dir}; codex`;
+        return prompt
+          ? hasControls
+            ? `Set-Location -LiteralPath ${dir}; codex ${modelFlag}-- ${p}`
+            : `Set-Location -LiteralPath ${dir}; codex ${p}`
+          : `Set-Location -LiteralPath ${dir}; codex ${modelFlag}`.trimEnd();
       case "antigravity":
         return prompt
-          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy ${p} } else { antigravity . }`
+          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy -- ${p} } else { antigravity . }`
           : `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy . } else { antigravity . }`;
       case "grok-build":
         return prompt
-          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agent -ErrorAction SilentlyContinue) { agent ${p} } elseif (Get-Command cursor-agent -ErrorAction SilentlyContinue) { cursor-agent ${p} } else { cursor . }`
+          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agent -ErrorAction SilentlyContinue) { agent ${modelFlag}-- ${p} } elseif (Get-Command cursor-agent -ErrorAction SilentlyContinue) { cursor-agent -- ${p} } else { cursor . }`
           : `Set-Location -LiteralPath ${dir}; cursor .`;
       case "gemini":
-        return prompt ? `Set-Location -LiteralPath ${dir}; gemini -i ${p}` : `Set-Location -LiteralPath ${dir}; gemini`;
+        return prompt ? `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}-i ${p}` : `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}`.trimEnd();
       case "opencode":
-        return prompt ? `Set-Location -LiteralPath ${dir}; opencode run ${p}` : `Set-Location -LiteralPath ${dir}; opencode`;
+        return prompt ? `Set-Location -LiteralPath ${dir}; opencode run ${modelFlag}-- ${p}` : `Set-Location -LiteralPath ${dir}; opencode ${modelFlag}`.trimEnd();
       default:
         return `Set-Location -LiteralPath ${dir}; claude`;
     }
@@ -490,25 +639,35 @@ export function buildLaunchCommand(request, plat = platform()) {
 
   const dir = shellQuotePosix(dirPath);
   const p = shellQuotePosix(prompt);
+  const modelFlag = meta?.model ? `--model ${shellQuotePosix(meta.model)} ` : "";
+  const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
   const agyFallback = plat === "darwin" ? "open -a Antigravity ." : "antigravity .";
   const grokFallback = plat === "darwin" ? "open -a 'Grok Build' ." : "cursor .";
   switch (tool) {
     case "claude":
-      return prompt ? `cd ${dir} && claude ${p}` : `cd ${dir} && claude`;
+      return prompt
+        ? hasControls
+          ? `cd ${dir} && claude ${modelFlag}${planFlag}-- ${p}`
+          : `cd ${dir} && claude ${p}`
+        : `cd ${dir} && claude ${modelFlag}${planFlag}`.trimEnd();
     case "codex":
-      return prompt ? `cd ${dir} && codex ${p}` : `cd ${dir} && codex`;
+      return prompt
+        ? hasControls
+          ? `cd ${dir} && codex ${modelFlag}-- ${p}`
+          : `cd ${dir} && codex ${p}`
+        : `cd ${dir} && codex ${modelFlag}`.trimEnd();
     case "antigravity":
       return prompt
-        ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy ${p} || ${agyFallback})`
+        ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy -- ${p} || ${agyFallback})`
         : `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy . || ${agyFallback})`;
     case "grok-build":
       return prompt
-        ? `cd ${dir} && (command -v agent >/dev/null 2>&1 && agent ${p} || (command -v cursor-agent >/dev/null 2>&1 && cursor-agent ${p} || cursor .))`
+        ? `cd ${dir} && (command -v agent >/dev/null 2>&1 && agent ${modelFlag}-- ${p} || (command -v cursor-agent >/dev/null 2>&1 && cursor-agent -- ${p} || cursor .))`
         : `cd ${dir} && (command -v cursor >/dev/null 2>&1 && cursor . || ${grokFallback})`;
     case "gemini":
-      return prompt ? `cd ${dir} && gemini -i ${p}` : `cd ${dir} && gemini`;
+      return prompt ? `cd ${dir} && gemini ${modelFlag}-i ${p}` : `cd ${dir} && gemini ${modelFlag}`.trimEnd();
     case "opencode":
-      return prompt ? `cd ${dir} && opencode run ${p}` : `cd ${dir} && opencode`;
+      return prompt ? `cd ${dir} && opencode run ${modelFlag}-- ${p}` : `cd ${dir} && opencode ${modelFlag}`.trimEnd();
     default:
       return `cd ${dir} && claude`;
   }
@@ -676,7 +835,7 @@ export function parsePendingQuestions(data) {
         choices,
         serious: Boolean(row.confirm ?? row.serious ?? false),
         createdAtMs: Number(row.created_at) || 0,
-        isEncrypted: spoken.startsWith("JYNX_E2EE_V1:"),
+        isEncrypted: isEncryptedEnvelope(spoken),
       };
     });
 }
@@ -736,6 +895,414 @@ export function formatStatusReply({ query, activeTools = [], pendingQuestions = 
   return `On ${devicePhrase} right now, ${list} ${activeTools.length === 1 ? "is" : "are"} active, ${pendingText}.`;
 }
 
+export const FLOW_ACTION_PREFIX = "[FLOW_ACTION";
+export const E2EE_ENVELOPE_PREFIX = "JYNX_E2EE_V1:";
+export const E2EE_KEY_MISMATCH_MARKER = "[Encrypted message: key mismatch]";
+export const FLOW_ACTION_MAX_TTL_SECONDS = 86_400;
+
+export function defaultFlowAllowlistPath(home = homedir()) {
+  return join(home, ".jynx", "flow-allowlist.json");
+}
+
+function isSymbolicLinkPath(path) {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+export function loadFlowAllowlist({ home = homedir(), allowlistPath } = {}) {
+  const path = allowlistPath || defaultFlowAllowlistPath(home);
+  if (isSymbolicLinkPath(path) || !existsSync(path)) return { scripts: {}, imessage_recipients: [] };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8"));
+    const scripts = parsed?.scripts && typeof parsed.scripts === "object" && !Array.isArray(parsed.scripts)
+      ? parsed.scripts
+      : {};
+    const imessage_recipients = Array.isArray(parsed?.imessage_recipients)
+      ? parsed.imessage_recipients.filter((r) => typeof r === "string" && r.trim() !== "")
+      : [];
+    return { scripts, imessage_recipients };
+  } catch {
+    return { scripts: {}, imessage_recipients: [] };
+  }
+}
+
+export function saveFlowAllowlist(allowlist, { home = homedir(), allowlistPath } = {}) {
+  const path = allowlistPath || defaultFlowAllowlistPath(home);
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Windows ignores POSIX mode bits.
+  }
+  if (isSymbolicLinkPath(path)) {
+    throw new Error(`Refusing to write symlinked flow allowlist: ${path}`);
+  }
+  const normalized = {
+    scripts: allowlist?.scripts && typeof allowlist.scripts === "object" ? allowlist.scripts : {},
+    imessage_recipients: Array.isArray(allowlist?.imessage_recipients) ? allowlist.imessage_recipients : [],
+  };
+  writeFileSync(path, JSON.stringify(normalized, null, 2), { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    // Windows ignores POSIX mode bits.
+  }
+  return normalized;
+}
+
+export function isFlowRecipientAllowed(recipient, allowlist) {
+  const target = String(recipient || "").trim().toLowerCase();
+  if (!target) return false;
+  const list = Array.isArray(allowlist?.imessage_recipients) ? allowlist.imessage_recipients : [];
+  return list.some((entry) => String(entry || "").trim().toLowerCase() === target);
+}
+
+export function addFlowScript(id, { command, args, cwd } = {}, opts = {}) {
+  const cleanId = String(id || "").trim();
+  const cleanCmd = String(command || "").trim();
+  if (!cleanId || !cleanCmd) return null;
+  const allowlist = loadFlowAllowlist(opts);
+  const entry = { command: cleanCmd };
+  if (Array.isArray(args)) entry.args = args.map(String);
+  if (cwd && String(cwd).trim()) entry.cwd = String(cwd).trim();
+  allowlist.scripts[cleanId] = entry;
+  saveFlowAllowlist(allowlist, opts);
+  return allowlist;
+}
+
+export function removeFlowScript(id, opts = {}) {
+  const allowlist = loadFlowAllowlist(opts);
+  delete allowlist.scripts[String(id || "").trim()];
+  saveFlowAllowlist(allowlist, opts);
+  return allowlist;
+}
+
+export function addFlowRecipient(handle, opts = {}) {
+  const clean = String(handle || "").trim();
+  if (!clean) return null;
+  const allowlist = loadFlowAllowlist(opts);
+  if (!isFlowRecipientAllowed(clean, allowlist)) {
+    allowlist.imessage_recipients.push(clean);
+    saveFlowAllowlist(allowlist, opts);
+  }
+  return allowlist;
+}
+
+export function removeFlowRecipient(handle, opts = {}) {
+  const target = String(handle || "").trim().toLowerCase();
+  const allowlist = loadFlowAllowlist(opts);
+  allowlist.imessage_recipients = allowlist.imessage_recipients.filter(
+    (entry) => String(entry || "").trim().toLowerCase() !== target,
+  );
+  saveFlowAllowlist(allowlist, opts);
+  return allowlist;
+}
+
+export function isFlowAction(rawText) {
+  return String(rawText || "").trim().toUpperCase().startsWith(FLOW_ACTION_PREFIX);
+}
+
+export function isEncryptedEnvelope(rawText) {
+  const s = String(rawText || "");
+  return s.includes(E2EE_ENVELOPE_PREFIX) || s.includes(E2EE_KEY_MISMATCH_MARKER);
+}
+
+export function parseFlowAction(rawText, { defaultCreatedAtMs = null } = {}) {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed.toUpperCase().startsWith(FLOW_ACTION_PREFIX)) return null;
+  const closeIdx = trimmed.indexOf("]");
+  if (closeIdx === -1) return null;
+
+  const header = trimmed.slice(FLOW_ACTION_PREFIX.length, closeIdx);
+  const body = trimmed.slice(closeIdx + 1).trim();
+  const attrs = {};
+  const re = /([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))/g;
+  let match;
+  while ((match = re.exec(header)) !== null) {
+    attrs[match[1].toLowerCase()] = match[2] ?? match[3] ?? match[4] ?? "";
+  }
+
+  const kind = String(attrs.kind || "").toLowerCase();
+  if (!["agent", "script", "imessage"].includes(kind)) return null;
+
+  const rawTtl = attrs.ttl_sec ?? attrs.ttl_seconds;
+  const parsedTtl = rawTtl !== undefined && String(rawTtl).trim() !== "" ? Number(String(rawTtl).trim()) : NaN;
+  const ttlSec =
+    Number.isFinite(parsedTtl) && parsedTtl >= 1 && parsedTtl <= FLOW_ACTION_MAX_TTL_SECONDS
+      ? Math.floor(parsedTtl)
+      : null;
+
+  const validDefaultCreated =
+    typeof defaultCreatedAtMs === "number" && Number.isFinite(defaultCreatedAtMs) && defaultCreatedAtMs > 0
+      ? defaultCreatedAtMs
+      : null;
+
+  let createdAtMs = null;
+  if (attrs.created_at !== undefined) {
+    const rawCreated = String(attrs.created_at).trim();
+    const parsedCreated = rawCreated !== "" ? Number(rawCreated) : NaN;
+    if (Number.isFinite(parsedCreated) && parsedCreated > 0) {
+      // Anchor creation time to min(created_at, server said_at) so spoofed future timestamps cannot extend TTL.
+      createdAtMs = validDefaultCreated !== null ? Math.min(parsedCreated, validDefaultCreated) : parsedCreated;
+    } else {
+      // Explicitly invalid/NaN/non-positive created_at fails closed as expired.
+      createdAtMs = null;
+    }
+  } else {
+    createdAtMs = validDefaultCreated;
+  }
+
+  const headlessRaw = String(attrs.headless || "").toLowerCase();
+  const headless = headlessRaw === "1" || headlessRaw === "true" || headlessRaw === "yes";
+
+  return {
+    kind,
+    ttlSec,
+    createdAtMs,
+    project: attrs.project ? attrs.project.trim() || null : null,
+    scriptId: attrs.script_id ? attrs.script_id.trim() || null : null,
+    recipient: attrs.recipient ? attrs.recipient.trim() || null : null,
+    headless,
+    body,
+    isEncrypted: isEncryptedEnvelope(body),
+  };
+}
+
+export function isFlowActionExpired(action, nowMs = Date.now()) {
+  if (!action || !Number.isFinite(nowMs)) return true;
+  if (
+    typeof action.ttlSec !== "number" ||
+    !Number.isFinite(action.ttlSec) ||
+    action.ttlSec < 1 ||
+    action.ttlSec > FLOW_ACTION_MAX_TTL_SECONDS
+  ) {
+    return true;
+  }
+  if (typeof action.createdAtMs !== "number" || !Number.isFinite(action.createdAtMs) || action.createdAtMs <= 0) {
+    return true;
+  }
+  return action.createdAtMs + action.ttlSec * 1000 < nowMs;
+}
+
+export function splitCommandArgv(command) {
+  const tokens = [];
+  let current = "";
+  let quote = null;
+  let escaping = false;
+  for (const ch of String(command || "")) {
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaping = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current) tokens.push(current);
+  return tokens;
+}
+
+export function resolveFlowAgentAction(action, approvedProjects = []) {
+  if (!action || action.kind !== "agent") {
+    return { status: "rejected", summary: "Not an agent flow action." };
+  }
+  if (action.isEncrypted) {
+    return { status: "rejected", summary: "Encrypted flow action skipped (decrypt on device)." };
+  }
+  const prompt = String(action.body || "").trim();
+  if (!prompt) {
+    return { status: "rejected", summary: "Flow agent action had an empty prompt." };
+  }
+
+  let matchedProject = null;
+  if (action.project) {
+    const wanted = action.project.toLowerCase();
+    matchedProject =
+      approvedProjects.find(
+        (p) =>
+          String(p.name || "").toLowerCase() === wanted ||
+          basename(String(p.path || "")).toLowerCase() === wanted,
+      ) || null;
+    if (!matchedProject) {
+      return {
+        status: "rejected",
+        summary: `Project ${action.project} is not in your approved Jynx folders.`,
+      };
+    }
+  } else {
+    const lowerPrompt = prompt.toLowerCase();
+    matchedProject =
+      [...approvedProjects]
+        .sort((a, b) => String(b.name || "").length - String(a.name || "").length)
+        .find((p) => lowerPrompt.includes(String(p.name || "").toLowerCase())) ||
+      approvedProjects[0] ||
+      null;
+  }
+
+  const toolHint = toolFromSpoken(prompt.toLowerCase());
+  if (action.headless) {
+    return {
+      status: "headless",
+      prompt,
+      sessionName: matchedProject?.name || null,
+      workingDirectory: matchedProject?.path || null,
+      toolHint,
+      forceNew: true,
+    };
+  }
+  if (!matchedProject) {
+    return { status: "rejected", summary: "No project folders are approved in Jynx yet." };
+  }
+  const tool = toolHint || getAgentTool(matchedProject.defaultTool)?.id || "claude";
+  return {
+    status: "interactive",
+    request: { tool, project: matchedProject, initialPrompt: prompt },
+  };
+}
+
+export function buildIMessageOsascriptArgs(recipient, message) {
+  const script = [
+    "on run argv",
+    "  set targetHandle to item 1 of argv",
+    "  set msgText to item 2 of argv",
+    '  tell application "Messages"',
+    "    set targetService to 1st account whose service type = iMessage",
+    "    set targetBuddy to participant targetHandle of targetService",
+    "    send msgText to targetBuddy",
+    "  end tell",
+    "end run",
+  ].join("\n");
+  return ["-e", script, "--", String(recipient), String(message)];
+}
+
+export async function executeFlowScript(
+  action,
+  allowlist,
+  { nowMs = Date.now(), execFileImpl = execFile, existsSyncImpl = existsSync, plat = platform() } = {},
+) {
+  if (isFlowActionExpired(action, nowMs)) {
+    return { status: "skipped_expired", summary: "Skipped expired flow action" };
+  }
+  if (action?.isEncrypted) {
+    return { status: "rejected", summary: "Encrypted flow action skipped (decrypt on device)." };
+  }
+  const scriptId = String(action?.scriptId || "").trim();
+  if (!scriptId) {
+    return { status: "rejected", summary: "Flow script action missing script_id." };
+  }
+  const entry = allowlist?.scripts?.[scriptId];
+  if (!entry || typeof entry !== "object" || !entry.command) {
+    return { status: "rejected", summary: `Script ${scriptId} is not in your local flow allowlist.` };
+  }
+
+  let command;
+  let args;
+  if (Array.isArray(entry.args)) {
+    command = String(entry.command).trim();
+    args = entry.args.map(String);
+  } else {
+    const parts = splitCommandArgv(entry.command);
+    command = parts[0] || "";
+    args = parts.slice(1);
+  }
+  if (!command) {
+    return { status: "rejected", summary: `Allowlisted script ${scriptId} has an empty command.` };
+  }
+  if (entry.cwd && !existsSyncImpl(entry.cwd)) {
+    return { status: "failed", summary: `Allowlisted script ${scriptId} working directory does not exist.` };
+  }
+
+  const spec = buildSafeSpawnSpec(command, args, { plat });
+  return await new Promise((resolvePromise) => {
+    execFileImpl(
+      spec.command,
+      spec.args,
+      {
+        cwd: entry.cwd || undefined,
+        timeout: 60_000,
+        windowsHide: true,
+        shell: false,
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = String(stderr || err.message || err).trim().slice(0, 160);
+          resolvePromise({ status: "failed", summary: `Flow script ${scriptId} failed: ${detail}` });
+          return;
+        }
+        resolvePromise({
+          status: "completed",
+          summary: `Ran flow script ${scriptId}.`,
+          detail: String(stdout || "").trim().slice(0, 1200),
+        });
+      },
+    );
+  });
+}
+
+export async function sendIMessage(
+  action,
+  allowlist,
+  { nowMs = Date.now(), plat = platform(), execFileImpl = execFile } = {},
+) {
+  if (isFlowActionExpired(action, nowMs)) {
+    return { status: "skipped_expired", summary: "Skipped expired flow action" };
+  }
+  if (action?.isEncrypted) {
+    return { status: "rejected", summary: "Encrypted flow action skipped (decrypt on device)." };
+  }
+  if (plat !== "darwin") {
+    return {
+      status: "unsupported",
+      summary: "iMessage sending is only available on macOS. Use iOS Shortcuts or a notification fallback on this device.",
+    };
+  }
+  const recipient = String(action?.recipient || "").trim();
+  if (!recipient) {
+    return { status: "rejected", summary: "Flow iMessage action missing recipient." };
+  }
+  if (!isFlowRecipientAllowed(recipient, allowlist)) {
+    return { status: "rejected", summary: `Recipient ${recipient} is not in your approved iMessage allowlist.` };
+  }
+  const message = String(action?.body || "").trim();
+  if (!message) {
+    return { status: "rejected", summary: "Flow iMessage action had an empty message." };
+  }
+  const args = buildIMessageOsascriptArgs(recipient, message);
+  return await new Promise((resolvePromise) => {
+    execFileImpl("/usr/bin/osascript", args, { timeout: 30_000, shell: false }, (err, _stdout, stderr) => {
+      if (err) {
+        const detail = String(stderr || err.message || err).trim().slice(0, 140);
+        resolvePromise({ status: "failed", summary: `Messages failed: ${detail}` });
+        return;
+      }
+      resolvePromise({ status: "completed", summary: `Sent iMessage to ${recipient}.` });
+    });
+  });
+}
+
 export const VOICE_TASK_PREFIX = "[VOICE_TASK";
 
 export function isVoiceTask(rawText) {
@@ -793,18 +1360,39 @@ export function buildHeadlessArguments({
   resumeSessionId = null,
   personaHint = null,
   companionName = `Jynx ${defaultCompanionLabel()}`,
+  controlMeta = null,
+  approvedProjects = [],
 }) {
   const basePrompt = spokenSystemPrompt(companionName);
   const trimmedHint = String(personaHint || "").trim();
   const effectiveSystemPrompt = trimmedHint ? `${basePrompt} ${trimmedHint}` : basePrompt;
 
+  const effectiveApproved =
+    approvedProjects.length > 0
+      ? approvedProjects
+      : controlMeta?.project
+        ? [controlMeta.project]
+        : [];
+  const validatedMeta = controlMeta
+    ? validateControlMeta(controlMeta, { approvedProjects: effectiveApproved })
+    : { ok: true, value: null };
+  if (!validatedMeta.ok) {
+    throw new Error(`Unsafe control_meta: ${validatedMeta.reason}`);
+  }
+  const meta = validatedMeta.value;
+  const effectivePrompt = meta?.command ? `/${meta.command} ${prompt}` : prompt;
+  const safeModel = meta?.model || null;
+
   switch (tool) {
     case "claude": {
       const args = resumeSessionId ? ["--resume", resumeSessionId] : ["--no-session-persistence"];
+      if (safeModel) args.push("--model", safeModel);
+      // Never relax --permission-mode dontAsk remotely; only allow stricter "plan" if requested.
+      const permMode = meta?.mode_values?.plan_mode === true ? "plan" : "dontAsk";
       args.push(
         "-p",
         "--permission-mode",
-        "dontAsk",
+        permMode,
         "--allowedTools",
         "WebSearch",
         "WebFetch",
@@ -822,30 +1410,46 @@ export function buildHeadlessArguments({
         "--append-system-prompt",
         effectiveSystemPrompt,
         "--",
-        prompt,
+        effectivePrompt,
       );
       return args;
     }
     case "codex":
       return resumeSessionId
-        ? ["exec", "resume", resumeSessionId, `${effectiveSystemPrompt}\n\nUser request: ${prompt}`]
-        : ["exec", "--sandbox", "read-only", `${effectiveSystemPrompt}\n\nUser request: ${prompt}`];
+        ? [
+            "exec",
+            "resume",
+            "--sandbox",
+            "read-only",
+            resumeSessionId,
+            ...(safeModel ? ["--model", safeModel] : []),
+            "--",
+            `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
+          ]
+        : [
+            "exec",
+            "--sandbox",
+            "read-only",
+            ...(safeModel ? ["--model", safeModel] : []),
+            "--",
+            `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
+          ];
     case "gemini":
       return resumeSessionId
-        ? ["--resume", resumeSessionId, "-p", `${effectiveSystemPrompt}\n\nUser request: ${prompt}`]
-        : ["-p", `${effectiveSystemPrompt}\n\nUser request: ${prompt}`];
+        ? ["--resume", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "-p", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
+        : [...(safeModel ? ["--model", safeModel] : []), "-p", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
     case "opencode":
       return resumeSessionId
-        ? ["run", "--session", resumeSessionId, `${effectiveSystemPrompt}\n\nUser request: ${prompt}`]
-        : ["run", `${effectiveSystemPrompt}\n\nUser request: ${prompt}`];
+        ? ["run", "--session", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
+        : ["run", ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
     case "grok-build":
       return resumeSessionId
-        ? ["--resume", resumeSessionId, `${effectiveSystemPrompt}\n\nUser request: ${prompt}`]
-        : [`${effectiveSystemPrompt}\n\nUser request: ${prompt}`];
+        ? ["--resume", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
+        : [...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
     case "antigravity":
-      return [prompt];
+      return ["chat", "--mode", "agent", "--quiet", ...(safeModel ? ["--model", safeModel] : []), "--", effectivePrompt];
     default:
-      return [prompt];
+      return ["--", effectivePrompt];
   }
 }
 
@@ -961,6 +1565,24 @@ export function extractHeadlessStatusHint(raw) {
   return null;
 }
 
+function canonicalizePath(targetPath) {
+  const resolved = resolve(String(targetPath || ""));
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function isPathInsideApprovedRoots(candidatePath, approvedRoots) {
+  if (!candidatePath || !String(candidatePath).trim()) return false;
+  const resolvedCandidate = canonicalizePath(candidatePath);
+  return approvedRoots.some((root) => {
+    const resolvedRoot = canonicalizePath(root);
+    return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(resolvedRoot + sep);
+  });
+}
+
 /** Executes a headless voice task with a strict timeout and optional --resume session continuity. */
 export async function runHeadlessVoiceTask({
   prompt,
@@ -969,6 +1591,9 @@ export async function runHeadlessVoiceTask({
   preferredTool = null,
   forceNew = false,
   personaHint = null,
+  controlMeta = null,
+  approvedProjects = [],
+  approvedProjectPaths = null,
   timeoutSeconds = 90,
   plat = platform(),
   home = homedir(),
@@ -980,9 +1605,21 @@ export async function runHeadlessVoiceTask({
 } = {}) {
   let resumeSession = null;
   if (!forceNew && sessionName) {
-    resumeSession =
+    const candidate =
       findRegisteredSession(sessionName, { preferredTool, sessionsPath }) ||
       findRegisteredSession(sessionName, { sessionsPath });
+    if (candidate) {
+      const effectiveApprovedPaths = Array.isArray(approvedProjectPaths)
+        ? approvedProjectPaths
+        : (approvedProjects.length > 0 ? approvedProjects.map((p) => p.path) : null);
+      if (Array.isArray(effectiveApprovedPaths)) {
+        if (isPathInsideApprovedRoots(candidate.cwd, effectiveApprovedPaths)) {
+          resumeSession = candidate;
+        }
+      } else {
+        resumeSession = candidate;
+      }
+    }
   }
   const targetTool = (resumeSession && getAgentTool(resumeSession.tool)?.id) || preferredTool;
   const found = findHeadlessBinary({ preferredTool: targetTool, plat, home, existsSyncImpl });
@@ -991,13 +1628,15 @@ export async function runHeadlessVoiceTask({
   }
 
   const resumeId = resumeSession && resumeSession.tool === found.tool ? resumeSession.id : null;
-  const effectiveDir = (resumeSession?.cwd ? resumeSession.cwd : null) || workingDirectory;
+  const effectiveDir = controlMeta?.project?.path || (resumeSession?.cwd ? resumeSession.cwd : null) || workingDirectory;
   const cliArgs = buildHeadlessArguments({
     tool: found.tool,
     prompt,
     resumeSessionId: resumeId,
     personaHint,
     companionName,
+    controlMeta,
+    approvedProjects: approvedProjects.length > 0 ? approvedProjects : loadApprovedProjects({ home }),
   });
   const spec = buildSafeSpawnSpec(found.path, cliArgs, { plat, existsSyncImpl });
 
@@ -1166,7 +1805,7 @@ export async function fetchPendingQuestions({ url, key, fetchImpl = globalThis.f
  */
 export function stageBridgeRuntime({ home = homedir(), sourceDir = __dirname, dryRun = false } = {}) {
   const runtimeDir = join(home, ".jynx", "bridge");
-  const files = ["jynx-setup.mjs", "bridge.mjs", "qr.mjs", "package.json"];
+  const files = ["jynx-setup.mjs", "bridge.mjs", "qr.mjs", "session-history-sync.mjs", "package.json"];
   const destEntry = join(runtimeDir, "jynx-setup.mjs");
   if (!dryRun) {
     mkdirSync(runtimeDir, { recursive: true });
@@ -1235,6 +1874,7 @@ export function installBridgeService({
   }
 
   if (plat === "darwin") {
+    const escapeXml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const plistPath = join(home, "Library", "LaunchAgents", "app.getjynx.bridge.plist");
     const plist = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -1244,8 +1884,8 @@ export function installBridgeService({
   <string>app.getjynx.bridge</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${nodeBin}</string>
-    <string>${effectiveCliPath}</string>
+    <string>${escapeXml(nodeBin)}</string>
+    <string>${escapeXml(effectiveCliPath)}</string>
     <string>bridge</string>
   </array>
   <key>RunAtLoad</key>
@@ -1337,11 +1977,14 @@ export function createBridgeController({
   awaitHeadlessTasks = true,
   configPath = defaultConfigPath(home),
   projectsPath,
+  allowlistPath,
   sessionsPath,
   fetchImpl = globalThis.fetch,
   detectActiveToolsImpl = () => detectActiveTools({ plat }),
   launchInTerminalImpl = (req) => launchInTerminal(req, { plat }),
   runHeadlessTaskImpl = (opts) => runHeadlessVoiceTask({ ...opts, plat, home, sessionsPath }),
+  execFlowScriptImpl = (action, allowlist, opts) => executeFlowScript(action, allowlist, { ...opts, plat }),
+  sendIMessageImpl = (action, allowlist, opts) => sendIMessage(action, allowlist, { ...opts, plat }),
   sleepGuard = new SleepGuard({ plat }),
   logger = () => {},
 } = {}) {
@@ -1398,12 +2041,98 @@ export function createBridgeController({
           if (oldest !== undefined) seenNoteIds.delete(oldest);
         }
       }
+      const noteSession = typeof note.session === "string" ? note.session.trim() : "";
+
+      if (isFlowAction(text)) {
+        const action = parseFlowAction(text, {
+          defaultCreatedAtMs: typeof note.said_at === "number" ? note.said_at : null,
+        });
+        if (!action) {
+          handled.push({ kind: "flow_action", status: "rejected", summary: "Malformed flow action" });
+          logger(`Skipped malformed flow action: ${text}`);
+          continue;
+        }
+        if (isFlowActionExpired(action, nowMs)) {
+          const summary = "Skipped expired flow action";
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: `${summary}.`, session: sessionName }, fetchImpl });
+          handled.push({ kind: "flow_action", status: "skipped_expired", summary });
+          logger(summary);
+          continue;
+        }
+        if (action.isEncrypted) {
+          const summary = "Skipped an encrypted automation action because it cannot be decrypted on this device.";
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: summary, session: sessionName }, fetchImpl });
+          handled.push({ kind: "flow_action", status: "rejected", summary: "Encrypted flow action skipped (decrypt on device)." });
+          logger("Skipped encrypted flow action");
+          continue;
+        }
+        const allowlist = loadFlowAllowlist({ home, allowlistPath });
+        if (action.kind === "agent") {
+          const res = resolveFlowAgentAction(action, projects);
+          if (res.status === "headless") {
+            const taskPromise = dispatchHeadlessTask({
+              cfg,
+              prompt: res.prompt,
+              targetSession: res.sessionName || noteSession || null,
+              toolHint: res.toolHint,
+              forceNew: res.forceNew ?? true,
+              workingDirectory: res.workingDirectory,
+              personaHint,
+              projects,
+            }).catch((err) => {
+              logger(`Flow headless task error: ${err?.message || err}`);
+              return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+            });
+            if (awaitHeadlessTasks) {
+              handled.push({ kind: "flow_action", actionKind: "agent", headless: true, outcome: await taskPromise });
+            } else {
+              handled.push({ kind: "flow_action", actionKind: "agent", headless: true, background: true });
+            }
+          } else if (res.status === "interactive") {
+            const ok = launchInTerminalImpl(res.request);
+            const toolDisplay = agentDisplayName(res.request.tool);
+            const spoken = ok
+              ? `Started ${toolDisplay} in ${res.request.project.name} on ${devicePhrase}.`
+              : `Couldn't open ${res.request.project.name} on ${devicePhrase}. Check that the folder still exists.`;
+            await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+            handled.push({ kind: "flow_action", actionKind: "agent", headless: false, ok, project: res.request.project.name });
+          } else {
+            await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: res.summary, session: sessionName }, fetchImpl });
+            handled.push({ kind: "flow_action", actionKind: "agent", status: "rejected", summary: res.summary });
+          }
+        } else if (action.kind === "script") {
+          const res = await execFlowScriptImpl(action, allowlist, { nowMs });
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: res.summary, session: sessionName }, fetchImpl });
+          handled.push({ kind: "flow_action", actionKind: "script", ...res });
+          logger(res.summary);
+        } else if (action.kind === "imessage") {
+          const res = await sendIMessageImpl(action, allowlist, { nowMs });
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: res.summary, session: sessionName }, fetchImpl });
+          handled.push({ kind: "flow_action", actionKind: "imessage", ...res });
+          logger(res.summary);
+        }
+        continue;
+      }
+
+      if (isEncryptedEnvelope(text)) {
+        handled.push({ kind: "encrypted_skipped" });
+        continue;
+      }
+
       const isAutoLaunch = text.trim().toUpperCase().startsWith("[AUTO_LAUNCH]");
       const maxAgeMs = isAutoLaunch ? 24 * 60 * 60 * 1000 : 120_000;
       if (typeof note.said_at === "number" && nowMs - note.said_at > maxAgeMs) {
         continue;
       }
-      const noteSession = typeof note.session === "string" ? note.session.trim() : "";
+      const metaValidation = validateControlMeta(note.control_meta, { approvedProjects: projects });
+      if (!metaValidation.ok) {
+        const spoken = "I blocked that remote launch because the selected project or option is not approved on this computer.";
+        await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+        handled.push({ kind: "rejected_control_meta", reason: metaValidation.reason });
+        logger(`Rejected unsafe control_meta (${metaValidation.reason}): ${text}`);
+        continue;
+      }
+      const controlMeta = metaValidation.value;
 
       if (isStatusQuery(text)) {
         activeLocalTools = detectActiveToolsImpl();
@@ -1427,6 +2156,7 @@ export function createBridgeController({
             forceNew: parsed.forceNew,
             personaHint,
             projects,
+            controlMeta,
           }).catch((err) => {
             logger(`Headless voice task error: ${err?.message || err}`);
             return { status: "failed", tool: "claude", detail: String(err?.message || err) };
@@ -1440,22 +2170,29 @@ export function createBridgeController({
       } else {
         const launchReq = parseLaunchCommand(text, projects);
         if (launchReq) {
-          const ok = launchInTerminalImpl(launchReq);
-          const toolDisplay = agentDisplayName(launchReq.tool);
+          const effectiveReq = controlMeta
+            ? {
+                ...launchReq,
+                ...(controlMeta.project ? { project: controlMeta.project } : {}),
+                controlMeta,
+              }
+            : launchReq;
+          const ok = launchInTerminalImpl(effectiveReq);
+          const toolDisplay = agentDisplayName(effectiveReq.tool);
           if (ok) {
             await callMcpTool({
               url: cfg.url,
               key: cfg.key,
               tool: "status",
-              args: { doing: `starting ${toolDisplay}`, session: launchReq.project.name },
+              args: { doing: `starting ${toolDisplay}`, session: effectiveReq.project.name },
               fetchImpl,
             });
           }
           const spoken = ok
-            ? `Started ${toolDisplay} in ${launchReq.project.name} on ${devicePhrase}.`
-            : `Couldn't open ${launchReq.project.name} on ${devicePhrase}. Check that the folder still exists.`;
+            ? `Started ${toolDisplay} in ${effectiveReq.project.name} on ${devicePhrase}.`
+            : `Couldn't open ${effectiveReq.project.name} on ${devicePhrase}. Check that the folder still exists.`;
           await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
-          handled.push({ kind: "launch", ok, project: launchReq.project.name, tool: launchReq.tool });
+          handled.push({ kind: "launch", ok, project: effectiveReq.project.name, tool: effectiveReq.tool });
           logger(spoken);
         } else if (looksLikeLaunchCommand(text)) {
           const spoken =
@@ -1476,6 +2213,7 @@ export function createBridgeController({
               forceNew: parsed.forceNew,
               personaHint,
               projects,
+              controlMeta,
             }).catch((err) => {
               logger(`Direct voice task error: ${err?.message || err}`);
               return { status: "failed", tool: "claude", detail: String(err?.message || err) };
@@ -1729,9 +2467,9 @@ export function createBridgeController({
     });
   }
 
-  async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, personaHint, projects }) {
+  async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, workingDirectory = null, personaHint, projects, controlMeta = null }) {
     const short = shortTaskLabel(prompt);
-    const workDir = projects[0]?.path || null;
+    const workDir = workingDirectory || controlMeta?.project?.path || projects[0]?.path || null;
     const reportSession = targetSession && targetSession !== sessionName ? targetSession : sessionName;
     logger(`Running voice task: ${short}`);
 
@@ -1750,6 +2488,9 @@ export function createBridgeController({
       preferredTool: toolHint,
       forceNew,
       personaHint,
+      controlMeta,
+      approvedProjects: projects,
+      approvedProjectPaths: projects.map((p) => p.path),
       companionName,
       timeoutSeconds: 90,
       onStatus: (doing) =>
@@ -1871,28 +2612,57 @@ export async function runBridgeLoop(options = {}) {
     console.log(`  Press Ctrl+C to stop.\n`);
   }
 
-  let httpFallbackPolls = 0;
-  while (!stopping) {
-    let res;
-    if (httpFallbackPolls === 0) {
-      const wsRes = await controller.runWebSocketOnce();
-      if (stopping) break;
-      if (wsRes.reason === "no_config" || wsRes.reason === "unauthorized") {
-        await new Promise((r) => setTimeout(r, wsRes.reason === "unauthorized" ? 15000 : 10000));
-        continue;
+  let sweepInFlight = false;
+  const runInProcessHistorySweep = async () => {
+    if (sweepInFlight || stopping) return;
+    sweepInFlight = true;
+    try {
+      const localSync = join(__dirname, "session-history-sync.mjs");
+      const homeSync = join(options.home ?? homedir(), ".jynx", "session-history-sync.mjs");
+      const syncPath = existsSync(localSync) ? localSync : existsSync(homeSync) ? homeSync : null;
+      if (!syncPath) return;
+      const mod = await import(pathToFileURL(syncPath).href);
+      if (typeof mod?.runHistorySyncSweep === "function") {
+        await mod.runHistorySyncSweep({ home: options.home ?? homedir(), plat });
       }
-      if (wsRes.sawHello) {
-        await new Promise((r) => setTimeout(r, 1500));
-        continue;
-      }
-      httpFallbackPolls = 5;
+    } catch {
+      // Non-fatal.
+    } finally {
+      sweepInFlight = false;
     }
+  };
+  runInProcessHistorySweep().catch(() => {});
+  const sweepTimer = setInterval(() => {
+    runInProcessHistorySweep().catch(() => {});
+  }, 45_000);
+  sweepTimer.unref?.();
 
-    res = await controller.pollOnce();
-    if (httpFallbackPolls > 0) httpFallbackPolls--;
-    if (stopping) break;
-    const delayMs = res.connected ? 2000 : res.reason === "unauthorized" ? 15000 : 10000;
-    await new Promise((r) => setTimeout(r, delayMs));
+  let httpFallbackPolls = 0;
+  try {
+    while (!stopping) {
+      let res;
+      if (httpFallbackPolls === 0) {
+        const wsRes = await controller.runWebSocketOnce();
+        if (stopping) break;
+        if (wsRes.reason === "no_config" || wsRes.reason === "unauthorized") {
+          await new Promise((r) => setTimeout(r, wsRes.reason === "unauthorized" ? 15000 : 10000));
+          continue;
+        }
+        if (wsRes.sawHello) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
+        }
+        httpFallbackPolls = 5;
+      }
+
+      res = await controller.pollOnce();
+      if (httpFallbackPolls > 0) httpFallbackPolls--;
+      if (stopping) break;
+      const delayMs = res.connected ? 2000 : res.reason === "unauthorized" ? 15000 : 10000;
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  } finally {
+    clearInterval(sweepTimer);
+    controller.stop();
   }
-  controller.stop();
 }

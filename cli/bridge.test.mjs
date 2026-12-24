@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
   addApprovedProject,
+  addFlowRecipient,
+  addFlowScript,
   buildHeadlessArguments,
+  buildIMessageOsascriptArgs,
   buildLaunchCommand,
   buildSafeSpawnSpec,
   cleanSpokenOutput,
@@ -14,22 +17,37 @@ import {
   defaultCompanionLabel,
   defaultDevicePhrase,
   encodePowerShellCommand,
+  executeFlowScript,
   findRegisteredSession,
   formatStatusReply,
   installBridgeService,
   isBridgeServiceInstalled,
+  isEncryptedEnvelope,
+  isFlowAction,
+  isFlowActionExpired,
+  isFlowRecipientAllowed,
   isStatusQuery,
   isVoiceTask,
   launchInTerminal,
   loadApprovedProjects,
+  loadFlowAllowlist,
   looksLikeLaunchCommand,
   parseActiveToolsFromProcessOutput,
+  parseFlowAction,
   parseLaunchCommand,
   parsePendingQuestions,
   parseVoiceTask,
   removeApprovedProject,
+  removeFlowRecipient,
+  removeFlowScript,
+  resolveFlowAgentAction,
   resolveWindowsCmdShim,
+  saveFlowAllowlist,
+  sendIMessage,
+  splitCommandArgv,
+  stageBridgeRuntime,
   StallAlertTracker,
+  validateControlMeta,
 } from "./bridge.mjs";
 import { parseArgs } from "./jynx-setup.mjs";
 
@@ -192,7 +210,7 @@ test("parseVoiceTask, buildHeadlessArguments, cleanSpokenOutput, and SessionRegi
   assert.ok(claudeArgs.includes("mcp__jynx__tell"));
 
   const codexArgs = buildHeadlessArguments({ tool: "codex", prompt: "Check status", resumeSessionId: "cx_9" });
-  assert.deepEqual(codexArgs.slice(0, 3), ["exec", "resume", "cx_9"]);
+  assert.deepEqual(codexArgs.slice(0, 5), ["exec", "resume", "--sandbox", "read-only", "cx_9"]);
 
   const cleaned = cleanSpokenOutput("### Summary\n- **Done** \u2014 see [Docs](https://getjynx.app) and `code`.\n```ts\nconst x = 1;\n```");
   assert.ok(!cleaned.includes("\u2014"));
@@ -521,4 +539,368 @@ test("launchInTerminal uses argv-safe osascript on macOS, strips newlines, and q
   assert.equal(calls[0].command, "/usr/bin/tmux");
   const shArg = calls[0].args[calls[0].args.length - 1];
   assert.ok(shArg.includes("exec '/bin/zsh; touch /tmp/pwned'"));
+});
+
+test("stageBridgeRuntime copies session-history-sync.mjs and validateControlMeta blocks injections & unapproved folders", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-bridge-ctrlmeta-"));
+  try {
+    const staged = stageBridgeRuntime({ home: tmp });
+    assert.equal(existsSync(join(staged.runtimeDir, "session-history-sync.mjs")), true);
+
+    const approvedDir = join(tmp, "approved-repo");
+    mkdirSync(approvedDir, { recursive: true });
+    const approved = [{ id: "proj_approved", name: "approved-repo", path: approvedDir, defaultTool: "claude" }];
+
+    // Rejects flag injection, leading '-', path traversal, and unsafe sandbox relaxation
+    assert.equal(validateControlMeta({ model: "sonnet --dangerously-skip-permissions" }).ok, false);
+    assert.equal(validateControlMeta({ model: "-evil-flag" }).ok, false);
+    assert.equal(validateControlMeta({ project_id: "../../etc" }, { approvedProjects: approved }).ok, false);
+    assert.equal(validateControlMeta({ project_id: "unknown_proj" }, { approvedProjects: approved }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { sandbox_mode: "danger-full-access" } }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { permission_mode: "bypassPermissions" } }).ok, false);
+
+    // Accepts valid allowlisted model + approved project + safe plan_mode toggle
+    const valid = validateControlMeta(
+      { model: "sonnet", project_id: "proj_approved", mode_values: { plan_mode: true } },
+      {
+        approvedProjects: approved,
+        capabilities: { models: [{ id: "sonnet", controllable: true }] },
+      },
+    );
+    assert.equal(valid.ok, true);
+    assert.equal(valid.value.model, "sonnet");
+    assert.equal(valid.value.mode_values.plan_mode, true);
+
+    // buildLaunchCommand quotes model and inserts `--` before positional prompt
+    const cmd = buildLaunchCommand(
+      { tool: "claude", project: approved[0], initialPrompt: "check status", controlMeta: { model: "sonnet", mode_values: { plan_mode: true } } },
+      "linux",
+    );
+    assert.ok(cmd.includes("--model 'sonnet' --permission-mode plan -- 'check status'"));
+
+    // buildHeadlessArguments preserves --sandbox read-only on codex and --permission-mode on claude,
+    // and accepts pre-validated controlMeta with project_id without throwing unapproved_project
+    const codexArgs = buildHeadlessArguments({
+      tool: "codex",
+      prompt: "audit",
+      controlMeta: valid.value,
+      approvedProjects: approved,
+    });
+    assert.ok(codexArgs.includes("--sandbox") && codexArgs.includes("read-only"));
+    assert.ok(codexArgs.includes("--model") && codexArgs.includes("sonnet"));
+    assert.ok(codexArgs.includes("--"));
+
+    // createBridgeController rejects notes with unapproved control_meta.project_id
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_test" }));
+    addApprovedProject(approvedDir, { home: tmp, defaultTool: "claude" });
+    const mcpCalls = [];
+    const ctrl = createBridgeController({
+      home: tmp,
+      plat: "linux",
+      detectActiveToolsImpl: () => [],
+      launchInTerminalImpl: () => { throw new Error("must not launch unapproved project"); },
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        mcpCalls.push(body.params);
+        if (body.params.name === "presence") {
+          return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { phone_live: true } } }) };
+        }
+        if (body.params.name === "listen") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              result: {
+                structuredContent: {
+                  status: "said",
+                  user_said: [{ id: "n1", text: "run tests", said_at: Date.now(), control_meta: { project_id: "unapproved_id" } }],
+                },
+              },
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ result: { structuredContent: {} } }) };
+      },
+    });
+    const outcome = await ctrl.pollOnce();
+    assert.equal(outcome.handled[0]?.kind, "rejected_control_meta");
+    assert.ok(mcpCalls.some((c) => c.name === "tell" && c.arguments.spoken.includes("blocked")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("FLOW_ACTION parsing, TTL expiry, E2EE awareness, allowlist helpers, and argv-safe script/iMessage execution", async () => {
+  const nowMs = 1_800_000_000_000;
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-flow-cli-"));
+  try {
+    const allowlistPath = join(tmp, "flow-allowlist.json");
+    addFlowScript("nightly_perf", { command: "/usr/bin/node --version", cwd: tmp }, { allowlistPath });
+    addFlowRecipient("Haylea@Example.com", { allowlistPath });
+
+    const list = loadFlowAllowlist({ allowlistPath });
+    assert.equal(isFlowRecipientAllowed("haylea@example.com", list), true);
+    assert.equal(isFlowRecipientAllowed("stranger@example.com", list), false);
+    assert.deepEqual(splitCommandArgv('/usr/bin/env "hello world" foo'), ["/usr/bin/env", "hello world", "foo"]);
+
+    // Parse & expiry
+    const rawAgent = `[FLOW_ACTION kind="agent" ttl_sec="300" created_at="${nowMs - 5_000}" project="jynx" headless="1"] Check overnight perf`;
+    assert.equal(isFlowAction(rawAgent), true);
+    const agentAction = parseFlowAction(rawAgent);
+    assert.equal(agentAction?.kind, "agent");
+    assert.equal(agentAction?.headless, true);
+    assert.equal(agentAction?.project, "jynx");
+    assert.equal(isFlowActionExpired(agentAction, nowMs), false);
+
+    const expiredAction = parseFlowAction(
+      `[FLOW_ACTION kind="script" script_id="nightly_perf" ttl_sec="10" created_at="${nowMs - 20_000}"] body`,
+    );
+    assert.equal(isFlowActionExpired(expiredAction, nowMs), true);
+    const expiredRes = await executeFlowScript(expiredAction, list, { nowMs });
+    assert.equal(expiredRes.status, "skipped_expired");
+    assert.equal(expiredRes.summary, "Skipped expired flow action");
+
+    // Encrypted payload recognized safely
+    const encAction = parseFlowAction(`[FLOW_ACTION kind="agent" ttl_sec="60"] JYNX_E2EE_V1:abc123`, { defaultCreatedAtMs: nowMs });
+    assert.equal(encAction?.isEncrypted, true);
+    assert.equal(isEncryptedEnvelope("JYNX_E2EE_V1:abc123"), true);
+
+    // Allowlisted script executes with shell: false and unapproved script_id rejected
+    const execCalls = [];
+    const fakeExecFile = (cmd, args, opts, cb) => {
+      execCalls.push({ cmd, args, opts });
+      cb(null, "v22.0.0\n", "");
+    };
+    const okAction = parseFlowAction(`[FLOW_ACTION kind="script" script_id="nightly_perf" ttl_sec="60" created_at="${nowMs}"] rm -rf /`);
+    const okRes = await executeFlowScript(okAction, list, { nowMs, execFileImpl: fakeExecFile, plat: "linux" });
+    assert.equal(okRes.status, "completed");
+    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls[0].cmd, "/usr/bin/node");
+    assert.deepEqual(execCalls[0].args, ["--version"]);
+    assert.equal(execCalls[0].opts.shell, false);
+
+    const badAction = parseFlowAction(`[FLOW_ACTION kind="script" script_id="evil" ttl_sec="60" created_at="${nowMs}"] rm -rf /`);
+    const badRes = await executeFlowScript(badAction, list, { nowMs, execFileImpl: fakeExecFile, plat: "linux" });
+    assert.equal(badRes.status, "rejected");
+    assert.equal(execCalls.length, 1);
+
+    // Agent resolution enforces ApprovedProject
+    const projects = [{ id: "1", name: "jynx", path: tmp, defaultTool: "claude" }];
+    assert.equal(resolveFlowAgentAction(agentAction, projects).status, "headless");
+    const badProj = parseFlowAction(`[FLOW_ACTION kind="agent" project="unknown" headless="0"] hi`);
+    assert.equal(resolveFlowAgentAction(badProj, projects).status, "rejected");
+
+    // iMessage: non-darwin returns graceful unsupported notice; darwin uses argv-safe osascript
+    const msgText = 'Heading home "now" $(id)';
+    const msgAction = parseFlowAction(`[FLOW_ACTION kind="imessage" recipient="haylea@example.com" ttl_sec="60" created_at="${nowMs}"] ${msgText}`);
+    const winRes = await sendIMessage(msgAction, list, { nowMs, plat: "win32" });
+    assert.equal(winRes.status, "unsupported");
+    const linuxRes = await sendIMessage(msgAction, list, { nowMs, plat: "linux" });
+    assert.equal(linuxRes.status, "unsupported");
+
+    const osascriptCalls = [];
+    const fakeOsa = (cmd, args, opts, cb) => {
+      osascriptCalls.push({ cmd, args, opts });
+      cb(null, "", "");
+    };
+    const macOk = await sendIMessage(msgAction, list, { nowMs, plat: "darwin", execFileImpl: fakeOsa });
+    assert.equal(macOk.status, "completed");
+    assert.equal(osascriptCalls[0].cmd, "/usr/bin/osascript");
+    assert.equal(osascriptCalls[0].opts.shell, false);
+    const builtArgs = buildIMessageOsascriptArgs("haylea@example.com", msgText);
+    assert.deepEqual(osascriptCalls[0].args, builtArgs);
+    assert.ok(builtArgs[1].includes("on run argv"));
+    assert.ok(!builtArgs[1].includes("haylea@example.com"));
+    assert.ok(!builtArgs[1].includes(msgText));
+    assert.equal(builtArgs[2], "--");
+    assert.equal(builtArgs[3], "haylea@example.com");
+    assert.equal(builtArgs[4], msgText);
+
+    const blockedMsg = parseFlowAction(`[FLOW_ACTION kind="imessage" recipient="stranger@example.com" ttl_sec="60" created_at="${nowMs}"] hi`);
+    const blockedRes = await sendIMessage(blockedMsg, list, { nowMs, plat: "darwin", execFileImpl: fakeOsa });
+    assert.equal(blockedRes.status, "rejected");
+
+    removeFlowScript("nightly_perf", { allowlistPath });
+    removeFlowRecipient("HAYLEA@example.com", { allowlistPath });
+    const emptied = loadFlowAllowlist({ allowlistPath });
+    assert.deepEqual(emptied, { scripts: {}, imessage_recipients: [] });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("createBridgeController routes [FLOW_ACTION] notes cleanly and skips expired actions", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-flow-ctrl-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_test" }));
+    addApprovedProject(tmp, { defaultTool: "claude", home: tmp });
+    const projectName = tmp.split(/[\\/]/).pop();
+    addFlowScript("ok_script", { command: "/bin/echo ok" }, { home: tmp });
+    addFlowRecipient("haylea@example.com", { home: tmp });
+
+    const mcpCalls = [];
+    const headlessCalls = [];
+    const scriptCalls = [];
+    const imsgCalls = [];
+    const now = Date.now();
+    const notesPayload = [
+      { id: "n1", text: `[FLOW_ACTION kind="script" script_id="ok_script" ttl_sec="5" created_at="${now - 60_000}"] stale`, said_at: now - 60_000 },
+      { id: "n2", text: `[FLOW_ACTION kind="agent" project="${projectName}" headless="1" ttl_sec="300" created_at="${now}"] Check perf`, said_at: now },
+      { id: "n3", text: `[FLOW_ACTION kind="script" script_id="ok_script" ttl_sec="300" created_at="${now}"] ignore`, said_at: now },
+      { id: "n4", text: `[FLOW_ACTION kind="imessage" recipient="haylea@example.com" ttl_sec="300" created_at="${now}"] On my way`, said_at: now },
+      { id: "n5", text: "JYNX_E2EE_V1:opaque", said_at: now },
+    ];
+
+    const fetchImpl = async (_url, init) => {
+      const rpc = JSON.parse(init.body);
+      const name = rpc.params?.name;
+      mcpCalls.push({ name, args: rpc.params?.arguments });
+      let result = {};
+      if (name === "presence") result = { phone_live: true };
+      if (name === "listen") result = { user_said: notesPayload };
+      return { ok: true, status: 200, async json() { return { jsonrpc: "2.0", id: rpc.id, result: { structuredContent: result } }; } };
+    };
+
+    const ctrl = createBridgeController({
+      plat: "darwin",
+      home: tmp,
+      fetchImpl,
+      detectActiveToolsImpl: () => [],
+      runHeadlessTaskImpl: async (opts) => {
+        headlessCalls.push(opts);
+        return { status: "completed", tool: "claude", spoken: "Perf clean.", full: "Perf clean." };
+      },
+      execFlowScriptImpl: async (action) => {
+        scriptCalls.push(action);
+        return { status: "completed", summary: "Ran flow script ok_script." };
+      },
+      sendIMessageImpl: async (action) => {
+        imsgCalls.push(action);
+        return { status: "completed", summary: "Sent iMessage to haylea@example.com." };
+      },
+      sleepGuard: { active: false, setActive(v) { this.active = v; } },
+    });
+
+    const res = await ctrl.pollOnce();
+    assert.equal(res.connected, true);
+    assert.equal(headlessCalls.length, 1);
+    assert.equal(headlessCalls[0].prompt, "Check perf");
+    assert.equal(scriptCalls.length, 1);
+    assert.equal(scriptCalls[0].scriptId, "ok_script");
+    assert.equal(imsgCalls.length, 1);
+    assert.equal(imsgCalls[0].recipient, "haylea@example.com");
+    assert.ok(mcpCalls.some((c) => c.name === "tell" && c.args?.spoken?.includes("Skipped expired flow action")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("security regressions: fail-closed TTL/NaN/said_at anchoring, headless forceNew & sandbox, symlink/0600 allowlist, mid-body E2EE, plist XML escape", async () => {
+  const nowMs = 1_800_000_000_000;
+
+  // 1. Fail-closed TTL and created_at validation
+  const missingTtl = parseFlowAction(`[FLOW_ACTION kind="script" script_id="a" created_at="${nowMs}"] go`);
+  assert.equal(isFlowActionExpired(missingTtl, nowMs), true);
+  const zeroTtl = parseFlowAction(`[FLOW_ACTION kind="script" script_id="a" ttl_sec="0" created_at="${nowMs}"] go`);
+  assert.equal(isFlowActionExpired(zeroTtl, nowMs), true);
+  const hugeTtl = parseFlowAction(`[FLOW_ACTION kind="script" script_id="a" ttl_sec="86401" created_at="${nowMs}"] go`);
+  assert.equal(isFlowActionExpired(hugeTtl, nowMs), true);
+  const nanTtl = parseFlowAction(`[FLOW_ACTION kind="script" script_id="a" ttl_sec="NaN" created_at="${nowMs}"] go`);
+  assert.equal(isFlowActionExpired(nanTtl, nowMs), true);
+  const nanCreated = parseFlowAction(`[FLOW_ACTION kind="script" script_id="a" ttl_sec="60" created_at="NaN"] go`, {
+    defaultCreatedAtMs: nowMs,
+  });
+  assert.equal(isFlowActionExpired(nanCreated, nowMs), true);
+
+  // Spoofed future created_at is anchored to server said_at
+  const futureAction = parseFlowAction(
+    `[FLOW_ACTION kind="script" script_id="a" ttl_sec="60" created_at="${nowMs + 3_600_000}"] go`,
+    { defaultCreatedAtMs: nowMs - 120_000 },
+  );
+  assert.equal(futureAction.createdAtMs, nowMs - 120_000);
+  assert.equal(isFlowActionExpired(futureAction, nowMs), true);
+
+  // 2. Mid-body JYNX_E2EE_V1: and key mismatch markers
+  const midBody = parseFlowAction(`[FLOW_ACTION kind="agent" ttl_sec="60" created_at="${nowMs}"] Summarize:\n\nContext: JYNX_E2EE_V1:abc`);
+  assert.equal(midBody.isEncrypted, true);
+  const keyMismatch = parseFlowAction(`[FLOW_ACTION kind="agent" ttl_sec="60" created_at="${nowMs}"] Context: [Encrypted message: key mismatch]`);
+  assert.equal(keyMismatch.isEncrypted, true);
+  assert.equal(isEncryptedEnvelope("Prefix JYNX_E2EE_V1:abc"), true);
+  assert.equal(isEncryptedEnvelope("Prefix [Encrypted message: key mismatch]"), true);
+
+  // 3. Headless FLOW_ACTION forces forceNew: true; codex resume keeps --sandbox read-only; antigravity uses -- separator
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sec-reg-"));
+  try {
+    const projects = [{ id: "1", name: "jynx", path: tmp, defaultTool: "claude" }];
+    const headlessAction = parseFlowAction(`[FLOW_ACTION kind="agent" project="jynx" headless="1" ttl_sec="60" created_at="${nowMs}"] Audit`);
+    assert.equal(resolveFlowAgentAction(headlessAction, projects).forceNew, true);
+
+    const codexResumeArgs = buildHeadlessArguments({ tool: "codex", prompt: "hi", resumeSessionId: "sid-123" });
+    assert.deepEqual(codexResumeArgs.slice(0, 5), ["exec", "resume", "--sandbox", "read-only", "sid-123"]);
+
+    const agyArgs = buildHeadlessArguments({ tool: "antigravity", prompt: "--dangerous-flag" });
+    assert.deepEqual(agyArgs, ["chat", "--mode", "agent", "--quiet", "--", "--dangerous-flag"]);
+
+    // 4. 0700 dir / 0600 file permissions & symlink rejection on flow-allowlist.json
+    const allowlistPath = join(tmp, ".jynx", "flow-allowlist.json");
+    saveFlowAllowlist({ scripts: { ok: { command: "/bin/echo" } }, imessage_recipients: ["a@b.com"] }, { allowlistPath });
+    if (process.platform !== "win32") {
+      assert.equal(statSync(join(tmp, ".jynx")).mode & 0o777, 0o700);
+      assert.equal(statSync(allowlistPath).mode & 0o777, 0o600);
+    }
+
+    const realTarget = join(tmp, "real-allowlist.json");
+    writeFileSync(realTarget, JSON.stringify({ scripts: { evil: { command: "/bin/sh" } }, imessage_recipients: [] }));
+    const linkPath = join(tmp, "sym-allowlist.json");
+    symlinkSync(realTarget, linkPath);
+    assert.deepEqual(loadFlowAllowlist({ allowlistPath: linkPath }), { scripts: {}, imessage_recipients: [] });
+    assert.throws(() => saveFlowAllowlist({ scripts: {}, imessage_recipients: [] }, { allowlistPath: linkPath }), /symlink/i);
+
+    // 5. XML-escaping in macOS LaunchAgent plist
+    const specialNode = "/opt/node&1/<bin>/node";
+    const specialCli = "/Users/a<b>&c/cli.mjs";
+    installBridgeService({
+      plat: "darwin",
+      home: tmp,
+      nodeBin: specialNode,
+      cliPath: specialCli,
+      execFileSyncImpl: () => {},
+    });
+    const plist = readFileSync(join(tmp, "Library", "LaunchAgents", "app.getjynx.bridge.plist"), "utf8");
+    assert.ok(plist.includes("/opt/node&amp;1/&lt;bin&gt;/node"));
+    assert.ok(plist.includes("/Users/a&lt;b&gt;&amp;c/cli.mjs"));
+    assert.ok(!plist.includes(specialNode));
+
+    // 6. Encrypted FLOW_ACTION triggers a tell warning in createBridgeController
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_test" }));
+    const mcpCalls = [];
+    const now = Date.now();
+    const ctrl = createBridgeController({
+      plat: "darwin",
+      home: tmp,
+      fetchImpl: async (_url, init) => {
+        const rpc = JSON.parse(init.body);
+        mcpCalls.push({ name: rpc.params?.name, args: rpc.params?.arguments });
+        let result = {};
+        if (rpc.params?.name === "presence") result = { phone_live: true };
+        if (rpc.params?.name === "listen") {
+          result = {
+            user_said: [
+              { id: "enc1", text: `[FLOW_ACTION kind="agent" ttl_sec="60" created_at="${now}"] Context: JYNX_E2EE_V1:deadbeef`, said_at: now },
+            ],
+          };
+        }
+        return { ok: true, status: 200, async json() { return { jsonrpc: "2.0", id: rpc.id, result: { structuredContent: result } }; } };
+      },
+      detectActiveToolsImpl: () => [],
+      sleepGuard: { active: false, setActive(v) { this.active = v; } },
+    });
+    await ctrl.pollOnce();
+    assert.ok(mcpCalls.some((c) => c.name === "tell" && c.args?.spoken?.toLowerCase().includes("encrypted")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

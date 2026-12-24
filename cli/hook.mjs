@@ -13,12 +13,15 @@
 // It never approves by itself: no answer, an error or a timeout all end
 // with no output, which leaves the decision to the usual dialog.
 
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -35,14 +38,24 @@ const GUARD_OFFLINE_TTL_MS = 60_000;
 
 /** Paths that should never be silently auto-approved or have diffs sent to the cloud. */
 const SENSITIVE_PATH =
-  /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
+  /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks|\.npmrc|\.pypirc|\.netrc)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
 
 const SECRET_PATTERNS = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED:PRIVATE_KEY]"],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "[REDACTED:PRIVATE_KEY]"],
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,4096}/g, "[REDACTED:PRIVATE_KEY]"],
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
   [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
+  [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:GITLAB_TOKEN]"],
+  [/\bdop_v1_[0-9a-fA-F]{32,}\b/g, "[REDACTED:DO_TOKEN]"],
   [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:SLACK_TOKEN]"],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:GOOGLE_KEY]"],
+  [/\bya29\.[0-9A-Za-z_-]{20,}\b/g, "[REDACTED:GOOGLE_TOKEN]"],
+  [/\bwhsec_[A-Za-z0-9]{16,}\b/g, "[REDACTED:WEBHOOK_SECRET]"],
+  [/\bhf_[A-Za-z0-9]{16,}\b/g, "[REDACTED:HF_TOKEN]"],
+  [/\bnpm_[A-Za-z0-9]{16,}\b/g, "[REDACTED:NPM_TOKEN]"],
+  [/\bpypi-[A-Za-z0-9_-]{20,}\b/g, "[REDACTED:PYPI_TOKEN]"],
+  [/\bsbp_[0-9a-fA-F]{20,}\b/g, "[REDACTED:SUPABASE_TOKEN]"],
+  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:SENDGRID_KEY]"],
   [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b|\bjynx_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:JYNX_TOKEN]"],
   [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
   [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
@@ -50,8 +63,18 @@ const SECRET_PATTERNS = [
   [/([?&](?:access_token|api_key|apikey|auth|client_secret|key|password|secret|sig|signature|token)=)(?!\[REDACTED:)([^&\s"']+)/gi, "$1[REDACTED:QUERY_SECRET]"],
   [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
   [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
+  [/(\bAccountKey\s*=\s*)(?!\[REDACTED:)([^\s;"']{16,})/gi, "$1[REDACTED:AZURE_KEY]"],
+  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*)(?!\[REDACTED:|["'])([^\r\n]{4,})/gi, "$1[REDACTED:HEADER_SECRET]"],
   [
-    /(\b[A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PWD|API_KEY|PRIVATE_KEY|CLIENT_SECRET|AUTH_KEY|WEBHOOK_SECRET|SIGNING_KEY)[A-Z0-9_]*\s*[=:]\s*["']?)(?!\[REDACTED:)([^\s"'`]{6,})/g,
+    /((?:["']?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*["']?)\s*[:=]\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi,
+    "$1[REDACTED:ENV_SECRET]$3",
+  ],
+  [
+    /(\b[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*\s*[=:]\s*)(?!\[REDACTED:|["'])([^\s"'`]{6,})/gi,
+    "$1[REDACTED:ENV_SECRET]",
+  ],
+  [
+    /(\b[A-Z0-9_]+_KEY\s*[=:]\s*["']?)(?!\[REDACTED:)([^\s"'`]{6,})/g,
     "$1[REDACTED:ENV_SECRET]",
   ],
 ];
@@ -212,25 +235,38 @@ export function buildEditDiff(filePath, oldStr, newStr) {
   return lines.join("\n").slice(0, 6000);
 }
 
+const resolvedParentCache = new Map();
+
 /** Resolves a path (expanding ~/) through the deepest existing parent so symlinks match cwd cleanly. */
 function resolveWithExistingParent(rawPath, baseDir = "/") {
   let target = String(rawPath ?? "").trim();
   if (target === "~") target = homedir();
   else if (target.startsWith("~/") || target.startsWith("~\\")) target = join(homedir(), target.slice(2));
+  const cacheKey = `${baseDir}\0${target}`;
+  const cached = resolvedParentCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const abs = isAbsolute(target) ? resolve(target) : resolve(baseDir, target);
   const parts = [];
   let cursor = abs;
   while (!existsSync(cursor)) {
     const parent = resolve(cursor, "..");
-    if (parent === cursor) return abs;
+    if (parent === cursor) {
+      if (resolvedParentCache.size >= 512) resolvedParentCache.clear();
+      resolvedParentCache.set(cacheKey, abs);
+      return abs;
+    }
     parts.unshift(basename(cursor));
     cursor = parent;
   }
+  let resolved;
   try {
-    return join(realpathSync(cursor), ...parts);
+    resolved = join(realpathSync(cursor), ...parts);
   } catch {
-    return abs;
+    resolved = abs;
   }
+  if (resolvedParentCache.size >= 512) resolvedParentCache.clear();
+  resolvedParentCache.set(cacheKey, resolved);
+  return resolved;
 }
 
 /**
@@ -392,18 +428,38 @@ export function formatDiffDigest(stats) {
   return { summary, spoken };
 }
 
-function gitDiffContext(cwd) {
+async function runGitQuiet(args, timeout) {
+  try {
+    const { stdout } = await execFileAsync("git", args, {
+      encoding: "utf8",
+      timeout,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    return String(stdout ?? "").trim();
+  } catch {
+    return null;
+  }
+}
+
+export function capDiffForSanitize(rawDiff, maxChars = 48_000) {
+  if (rawDiff.length <= maxChars) return rawDiff;
+  const cut = rawDiff.lastIndexOf("\n", maxChars);
+  return rawDiff.slice(0, cut > 0 ? cut : maxChars);
+}
+
+export async function gitDiffContext(cwd) {
   if (!cwd) return { context: undefined, stats: null, digest: null };
   try {
-    const raw = execFileSync("git", ["-C", cwd, "diff", "--no-color", "-U2"], { encoding: "utf8", timeout: 700 }).trim();
-    const diff = sanitizeDiffText(raw);
-    let numstat = "";
-    try {
-      numstat = execFileSync("git", ["-C", cwd, "diff", "--numstat", "HEAD"], { encoding: "utf8", timeout: 700 }).trim();
-    } catch {
-      numstat = execFileSync("git", ["-C", cwd, "diff", "--numstat"], { encoding: "utf8", timeout: 700 }).trim();
+    const [rawDiff, numstatHead, porcelain] = await Promise.all([
+      runGitQuiet(["-C", cwd, "diff", "--no-color", "-U2"], 700),
+      runGitQuiet(["-C", cwd, "diff", "--numstat", "HEAD"], 700),
+      runGitQuiet(["-C", cwd, "status", "--porcelain"], 700),
+    ]);
+    if (rawDiff === null || porcelain === null) {
+      return { context: undefined, stats: null, digest: null };
     }
-    const porcelain = execFileSync("git", ["-C", cwd, "status", "--porcelain"], { encoding: "utf8", timeout: 700 });
+    const numstat = numstatHead ?? (await runGitQuiet(["-C", cwd, "diff", "--numstat"], 700)) ?? "";
+    const diff = rawDiff ? sanitizeDiffText(capDiffForSanitize(rawDiff)) : "";
     const stats = parseGitNumstat(numstat, porcelain);
     const digest = formatDiffDigest(stats);
     return {
@@ -606,6 +662,42 @@ export function encryptForPhone(plaintext, recipientPublicKeyBase64) {
   return `JYNX_E2EE_V1:${Buffer.from(envelope, "utf8").toString("base64")}`;
 }
 
+/** Truncates a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
+export function truncateUtf8Bytes(text, maxBytes) {
+  const s = String(text ?? "");
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
+  let bytes = 0;
+  let out = "";
+  for (const ch of s) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Encrypts plaintext with a strict UTF-8 byte budget and shrink-and-reencrypt loop
+ * so the resulting envelope is guaranteed <= maxEnvelopeChars. NEVER downgrades to plaintext.
+ */
+export function encryptBoundedForPhone(
+  plaintext,
+  recipientPublicKeyBase64,
+  { initialMaxBytes = 2100, maxEnvelopeChars = 4000 } = {},
+) {
+  let budget = Math.max(48, initialMaxBytes);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = truncateUtf8Bytes(plaintext, budget);
+    const sealed = encryptForPhone(candidate, recipientPublicKeyBase64);
+    if (sealed.length <= maxEnvelopeChars) return sealed;
+    if (budget <= 48) break;
+    budget = Math.max(48, Math.floor(budget * 0.72));
+  }
+  return encryptForPhone("", recipientPublicKeyBase64);
+}
+
 function config() {
   const path = process.env.JYNX_CONFIG ?? join(homedir(), ".jynx", "config.json");
   const { url, key, e2eePublicKey } = JSON.parse(readFileSync(path, "utf8"));
@@ -622,8 +714,8 @@ function stateKey(sessionId, session) {
   return createHash("sha256").update(String(raw)).digest("hex").slice(0, 16);
 }
 
-async function call(name, args, timeoutMs = 35_000, sessionId = "") {
-  const { url, key, e2eePublicKey } = config();
+async function call(name, args, timeoutMs = 35_000, sessionId = "", cfgOverride = null) {
+  const { url, key, e2eePublicKey } = cfgOverride ?? config();
   let wireArgs = args;
   if ((name === "ask" || name === "tell") && args) {
     wireArgs = { ...args };
@@ -638,12 +730,16 @@ async function call(name, args, timeoutMs = 35_000, sessionId = "") {
     }
     if (e2eePublicKey) {
       if (typeof wireArgs.spoken === "string") {
-        const sealed = encryptForPhone(wireArgs.spoken, e2eePublicKey);
-        if (sealed.length <= 600) wireArgs.spoken = sealed;
+        wireArgs.spoken = encryptBoundedForPhone(wireArgs.spoken, e2eePublicKey, {
+          initialMaxBytes: 230,
+          maxEnvelopeChars: 600,
+        });
       }
       if (typeof wireArgs.text === "string") {
-        const sealed = encryptForPhone(wireArgs.text, e2eePublicKey);
-        if (sealed.length <= 4000) wireArgs.text = sealed;
+        wireArgs.text = encryptBoundedForPhone(wireArgs.text, e2eePublicKey, {
+          initialMaxBytes: 2100,
+          maxEnvelopeChars: 4000,
+        });
       }
     }
   }
@@ -1082,11 +1178,11 @@ function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes }) {
   });
 }
 
-async function isLive() {
-  const cfg = config();
+async function isLive(cfgOverride = null) {
+  const cfg = cfgOverride ?? config();
   const cached = readPresenceCache(cfg.url);
   if (cached) return cached.phone_live === true;
-  const pres = await call("presence", {}, 4_000);
+  const pres = await call("presence", {}, 4_000, "", cfg);
   writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
   return pres.phone_live === true;
 }
@@ -1165,17 +1261,18 @@ function namePath(sessionId) {
  */
 async function forgetOldName(event, session) {
   const sessionId = String(event.session_id ?? "");
-  if (!sessionId) return;
+  if (!sessionId) return "";
   let before = null;
   try {
     before = readFileSync(namePath(sessionId), "utf8").trim();
   } catch {
     // First time this session is seen.
   }
-  if (before === session) return;
-  mkdirSync(stateDir(), { recursive: true });
+  if (before === session) return "";
+  mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(namePath(sessionId), session, { mode: 0o600 });
   if (before) await call("status", { doing: "", session: before }, 4_000, sessionId).catch(() => {});
+  return before || "";
 }
 
 function guardPath(sessionId) {
@@ -1594,10 +1691,12 @@ async function guard(event) {
   let statusState = null;
   let watchdog = null;
   let cachedAt = 0;
+  let prevGuardRaw = null;
   const now = Date.now();
   const localPresence = readPresenceCache(cfg.url, now);
   try {
-    const cached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
+    prevGuardRaw = readFileSync(guardPath(sessionId), "utf8");
+    const cached = JSON.parse(prevGuardRaw);
     statusAt = Number(cached.statusAt ?? 0);
     statusState = cached.statusState && typeof cached.statusState === "object"
       ? cached.statusState
@@ -1624,7 +1723,7 @@ async function guard(event) {
   const session = sessionName(event);
   if (stopped === null) {
     try {
-      const pres = await call("presence", { session }, 2_500, sessionId);
+      const pres = await call("presence", { session }, 2_500, sessionId, cfg);
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
       phoneConnected = pres.phone_connected === true || phoneLive;
@@ -1638,21 +1737,19 @@ async function guard(event) {
   }
   const saveGuardState = (nextWatchdog, nextStatusState = statusState) => {
     try {
-      mkdirSync(stateDir(), { recursive: true });
       const nextAt = Number(nextStatusState?.at ?? statusAt ?? 0);
-      writeFileSync(
-        guardPath(sessionId),
-        JSON.stringify({
-          at: cachedAt,
-          stopped,
-          phoneLive,
-          phoneConnected,
-          statusAt: nextAt,
-          statusState: nextStatusState,
-          watchdog: nextWatchdog,
-        }),
-        { mode: 0o600 },
-      );
+      const serialized = JSON.stringify({
+        at: cachedAt,
+        stopped,
+        phoneLive,
+        phoneConnected,
+        statusAt: nextAt,
+        statusState: nextStatusState,
+        watchdog: nextWatchdog,
+      });
+      if (serialized === prevGuardRaw) return;
+      mkdirSync(stateDir(), { recursive: true });
+      writeFileSync(guardPath(sessionId), serialized, { mode: 0o600 });
     } catch {
       // Ignore cache write errors.
     }
@@ -1670,6 +1767,7 @@ async function guard(event) {
         { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session },
         4_000,
         sessionId,
+        cfg,
       ).catch(() => {});
     }
     if (phoneLive || phoneConnected) {
@@ -1682,7 +1780,7 @@ async function guard(event) {
           ...(typeof decision.payload.progress === "number" ? { progress: decision.payload.progress } : {}),
           ...(decision.payload.step ? { step: decision.payload.step } : {}),
         };
-        await call("status", statusArgs, 2_000, sessionId).catch(() => {});
+        await call("status", statusArgs, 2_000, sessionId, cfg).catch(() => {});
         nextStatusState = decision.nextState;
       }
     }
@@ -2096,19 +2194,19 @@ export function formatInteractiveAnswersDenyReason(answers) {
 }
 
 async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline }) {
-  let result = await call("ask", payload, 30_000, sessionId);
+  let result = await call("ask", payload, 30_000, sessionId, cfg);
   if (ws && result.status === "pending" && result.phone_live !== false) {
     const outcome = await ws.waitForAnswer(result.id, deadline);
     if (outcome.kind === "answer") {
       result = outcome.message;
     } else if (outcome.kind === "removed") {
-      result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId).catch(() => result);
+      result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId, cfg).catch(() => result);
     } else if (outcome.kind === "closed" && Date.now() < deadline) {
       while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 1000) break;
         const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
-        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId, cfg);
       }
     }
   } else {
@@ -2116,7 +2214,7 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 1000) break;
       const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
-      result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+      result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId, cfg);
     }
   }
   return result;
@@ -2146,7 +2244,7 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
     if (ws) {
       if (!ws.isLive()) return;
     } else {
-      if (!(await isLive())) return;
+      if (!(await isLive(cfg))) return;
     }
     for (let i = 0; i < questions.length; i += 1) {
       const q = questions[i];
@@ -2161,7 +2259,7 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
       const result = await waitForAskResult({ cfg, ws, session, sessionId, payload, deadline });
       if (!result) return;
       if (result.status === "pending") {
-        await call("cancel", { id: result.id }, 4_000, sessionId).catch(() => {});
+        await call("cancel", { id: result.id }, 4_000, sessionId, cfg).catch(() => {});
         return;
       }
       if (result.status !== "answered") return;
@@ -2207,7 +2305,7 @@ async function permissionRequest(event) {
     if (ws) {
       if (!ws.isLive()) return;
     } else {
-      if (!(await isLive())) return;
+      if (!(await isLive(cfg))) return;
     }
     const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
     const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
@@ -2227,6 +2325,7 @@ async function permissionRequest(event) {
       },
       30_000,
       sessionId,
+      cfg,
     );
 
     if (ws && result.status === "pending" && result.phone_live !== false) {
@@ -2234,14 +2333,14 @@ async function permissionRequest(event) {
       if (outcome.kind === "answer") {
         result = outcome.message;
       } else if (outcome.kind === "removed") {
-        result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId).catch(() => result);
+        result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId, cfg).catch(() => result);
       } else if (outcome.kind === "closed" && Date.now() < deadline) {
         // Socket dropped mid-wait: fall back cleanly to HTTP get_answer for any remaining time.
         while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 1000) break;
           const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
-          result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+          result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId, cfg);
         }
       }
     } else {
@@ -2250,7 +2349,7 @@ async function permissionRequest(event) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 1000) break;
         const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
-        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId);
+        result = await call("get_answer", { id: result.id, wait_seconds: left, session }, Math.min(30_000, remainingMs + 5_000), sessionId, cfg);
       }
     }
   } finally {
@@ -2344,7 +2443,7 @@ async function listen(session, sessionId) {
 
       const left = Math.max(1, Math.min(25, Math.floor((deadline - Date.now()) / 1000)));
       if (left <= 0) break;
-      const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId);
+      const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId, cfg);
       if (heard.status === "said") {
         const said = heard.user_said.map((note) => String(note.text)).join(" ");
         wakeClaude(said);
@@ -2356,36 +2455,205 @@ async function listen(session, sessionId) {
   }
 }
 
-function recordLocalSession(sessionId, session, cwd, tool = "claude") {
-  if (!sessionId || !session) return;
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const path = join(stateDir(), "sessions.json");
-    let doc = { version: 1, sessions: {} };
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function sleepSyncMs(ms) {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback busy wait.
+    }
+  }
+}
+
+function atomicWriteJsonLocked(targetPath, lockPath, mutator) {
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  const nonce = randomBytes(8).toString("hex");
+  const deadline = Date.now() + 1500;
+  let acquired = false;
+
+  while (Date.now() < deadline) {
     try {
-      const parsed = JSON.parse(readFileSync(path, "utf8"));
-      if (parsed && typeof parsed.sessions === "object") doc = parsed;
+      const st = lstatSync(lockPath);
+      if (st.isSymbolicLink()) return;
+      let parsed = null;
+      try {
+        parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+      } catch {
+        parsed = null;
+      }
+      const lockTs = Number(parsed?.ts || 0);
+      const lockPid = Number(parsed?.pid || 0);
+      const deadOwner = Number.isInteger(lockPid) && lockPid > 0 && !isPidAlive(lockPid) && Date.now() - st.mtimeMs > 500;
+      if (Date.now() - Math.max(lockTs, st.mtimeMs) > 5000 || deadOwner) {
+        const reclaimPath = `${lockPath}.reclaim`;
+        let rFd = null;
+        try {
+          rFd = openSync(reclaimPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+          closeSync(rFd);
+          rFd = null;
+          try {
+            const st2 = lstatSync(lockPath);
+            if (!st2.isSymbolicLink() && st2.ino === st.ino) unlinkSync(lockPath);
+          } catch {
+            // Already removed.
+          } finally {
+            try {
+              unlinkSync(reclaimPath);
+            } catch {
+              // Ignore.
+            }
+          }
+        } catch {
+          if (rFd !== null) {
+            try {
+              closeSync(rFd);
+            } catch {
+              // Ignore.
+            }
+          }
+          sleepSyncMs(15);
+          continue;
+        }
+      } else {
+        sleepSyncMs(15);
+        continue;
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") return;
+    }
+
+    let lockFd = null;
+    try {
+      lockFd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      writeSync(lockFd, JSON.stringify({ pid: process.pid, nonce, ts: Date.now() }));
+      closeSync(lockFd);
+      lockFd = null;
+      acquired = true;
+      break;
+    } catch (err) {
+      if (lockFd !== null) {
+        try {
+          closeSync(lockFd);
+        } catch {
+          // Ignore.
+        }
+      }
+      if (err?.code !== "EEXIST") break;
+      sleepSyncMs(15);
+    }
+  }
+
+  if (!acquired) return;
+
+  try {
+    try {
+      if (lstatSync(targetPath).isSymbolicLink()) return;
+    } catch (err) {
+      if (err?.code !== "ENOENT") return;
+    }
+    let current = { version: 1, sessions: {} };
+    try {
+      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
+      if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
+        current = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
+      }
     } catch {
       // Fresh registry.
     }
-    const now = Date.now();
-    const safeTool = String(tool || "claude").trim() || "claude";
-    doc.sessions[`${safeTool}:${sessionId}`] = {
-      tool: safeTool,
-      id: String(sessionId),
-      name: String(session).slice(0, 40),
-      cwd: String(cwd || ""),
-      updatedAt: now,
-    };
-    const cutoff = now - 7 * 24 * 60 * 60 * 1000;
-    const kept = Object.entries(doc.sessions)
-      .filter(([, entry]) => entry && Number(entry.updatedAt || 0) >= cutoff)
-      .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
-      .slice(0, 40);
-    doc.sessions = Object.fromEntries(kept);
-    mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
-    writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+    const next = mutator(current) || current;
+    const tmp = `${targetPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+    try {
+      writeSync(fd, JSON.stringify(next, null, 2) + "\n");
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, targetPath);
+  } finally {
+    if (acquired) {
+      try {
+        const cur = lstatSync(lockPath);
+        if (!cur.isSymbolicLink()) {
+          const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+          if (parsed?.pid === process.pid && parsed?.nonce === nonce) unlinkSync(lockPath);
+        }
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+}
+
+function recordLocalSession(sessionId, session, cwd, tool = "claude") {
+  if (!sessionId || !session) return;
+  try {
+    const dir = stateDir();
+    const path = join(dir, "sessions.json");
+    const lockPath = join(dir, "sessions.lock");
+    atomicWriteJsonLocked(path, lockPath, (doc) => {
+      const now = Date.now();
+      const safeTool = String(tool || "claude").trim() || "claude";
+      doc.sessions[`${safeTool}:${sessionId}`] = {
+        tool: safeTool,
+        id: String(sessionId),
+        name: String(session).slice(0, 40),
+        cwd: String(cwd || ""),
+        updatedAt: now,
+      };
+      const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+      const kept = Object.entries(doc.sessions)
+        .filter(([, entry]) => entry && Number(entry.updatedAt || 0) >= cutoff)
+        .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+        .slice(0, 40);
+      doc.sessions = Object.fromEntries(kept);
+      return doc;
+    });
   } catch {
     // Non-fatal.
+  }
+}
+
+/** Spawns the local history sync script as a detached, unref'd child (<5ms) when installed. */
+export function spawnHistorySync({
+  harness = "claude",
+  sessionId = "",
+  session = "",
+  previousSession = "",
+  cwd = "",
+  transcriptPath = "",
+} = {}) {
+  try {
+    const dir = resolve(stateDir());
+    const syncScript = join(dir, "session-history-sync.mjs");
+    if (!existsSync(syncScript)) return false;
+    const homeArg = basename(dir) === ".jynx" ? dirname(dir) : homedir();
+    const args = [syncScript, "--harness", String(harness || "claude"), "--home", homeArg];
+    if (sessionId) args.push("--session-id", String(sessionId));
+    if (session) args.push("--session", String(session));
+    if (previousSession && previousSession !== session) args.push("--previous-session", String(previousSession));
+    if (cwd) args.push("--cwd", String(cwd));
+    if (transcriptPath) args.push("--transcript-path", String(transcriptPath));
+    const child = spawn(process.execPath, args, {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref?.();
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -2402,9 +2670,19 @@ async function main() {
   const project = projectName(event.cwd);
   const session = sessionName(event);
   const sessionId = String(event.session_id ?? "");
-  if (["UserPromptSubmit", "Stop", "SessionEnd"].includes(name)) await forgetOldName(event, session);
+  let previousSession = "";
+  if (["UserPromptSubmit", "Stop", "SessionEnd"].includes(name)) {
+    previousSession = await forgetOldName(event, session);
+  }
   switch (name) {
     case "SessionStart":
+      spawnHistorySync({
+        harness,
+        sessionId,
+        session,
+        cwd: event.cwd,
+        transcriptPath: event.transcript_path,
+      });
       await call("presence", { session }, 3_000, sessionId).catch(() => {});
       return;
     case "PermissionRequest":
@@ -2421,6 +2699,14 @@ async function main() {
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
       recordLocalSession(sessionId, session, event.cwd, harness);
+      spawnHistorySync({
+        harness,
+        sessionId,
+        session,
+        previousSession,
+        cwd: event.cwd,
+        transcriptPath: event.transcript_path,
+      });
       captureTurnCheckpoint({
         sessionId,
         session,
@@ -2466,13 +2752,22 @@ async function main() {
       return;
     case "Stop": {
       recordLocalSession(sessionId, session, event.cwd, harness);
-      await call("status", { doing: "", session }, 4_000, sessionId).catch(() => {});
+      spawnHistorySync({
+        harness,
+        sessionId,
+        session,
+        previousSession,
+        cwd: event.cwd,
+        transcriptPath: event.transcript_path,
+      });
+      const cfg = config();
+      await call("status", { doing: "", session }, 4_000, sessionId, cfg).catch(() => {});
       // You are at the keyboard, reading it on screen.
       if (atKeyboard()) return;
-      if (!(await isLive())) return;
+      if (!(await isLive(cfg))) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
       const usageAlert = detectUsageAlert(event.last_assistant_message, project);
-      const { context, stats, digest } = gitDiffContext(event.cwd);
+      const { context, stats, digest } = await gitDiffContext(event.cwd);
       const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert, stats);
       const baseText = detail || (usageAlert ? usageAlert.text : `${harnessLabel} has finished in ${project}.`);
       const textWithDigest = digest?.summary ? `${baseText}\n\nChanges: ${digest.summary}` : baseText;
@@ -2487,12 +2782,14 @@ async function main() {
         },
         6_000,
         sessionId,
+        cfg,
       );
       return;
     }
     case "PreCompact": {
       if (atKeyboard()) return;
-      if (!(await isLive())) return;
+      const cfg = config();
+      if (!(await isLive(cfg))) return;
       await call(
         "tell",
         {
@@ -2504,6 +2801,7 @@ async function main() {
         },
         5_000,
         sessionId,
+        cfg,
       );
       return;
     }
@@ -2512,7 +2810,8 @@ async function main() {
       const knownPrompt = ["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type);
       if (!usageAlert && !knownPrompt) return;
       if (atKeyboard()) return;
-      if (!(await isLive())) return;
+      const cfg = config();
+      if (!(await isLive(cfg))) return;
       const rawMsg = redactSecrets(String(event.message ?? "").trim());
       const spokenPrompt = rawMsg ? scrubForSpeech(rawMsg).slice(0, 260) : "";
       const fallbackSpoken = spokenPrompt
@@ -2530,6 +2829,7 @@ async function main() {
         },
         6_000,
         sessionId,
+        cfg,
       );
       return;
     }

@@ -1,6 +1,6 @@
 # MCP Directory & Registry Submission Kit for Jynx
 
-All manifests in this folder point to Jynx's live remote MCP Streamable HTTP + OAuth 2.1 server (`https://api.getjynx.app/mcp`) and authoritative agent docs (`https://getjynx.app/llms-full.txt`).
+All manifests in this folder point to Jynx's live remote MCP Streamable HTTP + OAuth 2.1 server (`https://api.getjynx.app/mcp`, exposing 9 tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`) and authoritative agent docs (`https://getjynx.app/llms-full.txt`).
 
 ## 1. Official MCP Registry (`registry.modelcontextprotocol.io`)
 Domain ownership is proven via DNS/HTTPS on `getjynx.app` (and `/.well-known/mcp/server-card.json` is served live).

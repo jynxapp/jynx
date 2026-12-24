@@ -38,8 +38,15 @@ By default, `getjynx` auto-detects installed coding agents on your machine and c
 - `profile <list|save|use|delete> [name] [--dry-run] [--json]`: Snapshot and switch named Work/Personal profiles in `~/.jynx/profiles.json` while preserving distinct per-agent Pro keys and E2EE config
 - `undo [session] [--list] [--dry-run] [--force] [--json]`: Inspect or restore non-destructive pre-turn git checkpoints captured automatically before each agent turn (preserving pre-existing untracked files)
 
-### Live Voice Listeners & Session Continuity
+### Live Voice Listeners, Silent History Sync & Dynamic Harness Capabilities
+- **Universal Harness Session History Sync:** Bundled `session-history-sync.mjs` (triggered on local hooks and background sweeps via Mac Companion / Desktop Bridge) silently mirrors conversational turns started in Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, VS Code Copilot, Cline, and Roo Code into Jynx (7-day retention, 60 turns/session, hardened secret redaction, fail-closed optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption). OAuth-only or remote MCP clients (such as Windsurf, Claude Desktop, or custom MCP clients) stay synced via the `sync_history` MCP tool.
+- **Harness-Agnostic Capability Manifests:** Each harness publishes its normalized models, modes (Turbo, Fast Mode, Plan Mode), projects (opaque IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations (`PUT /v1/agent/capabilities` or MCP `register_capabilities`) so Jynx surfaces harness-native controls dynamically while preserving all existing user hooks.
 - **Antigravity:** Installs a zero-token native sidecar listener (`jynx-voice-listener`) + live unarchived session sync hook so speaking to any open Antigravity thread delivers straight into that conversation and respects that agent's per-agent personality and "Call me" name.
 - **Claude Code / Codex / Grok Build / Gemini CLI / OpenCode:** Works with [Jynx Mac Companion](https://getjynx.app/mac) on macOS or [Jynx Desktop Bridge](https://getjynx.app/windows) (`npx getjynx bridge`) on Windows, WSL2, and Linux for `--resume` session continuity, voice session launching, and smart keep-awake.
+
+### Composable Automation Chains (`[FLOW_ACTION]` & Allowlist)
+- **Zero-trust allowlist (`~/.jynx/flow-allowlist.json`):** Pre-approve local `scripts` (ID mapped to `command`, `args`, optional `cwd`, zero shell execution) and Darwin-only `imessage_recipients` for macOS `Messages.app` relays. Unlisted script IDs or recipients are always rejected.
+- **TTL-enforced `[FLOW_ACTION]` relay:** Automation chains pass `ttl_sec` and `created_at` metadata enforced in both `api.getjynx.app` and desktop clients (`JynxMac` + `cli/bridge.mjs`) so time-sensitive actions never fire hours late.
+- **Shareable Flows & Webhook Dedupe:** Share reusable Flows via `jynx://flow/import` (16 KB cap, disabled until reviewed). Configure per-source webhook rules to `flow_managed` so Automation Chains batch or filter tagged `webhook_source` events without double-alerting. Multi-slot `watcher_wake` keeps the next 3 scheduled APNs wake timestamps armed.
 
 Learn more at [getjynx.app](https://getjynx.app).

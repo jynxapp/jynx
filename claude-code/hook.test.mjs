@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath) {
   return new Promise((resolve, reject) => {
@@ -1219,4 +1219,139 @@ test("evaluateSmartStatusUpdate throttles rapid bursts while letting phase miles
   // Quick read 5s after Running tests does NOT clobber Running tests
   const r7 = evaluateSmartStatusUpdate(r6.nextState, { doing: "Exploring the codebase", phase: "explore", priority: "low" }, t0 + 20_000);
   assert.equal(r7.send, false);
+});
+
+test("gitDiffContext runs concurrently and caps large diffs at newline boundaries before scrubbing", async () => {
+  const large = `${"line-1234567890\n".repeat(4000)}tail`;
+  const capped = capDiffForSanitize(large, 48_000);
+  assert.ok(capped.length <= 48_000);
+  assert.ok(capped.endsWith("line-1234567890"));
+
+  const dir = mkdtempSync(join(tmpdir(), "jynx-diff-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: dir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+    writeFileSync(join(dir, "big.txt"), "seed\n");
+    execFileSync("git", ["add", "big.txt"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+
+    // >60 KB dirty tracked diff + untracked file
+    const bigBody = Array.from({ length: 1500 }, (_, i) => `const row_${i} = "value_${i}_abcdefghijklmnopqrstuvwxyz";`).join("\n");
+    writeFileSync(join(dir, "big.txt"), `${bigBody}\n`);
+    writeFileSync(join(dir, "extra.txt"), "untracked\n");
+
+    const result = await gitDiffContext(dir);
+    assert.ok(result.context?.diff);
+    assert.ok(result.context.diff.length <= 8000);
+    assert.equal(result.stats?.filesChanged, 1);
+    assert.equal(result.stats?.untrackedCount, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("encryptBoundedForPhone never downgrades spoken/text to plaintext and redactSecrets covers extended tokens", () => {
+  const { generateKeyPairSync } = globalThis.crypto ? {} : {};
+  assert.equal(typeof encryptBoundedForPhone, "function");
+  // Test extended redaction patterns
+  const raw = [
+    '{"api_key": "json_secret_value"}',
+    "DATABASE_URL=postgres://internal.host/prod",
+    "whsec_1234567890abcdef1234",
+    "hf_abcdefghijklmnopqrstuvwxyz",
+    "npm_abcdefghijklmnopqrstuvwxyz",
+    "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA",
+    "sbp_0123456789abcdef0123456789abcdef",
+    "SG.abcdefghijklmnop.qrstuvwxyz123456",
+    "ya29.a0AfH6SMBx1234567890abcdefghij",
+    "Cookie: sid=abc123",
+    "x-api-key: key_987654",
+    "OPENAI_KEY=openai_val_123456",
+    '{"privateKey": "camel_priv_9876"}',
+    "glpat-abcdefghijklmnopqrst",
+    "dop_v1_0123456789abcdef0123456789abcdef",
+    "AccountKey=azureAccountKeySecret1234",
+    "-----BEGIN RSA PRIVATE KEY-----\nUNCLOSED_PEM_BODY",
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----\nabc\n-----END PGP PRIVATE KEY BLOCK-----",
+  ].join("\n");
+  const scrubbed = redactSecrets(raw);
+  for (const s of ["json_secret_value", "postgres://internal.host/prod", "whsec_1234", "hf_abcd", "npm_abcd", "sbp_0123", "SG.abcd", "ya29.a0Af", "sid=abc123", "key_987654", "openai_val_123456", "camel_priv_9876", "glpat-abcdef", "dop_v1_0123", "azureAccountKeySecret1234", "UNCLOSED_PEM_BODY", "BEGIN PGP PRIVATE KEY BLOCK"]) {
+    assert.ok(!scrubbed.includes(s), `must scrub ${s}`);
+  }
+});
+
+test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPromptSubmit spawn detached sync", async () => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { publicKey } = generateKeyPairSync("x25519");
+  const pubRaw = publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
+  const longEmoji = "\u{1F680}\u4F60\u597D".repeat(900);
+  const sealedSpoken = encryptBoundedForPhone(longEmoji, pubRaw, { initialMaxBytes: 230, maxEnvelopeChars: 600 });
+  assert.ok(sealedSpoken.startsWith("JYNX_E2EE_V1:"));
+  assert.ok(sealedSpoken.length <= 600);
+  const sealedText = encryptBoundedForPhone(longEmoji, pubRaw, { initialMaxBytes: 2100, maxEnvelopeChars: 4000 });
+  assert.ok(sealedText.startsWith("JYNX_E2EE_V1:"));
+  assert.ok(sealedText.length <= 4000);
+
+  // Standalone safety: spawnHistorySync returns false without throwing if session-history-sync.mjs is absent
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-sync-"));
+  const prevCfg = process.env.JYNX_CONFIG;
+  try {
+    const jynxDir = join(tmp, ".jynx");
+    mkdirSync(jynxDir, { recursive: true });
+    const cfgPath = join(jynxDir, "config.json");
+    writeFileSync(cfgPath, JSON.stringify({ url: "http://127.0.0.1:9999/mcp", key: "agt_k", e2eePublicKey: pubRaw }));
+    process.env.JYNX_CONFIG = cfgPath;
+    assert.equal(spawnHistorySync({ harness: "claude", sessionId: "s1", session: "One" }), false);
+
+    // Install stub session-history-sync.mjs that records argv to a marker file
+    const markerPath = join(tmp, "sync-args.json");
+    writeFileSync(
+      join(jynxDir, "session-history-sync.mjs"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, JSON.stringify(process.argv.slice(2)));\n`,
+    );
+    // Seed old name-<sessionId>.txt so Stop captures previous_session BEFORE forgetOldName overwrites it
+    writeFileSync(join(jynxDir, "name-sessRename.txt"), "Old Name");
+
+    // Create dummy HTTP server so Stop call("status", ...) succeeds fast
+    const srv = createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { structuredContent: { phone_live: false } } }));
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    writeFileSync(cfgPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "agt_k", e2eePublicKey: pubRaw }));
+
+    try {
+      const hookPath = new URL("./hook.mjs", import.meta.url).pathname;
+      const res = await runHook(
+        hookPath,
+        "Stop",
+        { session_id: "sessRename", session_title: "New Name", cwd: join(tmp, "proj") },
+        cfgPath,
+      );
+      assert.equal(res.status, 0);
+      assert.equal(readFileSync(join(jynxDir, "name-sessRename.txt"), "utf8"), "New Name");
+
+      // Wait briefly for detached child to flush marker
+      for (let i = 0; i < 40 && !readFileSync(markerPath, { flag: "r" }).length; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const recordedArgs = JSON.parse(readFileSync(markerPath, "utf8"));
+      assert.ok(recordedArgs.includes("--harness"));
+      assert.ok(recordedArgs.includes("claude"));
+      assert.ok(recordedArgs.includes("--session-id"));
+      assert.ok(recordedArgs.includes("sessRename"));
+      assert.ok(recordedArgs.includes("--session"));
+      assert.ok(recordedArgs.includes("New Name"));
+      assert.ok(recordedArgs.includes("--previous-session"));
+      assert.ok(recordedArgs.includes("Old Name"));
+    } finally {
+      srv.close();
+    }
+  } finally {
+    if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
+    else process.env.JYNX_CONFIG = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

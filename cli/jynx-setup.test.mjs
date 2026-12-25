@@ -7,6 +7,7 @@ import { test } from "node:test";
 import {
   configureTool,
   DEFAULT_MCP_URL,
+  defaultPairAgentName,
   deleteProfile,
   detectTools,
   diagnoseSetup,
@@ -39,7 +40,7 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, handleAntigravitySessionCommands, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
 import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, syncLiveAntigravitySessions as hookSyncLiveAntigravitySessions, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
@@ -114,6 +115,24 @@ test("configureTool configures all supported tools in OAuth mode and bearer mode
     const removedHooks = patchClaudeHooks(claudeSettings, join(home, ".jynx", "hook.mjs"), true);
     assert.equal(removedHooks.hooks.Stop.length, 1);
     assert.equal(removedHooks.hooks.Stop[0].hooks[0].command, "echo keep-me");
+
+    // Refreshing Antigravity without --key preserves an existing bearer key instead of downgrading to OAuth
+    const refreshed = configureTool("antigravity", { home });
+    assert.equal(refreshed.action, "configured");
+    assert.equal(refreshed.auth, "bearer");
+    assert.equal(
+      JSON.parse(readFileSync(join(home, ".gemini", "config", "mcp_config.json"), "utf8")).mcpServers.jynx.headers.Authorization,
+      "Bearer agt_testkey",
+    );
+
+    // Explicit force: true allows switching an existing bearer key to OAuth
+    const forcedOauth = configureTool("antigravity", { home, force: true });
+    assert.equal(forcedOauth.action, "configured");
+    assert.equal(forcedOauth.auth, "oauth");
+    assert.equal(
+      JSON.parse(readFileSync(join(home, ".gemini", "config", "mcp_config.json"), "utf8")).mcpServers.jynx.headers,
+      undefined,
+    );
 
     for (const tool of SUPPORTED_TOOLS) {
       configureTool(tool, { ...opts, uninstall: true });
@@ -635,6 +654,15 @@ test("QR encoder generates valid finder/timing/dark modules and compact Unicode 
   assert.throws(() => encodeQrMatrix("x".repeat(120)), /QR payload too long/);
 });
 
+test("defaultPairAgentName uses real harness display names instead of raw hostnames", () => {
+  assert.equal(defaultPairAgentName(["antigravity"], "nicks-mbp.lan"), "Antigravity");
+  assert.equal(defaultPairAgentName(["claude"], "nicks-mbp.lan"), "Claude Code");
+  assert.equal(defaultPairAgentName(["cursor"], "nicks-mbp.lan"), "Cursor");
+  assert.equal(defaultPairAgentName(["claude", "antigravity"], "nicks-mbp.lan"), "Antigravity");
+  assert.equal(defaultPairAgentName([], "nicks-mbp.lan"), "nicks-mbp");
+  assert.equal(defaultPairAgentName([], "MacBook.local"), "MacBook");
+});
+
 test("pairWithCode and pairWithQr exchange pairing sessions cleanly and parse pair CLI flags", async () => {
   const calls = [];
   const fakeAgentKey = "agt_" + "0123456789abcdef_" + "a1b2c3d4".repeat(4);
@@ -1038,7 +1066,22 @@ test("installAntigravitySidecar wires PreInvocation and PreToolUse guard-hook pa
     const hooks = JSON.parse(readFileSync(hooksPath, "utf8"));
     const tracker = hooks["jynx-session-tracker"];
     assert.ok(tracker.PreInvocation?.[0]?.command.includes("AntigravityPreInvocation"));
-    assert.ok(tracker.PreToolUse?.[0]?.hooks?.[0]?.command.includes("AntigravityPreTool"));
+    assert.ok(
+      tracker.PreToolUse?.some(
+        (e) =>
+          e.matcher.includes("edit_file") &&
+          e.hooks?.[0]?.command.includes("AntigravityPreTool") &&
+          e.hooks?.[0]?.timeout === 105,
+      ),
+    );
+    assert.ok(
+      tracker.PreToolUse?.some(
+        (e) =>
+          e.matcher.includes("run_command") &&
+          e.hooks?.[0]?.command.includes("AntigravityPreTool") &&
+          e.hooks?.[0]?.timeout === 5,
+      ),
+    );
     assert.ok(
       tracker.PreToolUse?.some(
         (e) => e.matcher === "ask_question" && e.hooks?.[0]?.command.includes("AntigravityAskQuestion") && e.hooks?.[0]?.timeout === 105,
@@ -1072,7 +1115,7 @@ test("installSyncRuntime, harness-keys profile isolation, doctor mixed-auth warn
     saveProfile("work", { home });
 
     writeJynxConfig({ url: DEFAULT_MCP_URL, key: "agt_pers_mac", home });
-    configureTool("claude", { url: DEFAULT_MCP_URL, key: "", home, hookSource: fakeHook }); // OAuth in personal
+    configureTool("claude", { url: DEFAULT_MCP_URL, key: "", home, force: true, hookSource: fakeHook }); // OAuth in personal
     saveProfile("personal", { home });
 
     // Switching to personal must NOT leave work's claude bearer key in harness-keys.json
@@ -1141,6 +1184,138 @@ test("installSyncRuntime, harness-keys profile isolation, doctor mixed-auth warn
     installSyncRuntime({ home, uninstall: true });
     assert.equal(existsSync(join(home, ".jynx", "session-history-sync.mjs")), false);
     assert.equal(existsSync(join(home, ".jynx", "node-path")), false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("handleAntigravitySessionCommands archives, restores, and deletes conversations natively via ConversationService and ACKs", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-cmds-"));
+  try {
+    mkdirSync(join(home, ".jynx"), { recursive: true });
+    const convDelId = "11111111-1111-4111-8111-111111111111";
+    const convArchId = "22222222-2222-4222-8222-222222222222";
+    const regPath = join(home, ".jynx", "sessions.json");
+    writeFileSync(
+      regPath,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [`antigravity:${convDelId}`]: { tool: "antigravity", id: convDelId, name: "Stale Chat", updatedAt: 1000 },
+          [`antigravity:${convArchId}`]: { tool: "antigravity", id: convArchId, name: "Archived Chat", updatedAt: 2000 },
+        },
+      }),
+    );
+
+    const calls = [];
+    let archivedState = false;
+    let deleted = false;
+    const fakeFetch = async (url, opts) => {
+      const u = String(url);
+      const body = opts?.body ? JSON.parse(opts.body) : {};
+      calls.push({ url: u, method: opts?.method || "GET", body });
+      if (u.endsWith("/ListConversations")) {
+        const convs = [];
+        if (!deleted) {
+          convs.push({
+            id: convDelId,
+            metadata: { rootConversationId: convDelId },
+            annotations: { title: "Stale Chat", archived: false },
+            state: { updateTime: "2026-12-24T00:00:00Z" },
+          });
+        }
+        if (body.includeArchived || !archivedState) {
+          convs.push({
+            id: convArchId,
+            metadata: { rootConversationId: convArchId },
+            annotations: { title: "Archived Chat", archived: archivedState },
+            state: { updateTime: "2026-12-24T00:00:01Z" },
+          });
+        }
+        return { ok: true, status: 200, json: async () => ({ conversations: convs }) };
+      }
+      if (u.endsWith("/GetConversation")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ id: body.conversationId, annotations: { title: "Archived Chat", starred: true } }),
+        };
+      }
+      if (u.endsWith("/UpdateConversation")) {
+        archivedState = body.annotations?.archived === true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      if (u.endsWith("/DeleteConversation")) {
+        deleted = true;
+        return { ok: true, status: 200, json: async () => ({}) };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const conn = { url: "https://api.getjynx.app/mcp", key: "agt_sidecar" };
+    const env = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:54321", ANTIGRAVITY_CSRF_TOKEN: "csrf_tok" };
+
+    // 1. Archive preserves existing annotations (starred: true), removes from active sessions.json, and ACKs
+    const archRes = await handleAntigravitySessionCommands(
+      conn,
+      [{ id: "cmd_arch", action: "archive", session_name: "Archived Chat" }],
+      { home, env, fetchImpl: fakeFetch },
+    );
+    assert.deepEqual(archRes.ackedIds, ["cmd_arch"]);
+    const updateCall = calls.find((c) => c.url.endsWith("/UpdateConversation"));
+    assert.deepEqual(updateCall.body.annotations, { title: "Archived Chat", starred: true, archived: true });
+    assert.equal(archivedState, true);
+
+    // 2. Unarchive sets archived: false
+    const unarchRes = await handleAntigravitySessionCommands(
+      conn,
+      [{ id: "cmd_unarch", action: "unarchive", session_name: "Archived Chat" }],
+      { home, env, fetchImpl: fakeFetch },
+    );
+    assert.deepEqual(unarchRes.ackedIds, ["cmd_unarch"]);
+    assert.equal(archivedState, false);
+
+    // 3. Delete calls DeleteConversation, removes from sessions.json, and ACKs
+    const delRes = await handleAntigravitySessionCommands(
+      conn,
+      [{ id: "cmd_del", action: "delete", session_name: "Stale Chat" }],
+      { home, env, fetchImpl: fakeFetch },
+    );
+    assert.deepEqual(delRes.ackedIds, ["cmd_del"]);
+    assert.equal(deleted, true);
+    const afterReg = JSON.parse(readFileSync(regPath, "utf8"));
+    assert.equal(afterReg.sessions[`antigravity:${convDelId}`], undefined);
+    assert.ok(calls.some((c) => c.url.endsWith("/v1/agent/session-commands/ack") && c.body.ids.includes("cmd_del")));
+
+    // 4. Unreachable ConversationService leaves commands un-acked
+    const offlineRes = await handleAntigravitySessionCommands(
+      conn,
+      [{ id: "cmd_off", action: "delete", session_name: "Archived Chat" }],
+      { home, env: {}, fetchImpl: fakeFetch },
+    );
+    assert.deepEqual(offlineRes.ackedIds, []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("registerVoiceSession agentNamed and buildVoicePrompt attachment context prevent session split", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-lock-"));
+  try {
+    const convId = "conv-lock-1";
+    registerVoiceSession({ id: convId, name: "Fix Session Bug", agentNamed: true, home, now: 1000 });
+    registerVoiceSession({ id: convId, name: "Scratch", home, now: 2000 });
+    const reg = JSON.parse(readFileSync(join(home, ".jynx", "sessions.json"), "utf8"));
+    assert.equal(reg.sessions[`antigravity:${convId}`].name, "Fix Session Bug");
+    assert.equal(reg.sessions[`antigravity:${convId}`].agentNamed, true);
+
+    const prompt = buildVoicePrompt("[NEW_SESSION] Check these", "Fix Session Bug", null, [
+      "- /tmp/a/img1.png (image/png, 1024 bytes)",
+      "- /tmp/a/spec.pdf (application/pdf, 2048 bytes)",
+    ]);
+    assert.ok(prompt.includes('Pass `session: "Fix Session Bug"`'));
+    assert.ok(prompt.includes("/tmp/a/img1.png"));
+    assert.ok(prompt.includes("/tmp/a/spec.pdf"));
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

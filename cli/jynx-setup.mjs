@@ -220,7 +220,11 @@ export function installAntigravitySidecar({
                 PreInvocation: [{ type: "command", command: `${guardBase} AntigravityPreInvocation`, timeout: 5 }],
                 PreToolUse: [
                   {
-                    matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|run_command|update_focus|update_steps|read_file|search_web|invoke_subagent|grep_search|find_by_name|run_workflow",
+                    matcher: "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+                    hooks: [{ type: "command", command: `${guardBase} AntigravityPreTool`, timeout: 105 }],
+                  },
+                  {
+                    matcher: "run_command|update_focus|update_steps|read_file|search_web|invoke_subagent|grep_search|find_by_name|run_workflow",
                     hooks: [{ type: "command", command: `${guardBase} AntigravityPreTool`, timeout: 5 }],
                   },
                   {
@@ -682,7 +686,7 @@ export function inspectToolConfig(rawTool, home = homedir()) {
 /** Applies configuration for a single tool inside `home`. Returns a summary object. */
 export function configureTool(
   rawTool,
-  { url = DEFAULT_MCP_URL, key = "", home = homedir(), dryRun = false, uninstall = false, preserveExisting = false, hookSource } = {},
+  { url = DEFAULT_MCP_URL, key = "", home = homedir(), dryRun = false, uninstall = false, preserveExisting = false, force = false, hookSource } = {},
 ) {
   const tool = normalizeTool(rawTool);
   if (!SUPPORTED_TOOLS.includes(tool)) {
@@ -698,6 +702,16 @@ export function configureTool(
         reason: "already_configured",
         auth: existing.auth,
       };
+    }
+  }
+  // Never silently downgrade an existing bearer key to OAuth when refreshing hooks/sidecars without --key.
+  if (!uninstall && !key && !force) {
+    const existingRaw = readToolConfigRaw(tool, home);
+    if (existingRaw.configured && existingRaw.auth === "bearer" && existingRaw.key) {
+      key = existingRaw.key;
+      if (url === DEFAULT_MCP_URL && existingRaw.url) {
+        url = existingRaw.url;
+      }
     }
   }
   const mcpHeader = key ? { Authorization: `Bearer ${key}` } : null;
@@ -1447,6 +1461,7 @@ export function useProfile(rawName, { home = homedir(), dryRun = false, hookSour
       key: entryKey,
       home,
       dryRun,
+      force: true,
       hookSource,
     });
     applied.push({
@@ -1850,9 +1865,63 @@ export async function sendTestGreeting({
   }
 }
 
-function defaultMachineLabel() {
-  const host = String(hostname() || "Mac").replace(/\.local$/i, "").trim();
-  return (host || "Mac Terminal").slice(0, 40);
+const TOOL_DISPLAY_NAMES = {
+  antigravity: "Antigravity",
+  claude: "Claude Code",
+  codex: "Codex",
+  "grok-build": "Cursor",
+  windsurf: "Windsurf",
+  gemini: "Gemini CLI",
+  opencode: "OpenCode",
+  vscode: "VS Code",
+  cline: "Cline",
+  roo: "Roo Code",
+  "claude-desktop": "Claude Desktop",
+};
+
+const PAIR_HARNESS_PRIORITY = [
+  "antigravity",
+  "claude",
+  "codex",
+  "grok-build",
+  "windsurf",
+  "gemini",
+  "opencode",
+  "vscode",
+  "cline",
+  "roo",
+  "claude-desktop",
+];
+
+function defaultMachineLabel(rawHost = hostname()) {
+  const host = String(rawHost || "Mac")
+    .replace(/\.(?:local|lan|home|internal|arpa)$/i, "")
+    .trim();
+  return (host || "Mac").slice(0, 40);
+}
+
+/** Picks the real harness display name for `getjynx pair` instead of raw hostnames like `nicks-mbp.lan`. */
+export function defaultPairAgentName(tools = [], rawHost = hostname()) {
+  const normalized = (Array.isArray(tools) ? tools : [])
+    .map((t) => normalizeTool(t))
+    .filter((t) => Boolean(TOOL_DISPLAY_NAMES[t]));
+  if (normalized.length === 1) {
+    return TOOL_DISPLAY_NAMES[normalized[0]];
+  }
+  if (normalized.length > 1) {
+    const preferred = PAIR_HARNESS_PRIORITY.find((t) => normalized.includes(t)) || normalized[0];
+    return TOOL_DISPLAY_NAMES[preferred];
+  }
+  return defaultMachineLabel(rawHost);
+}
+
+function restartAntigravityVoiceSidecar() {
+  if (process.platform === "win32") return;
+  try {
+    execFileSync("pkill", ["-f", "jynx-voice-listener/listener.mjs"], { stdio: "ignore", timeout: 2000 });
+  } catch {
+    // Not running or pkill unavailable.
+  }
 }
 
 function apiOriginFromMcpUrl(url) {
@@ -2170,7 +2239,8 @@ async function main() {
   }
 
   if (opts.command === "pair") {
-    const label = opts.name || defaultMachineLabel();
+    const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();
+    const label = opts.name || defaultPairAgentName(tools);
     const pairResult = opts.pairCode
       ? await pairWithCode({ code: opts.pairCode, url: opts.url, name: label })
       : await pairWithQr({
@@ -2196,7 +2266,6 @@ async function main() {
 
     const cfgPath = writeJynxConfig({ url: pairResult.mcpUrl, key: pairResult.agentToken, dryRun: opts.dryRun });
     installSyncRuntime({ dryRun: opts.dryRun, uninstall: false });
-    const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();
     const configuredTools = [];
     for (const tool of tools) {
       const res = configureTool(tool, {
@@ -2206,6 +2275,9 @@ async function main() {
         preserveExisting: opts.preserveExisting,
       });
       configuredTools.push(res);
+    }
+    if (!opts.dryRun && tools.includes("antigravity")) {
+      restartAntigravityVoiceSidecar();
     }
     if (opts.skill) installSkill({ dryRun: opts.dryRun });
     if (opts.rules) installVoiceRules({ dryRun: opts.dryRun });
@@ -2314,6 +2386,7 @@ async function main() {
         dryRun: opts.dryRun,
         uninstall: opts.uninstall,
         preserveExisting: opts.preserveExisting,
+        force: opts.force,
       });
       if (res.action === "skipped") {
         console.log(`  skip ${res.tool}: already configured (${res.auth}, preserved)`);

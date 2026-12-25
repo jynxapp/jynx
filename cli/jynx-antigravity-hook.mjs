@@ -260,7 +260,7 @@ export function deriveSessionName(event, existingName = "") {
   }
   const existingLow = String(existingName || "").trim().toLowerCase();
   const existingIsPlaceholder =
-    !existingLow || existingLow === "antigravity" || existingLow === "antigravity chat" || existingLow === "voice chat" || existingLow === "voice";
+    !existingLow || existingLow === "antigravity" || existingLow === "antigravity chat" || existingLow === "voice chat" || existingLow === "voice" || existingLow === "scratch";
   const existingIsGenericFolder =
     folderName && existingName && existingLow === folderName.toLowerCase();
   if (!existingIsPlaceholder && existingName.length >= 2 && !existingIsGenericFolder) {
@@ -280,7 +280,7 @@ export function deriveSessionName(event, existingName = "") {
   if (existingName && existingName.length >= 2 && existingName.toLowerCase() !== "antigravity") {
     return existingName;
   }
-  if (folderName) {
+  if (folderName && folderName.toLowerCase() !== "scratch") {
     return (folderName.charAt(0).toUpperCase() + folderName.slice(1)).slice(0, 36);
   }
   return "Antigravity Chat";

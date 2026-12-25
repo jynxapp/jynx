@@ -18,9 +18,14 @@ import { test } from "node:test";
 import {
   acquireFileLock,
   atomicWriteJsonSync,
+  CLI_VERSION,
+  detectInstalledHookVersion,
   discoverHarnessCapabilities,
+  discoverLiveAntigravityModels,
   encryptBoundedForPhone,
   opaqueProjectId,
+  parseAntigravityModelAndEffort,
+  readCliVersion,
   readCursorFile,
   readJsonlTailIncremental,
   redactAndWithholdSensitive,
@@ -386,8 +391,36 @@ test("all harness adapters extract conversational turns, strip tools/thinking, e
     writeFileSync(
       join(agDir, "transcript.jsonl"),
       [
-        JSON.stringify({ id: "ag1", role: "user", text: "Deploy check", timestamp: now - 3000 }),
-        JSON.stringify({ id: "ag2", role: "model", parts: [{ thought: true, text: "thinking" }, { text: "Ready to deploy." }], timestamp: now - 2000 }),
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: new Date(now - 3000).toISOString(),
+          content: "<USER_REQUEST>\nDeploy check\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-neon-medium",
+          created_at: new Date(now - 2500).toISOString(),
+          thinking: "internal reasoning only",
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: "MODEL",
+          type: "GENERIC",
+          created_at: new Date(now - 2200).toISOString(),
+          content: "raw tool output should be ignored",
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          model: "gemini-4-neon-medium",
+          created_at: new Date(now - 2000).toISOString(),
+          content: "Ready to deploy.",
+        }),
       ].join("\n") + "\n",
     );
 
@@ -714,6 +747,384 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
     for (const s of ["sk_open_123456", "camel_priv_123456", "MIIEowIBAAKCAQEA123456", "glpat-abcdef", "dop_v1_0123", "abcDEF1234567890"]) {
       assert.ok(!scrubbed.includes(s), `must redact ${s}`);
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
+  try {
+    assert.equal(CLI_VERSION, "1.9.2");
+    assert.equal(readCliVersion(), "1.9.2");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "1.9.2");
+
+    const customPkg = join(tmp, "package.json");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.0.1" }));
+    assert.equal(readCliVersion(customPkg), "2.0.1");
+
+    // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
+    assert.equal(detectInstalledHookVersion(tmp), null);
+    const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
+    assert.equal(capsNoHook.cli_version, "1.9.2");
+    assert.equal("hook_version" in capsNoHook, false);
+
+    // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    const hookFile = join(tmp, ".jynx", "hook.mjs");
+    writeFileSync(hookFile, '// header\nexport const HOOK_VERSION = "0.6.0";\n');
+    assert.equal(detectInstalledHookVersion(tmp), "0.6.0");
+
+    const symHookHome = join(tmp, "sym-home");
+    mkdirSync(join(symHookHome, ".jynx"), { recursive: true });
+    symlinkSync(hookFile, join(symHookHome, ".jynx", "hook.mjs"));
+    assert.equal(detectInstalledHookVersion(symHookHome), null);
+
+    // syncHarnessHistory uploads cli_version + hook_version and re-uploads when hook_version changes
+    writeHarnessKey(tmp, "claude", { url: "https://api.getjynx.app/mcp", key: "agt_ver" });
+    const capUploads = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/capabilities")) {
+        capUploads.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    };
+
+    const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
+    assert.equal(res1.capabilitiesUpdated, true);
+    assert.equal(capUploads.length, 1);
+    assert.equal(capUploads[0].cli_version, "1.9.2");
+    assert.equal(capUploads[0].hook_version, "0.6.0");
+
+    // Unchanged versions skip PUT
+    const res2 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
+    assert.equal(res2.capabilitiesUpdated, false);
+    assert.equal(capUploads.length, 1);
+
+    // Bumping ~/.jynx/hook.mjs invalidates stableManifestHash and re-uploads automatically
+    writeFileSync(hookFile, 'export const HOOK_VERSION = "0.7.0";\n');
+    const res3 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
+    assert.equal(res3.capabilitiesUpdated, true);
+    assert.equal(capUploads.length, 2);
+    assert.equal(capUploads[1].hook_version, "0.7.0");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("discoverHarnessCapabilities discovers per-model efforts, descriptions, providers, and live Antigravity quotas across all harnesses", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-models-effort-"));
+  const now = Date.now();
+  try {
+    // 1. Antigravity: without LS env vars, discovers real transcript models with effort options + parses model/effort meta
+    const agConv1 = join(tmp, ".gemini", "antigravity", "brain", "conv-1", ".system_generated", "logs");
+    const agConv2 = join(tmp, ".gemini", "antigravity", "brain", "conv-2", ".system_generated", "logs");
+    mkdirSync(agConv1, { recursive: true });
+    mkdirSync(agConv2, { recursive: true });
+    mkdirSync(join(tmp, ".gemini", "config"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { jynx: { serverUrl: "https://api.getjynx.app/mcp", headers: { Authorization: "Bearer agt_ag" } } } }),
+    );
+    writeFileSync(
+      join(agConv1, "transcript.jsonl"),
+      [
+        JSON.stringify({ id: "1", role: "user", text: "Hello", timestamp: now - 4000 }),
+        JSON.stringify({ id: "2", role: "model", model: "gemini-4-neon-high", text: "Hi", timestamp: now - 3000 }),
+        JSON.stringify({ id: "3", role: "model", model: "claude-sonnet-4-6", text: "Done", timestamp: now - 2000 }),
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(agConv2, "transcript.jsonl"),
+      [
+        JSON.stringify({ id: "4", role: "model", model: "gemini-4-hydrogen-tiered-medium", text: "Fast", timestamp: now - 5000 }),
+        JSON.stringify({ id: "5", role: "model", model: "orchestrator", text: "Planned", timestamp: now - 4500 }),
+      ].join("\n") + "\n",
+    );
+    const oldTime = new Date(now - 60_000);
+    utimesSync(join(agConv2, "transcript.jsonl"), oldTime, oldTime);
+
+    assert.deepEqual(parseAntigravityModelAndEffort("gemini-4-neon-high"), {
+      id: "gemini-4-neon",
+      observedEffort: "High",
+      provider: "gemini",
+      efforts: ["Low", "Medium", "High", "XHigh"],
+    });
+    assert.deepEqual(parseAntigravityModelAndEffort("orchestrator"), {
+      id: "orchestrator",
+      observedEffort: null,
+      provider: "gemini",
+      efforts: null,
+    });
+
+    const agCapsOffline = discoverHarnessCapabilities("antigravity", { home: tmp });
+    const neonOffline = agCapsOffline.models.find((m) => m.id === "gemini-4-neon");
+    const claudeAgOffline = agCapsOffline.models.find((m) => m.id === "claude-sonnet-4-6");
+    const hydroOffline = agCapsOffline.models.find((m) => m.id === "gemini-4-hydrogen-tiered");
+    const orchOffline = agCapsOffline.models.find((m) => m.id === "orchestrator");
+
+    assert.equal(neonOffline?.label, "Gemini 4 Neon");
+    assert.equal(neonOffline?.provider, "gemini");
+    assert.deepEqual(neonOffline?.efforts, ["Low", "Medium", "High", "XHigh"]);
+    assert.equal(neonOffline?.default_effort, "High");
+    assert.equal(neonOffline?.effort_controllable, true);
+    assert.ok(neonOffline?.description);
+
+    assert.equal(claudeAgOffline?.provider, "claude");
+    assert.deepEqual(claudeAgOffline?.efforts, ["Low", "Medium", "High"]);
+    assert.equal(claudeAgOffline?.effort_controllable, true);
+
+    assert.equal(hydroOffline?.default_effort, "Medium");
+    assert.equal(orchOffline?.efforts, undefined);
+    assert.equal(orchOffline?.effort_controllable, false);
+
+    // 1b. Antigravity with live LS env vars fetches GetUserStatus + falls back to GetCommandModelConfigs and populates quota_remaining
+    const livePayloads = [];
+    const agSyncRes = await syncHarnessHistory({
+      harness: "antigravity",
+      home: tmp,
+      env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:49999", ANTIGRAVITY_CSRF_TOKEN: "csrf_tok" },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.endsWith("/GetUserStatus")) {
+          assert.equal(init.headers["x-antigravity-csrf-token"], "csrf_tok");
+          return { ok: false, status: 404 };
+        }
+        if (u.endsWith("/GetCommandModelConfigs")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              clientModelConfigs: [
+                {
+                  label: "Gemini 4 Neon",
+                  modelOrAlias: { model: "gemini-4-neon" },
+                  quotaInfo: { remainingFraction: 0.92 },
+                  isDefault: true,
+                },
+                {
+                  label: "Claude Opus 4.6",
+                  modelOrAlias: { model: "claude-opus-4-6" },
+                  quotaInfo: { remainingFraction: 0.65 },
+                },
+                {
+                  label: "Orchestrator",
+                  modelOrAlias: { model: "orchestrator" },
+                  quotaInfo: { remainingFraction: 1 },
+                },
+              ],
+            }),
+          };
+        }
+        if (u.endsWith("/v1/agent/capabilities")) {
+          livePayloads.push(JSON.parse(init.body));
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    assert.equal(agSyncRes.capabilitiesUpdated, true);
+    assert.equal(livePayloads.length, 1);
+    const liveNeon = livePayloads[0].models.find((m) => m.id === "gemini-4-neon");
+    const liveOpus = livePayloads[0].models.find((m) => m.id === "claude-opus-4-6");
+    const liveOrch = livePayloads[0].models.find((m) => m.id === "orchestrator");
+    assert.equal(liveNeon?.quota_remaining, "92%");
+    assert.equal(liveNeon?.is_default, true);
+    assert.deepEqual(liveNeon?.efforts, ["Low", "Medium", "High", "XHigh"]);
+    assert.equal(liveOpus?.quota_remaining, "65%");
+    assert.equal(liveOpus?.provider, "claude");
+    assert.deepEqual(liveOpus?.efforts, ["Low", "Medium", "High"]);
+    assert.equal(liveOrch?.quota_remaining, "100%");
+    assert.equal(liveOrch?.efforts, undefined);
+
+    // 2. Claude Code: settings.json model + effortLevel + recent transcript models (ignoring <synthetic>)
+    const claudeProj = join(tmp, ".claude", "projects", "p1");
+    mkdirSync(claudeProj, { recursive: true });
+    writeFileSync(
+      join(tmp, ".claude", "settings.json"),
+      JSON.stringify({ model: "claude-opus-4-6", effortLevel: "max" }),
+    );
+    writeFileSync(
+      join(claudeProj, "c1.jsonl"),
+      [
+        JSON.stringify({ type: "assistant", message: { role: "assistant", model: "<synthetic>", content: [{ type: "text", text: "ignore" }] } }),
+        JSON.stringify({ type: "assistant", message: { role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text: "hi" }] } }),
+        JSON.stringify({ type: "assistant", message: { role: "assistant", model: "claude-opus-5-6", content: [{ type: "text", text: "yo" }] } }),
+      ].join("\n") + "\n",
+    );
+    const claudeCaps = discoverHarnessCapabilities("claude", { home: tmp });
+    const opusCore = claudeCaps.models.find((m) => m.id === "opus");
+    const customOpus = claudeCaps.models.find((m) => m.id === "claude-opus-4-6");
+    const newerOpus = claudeCaps.models.find((m) => m.id === "claude-opus-5-6");
+    assert.equal(opusCore?.provider, "claude");
+    assert.deepEqual(opusCore?.efforts, ["Low", "Medium", "High", "Max"]);
+    assert.equal(opusCore?.default_effort, "Max");
+    assert.equal(opusCore?.effort_controllable, true);
+    assert.ok(opusCore?.description);
+    assert.equal(customOpus?.is_default, true);
+    assert.equal(customOpus?.label, "Claude Opus 4.6");
+    assert.equal(newerOpus?.label, "Claude Opus 5.6");
+    assert.equal(claudeCaps.models.some((m) => m.id === "<synthetic>"), false);
+
+    // 3. Codex: config.toml model + model_reasoning_effort + recent rollout models
+    const codexDir = join(tmp, ".codex", "sessions", "2026", "12", "24");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(tmp, ".codex", "config.toml"),
+      'model = "gpt-5.4"\nmodel_reasoning_effort = "xhigh"\n',
+    );
+    writeFileSync(
+      join(codexDir, "rollout-r1.jsonl"),
+      JSON.stringify({ type: "session_meta", payload: { id: "r1", model: "gpt-5.3-codex", effort: "high" } }) + "\n",
+    );
+    const codexCaps = discoverHarnessCapabilities("codex", { home: tmp });
+    const gpt54 = codexCaps.models.find((m) => m.id === "gpt-5.4");
+    const gpt53 = codexCaps.models.find((m) => m.id === "gpt-5.3-codex");
+    assert.equal(gpt54?.is_default, true);
+    assert.equal(gpt54?.provider, "openai");
+    assert.deepEqual(gpt54?.efforts, ["Low", "Medium", "High", "XHigh"]);
+    assert.equal(gpt54?.default_effort, "XHigh");
+    assert.equal(gpt54?.effort_controllable, true);
+    assert.equal(gpt53?.provider, "openai");
+
+    // 4. Gemini CLI, Grok Build, OpenCode, VS Code, Cline, Roo, Windsurf
+    const gemChats = join(tmp, ".gemini", "tmp", "proj", "chats");
+    mkdirSync(gemChats, { recursive: true });
+    writeFileSync(join(tmp, ".gemini", "settings.json"), JSON.stringify({ model: "gemini-2.5-pro" }));
+    writeFileSync(
+      join(gemChats, "session-g1.json"),
+      JSON.stringify({ sessionId: "g1", messages: [{ type: "gemini", model: "gemini-2.5-flash", content: "ok" }] }),
+    );
+    const gemCaps = discoverHarnessCapabilities("gemini", { home: tmp });
+    assert.equal(gemCaps.models[0]?.id, "gemini-2.5-pro");
+    assert.equal(gemCaps.models[0]?.provider, "gemini");
+    assert.deepEqual(gemCaps.models[0]?.efforts, ["Low", "Medium", "High", "XHigh"]);
+    assert.ok(gemCaps.models.some((m) => m.id === "gemini-2.5-flash"));
+
+    const cursorTx = join(tmp, ".cursor", "projects", "demo", "agent-transcripts");
+    mkdirSync(cursorTx, { recursive: true });
+    writeFileSync(join(tmp, ".cursor", "cli-config.json"), JSON.stringify({ model: "grok-code-fast-1" }));
+    writeFileSync(join(cursorTx, "t1.jsonl"), JSON.stringify({ role: "assistant", model: "claude-sonnet-4-6", text: "ok" }) + "\n");
+    const grokCaps = discoverHarnessCapabilities("grok-build", { home: tmp });
+    assert.equal(grokCaps.models.find((m) => m.id === "grok-code-fast-1")?.provider, "xai");
+    assert.equal(grokCaps.models.find((m) => m.id === "claude-sonnet-4-6")?.provider, "claude");
+
+    mkdirSync(join(tmp, ".config", "opencode"), { recursive: true });
+    const ocMsgDir = join(tmp, ".local", "share", "opencode", "storage", "message", "s1");
+    mkdirSync(ocMsgDir, { recursive: true });
+    writeFileSync(join(tmp, ".config", "opencode", "opencode.json"), JSON.stringify({ model: "anthropic/claude-sonnet-4-5" }));
+    writeFileSync(join(ocMsgDir, "m1.json"), JSON.stringify({ id: "m1", role: "assistant", modelID: "gpt-5", providerID: "openai", text: "ok" }));
+    const ocCaps = discoverHarnessCapabilities("opencode", { home: tmp });
+    assert.equal(ocCaps.models.find((m) => m.id === "anthropic/claude-sonnet-4-5")?.provider, "claude");
+    assert.equal(ocCaps.models.find((m) => m.id === "gpt-5")?.provider, "openai");
+    assert.deepEqual(ocCaps.models.find((m) => m.id === "gpt-5")?.efforts, ["Low", "Medium", "High", "XHigh"]);
+
+    const codeUser =
+      process.platform === "darwin"
+        ? join(tmp, "Library", "Application Support", "Code", "User")
+        : process.platform === "win32"
+          ? join(tmp, "AppData", "Roaming", "Code", "User")
+          : join(tmp, ".config", "Code", "User");
+    const vscChatDir = join(codeUser, "workspaceStorage", "ws1", "chatSessions");
+    mkdirSync(vscChatDir, { recursive: true });
+    writeFileSync(join(vscChatDir, "v1.json"), JSON.stringify({ sessionId: "v1", requests: [{ modelId: "copilot/gpt-5" }] }));
+    const vscCaps = discoverHarnessCapabilities("vscode", { home: tmp });
+    assert.equal(vscCaps.models[0]?.id, "copilot/gpt-5");
+    assert.equal(vscCaps.models[0]?.provider, "openai");
+    assert.equal(vscCaps.models[0]?.controllable, false);
+
+    const clineState = join(codeUser, "globalStorage", "saoudrizwan.claude-dev", "state");
+    mkdirSync(clineState, { recursive: true });
+    writeFileSync(join(clineState, "globalState.json"), JSON.stringify({ actModeApiModelId: "claude-sonnet-4-6", reasoningEffort: "high" }));
+    const clineCaps = discoverHarnessCapabilities("cline", { home: tmp });
+    assert.equal(clineCaps.models[0]?.id, "claude-sonnet-4-6");
+    assert.equal(clineCaps.models[0]?.provider, "claude");
+    assert.equal(clineCaps.models[0]?.default_effort, "High");
+
+    const rooState = join(codeUser, "globalStorage", "rooveterinaryinc.roo-cline", "state");
+    mkdirSync(rooState, { recursive: true });
+    writeFileSync(join(rooState, "globalState.json"), JSON.stringify({ apiModelId: "o3", apiProvider: "openai", reasoningEffort: "medium" }));
+    const rooCaps = discoverHarnessCapabilities("roo", { home: tmp });
+    assert.equal(rooCaps.models[0]?.id, "o3");
+    assert.equal(rooCaps.models[0]?.provider, "openai");
+    assert.equal(rooCaps.models[0]?.default_effort, "Medium");
+
+    const wsDir = join(tmp, ".codeium", "windsurf", "cascade");
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(join(wsDir, "w1.json"), JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", text: "hi" }] }));
+    const wsCaps = discoverHarnessCapabilities("windsurf", { home: tmp });
+    assert.equal(wsCaps.models[0]?.id, "claude-sonnet-4-6");
+    assert.equal(wsCaps.models[0]?.provider, "claude");
+
+    // Verify discoverLiveAntigravityModels rejects invalid LS addresses safely
+    assert.equal(await discoverLiveAntigravityModels({ env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:80/bad", ANTIGRAVITY_CSRF_TOKEN: "t" } }), null);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("syncHarnessHistory resolves multiple registered session titles using a single registry snapshot", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sync-reg-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".jynx", "harness-keys.json"),
+      JSON.stringify({
+        version: 1,
+        harnesses: {
+          claude: { url: "https://api.getjynx.app/mcp", key: "ac_agent_0123456789abcdef_secret" },
+        },
+      }),
+    );
+    writeFileSync(
+      join(tmp, ".jynx", "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "claude:s-one": { tool: "claude", id: "s-one", name: "First Canonical", updatedAt: Date.now() },
+          "claude:s-two": { tool: "claude", id: "s-two", name: "Second Canonical", updatedAt: Date.now() },
+        },
+      }),
+    );
+
+    const projDir = join(tmp, ".claude", "projects", "demo");
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(
+      join(projDir, "s-one.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "u1",
+        sessionId: "s-one",
+        timestamp: new Date().toISOString(),
+        message: { role: "user", content: [{ type: "text", text: "One" }] },
+      }) + "\n",
+    );
+    writeFileSync(
+      join(projDir, "s-two.jsonl"),
+      JSON.stringify({
+        type: "user",
+        uuid: "u2",
+        sessionId: "s-two",
+        timestamp: new Date().toISOString(),
+        message: { role: "user", content: [{ type: "text", text: "Two" }] },
+      }) + "\n",
+    );
+
+    const uploadedSessions = [];
+    const fetchMock = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/sessions/history")) {
+        uploadedSessions.push(JSON.parse(init.body).session);
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const res = await syncHarnessHistory({
+      harness: "claude",
+      home: tmp,
+      fetchImpl: fetchMock,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.turnsUploaded, 2);
+    assert.deepEqual(uploadedSessions.sort(), ["First Canonical", "Second Canonical"]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

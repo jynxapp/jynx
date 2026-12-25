@@ -15,13 +15,16 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+
+/** Semantic version of the Jynx hook script, read by local capability reporters. */
+export const HOOK_VERSION = "0.6.1";
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -187,26 +190,29 @@ export function evaluateWatchdog(
   let alert = null;
 
   const sameCount = recent.filter((entry) => entry.sig === sig).length;
+  const resolveSessionLabel = () => (typeof session === "function" ? session() : session);
   if (sameCount >= loopThreshold && now - lastLoopAlertAt >= loopCooldownMs) {
     lastLoopAlertAt = now;
+    const sessionLabel = resolveSessionLabel();
     const action = friendlyActionLabel(toolName, input);
     alert = {
       kind: "retry_loop",
       level: "urgent",
       count: sameCount,
       signature: sig,
-      spoken: `Heads up, ${session} repeated ${action} ${sameCount} times in a row. Say Jynx stop ${session} if it looks stuck.`.slice(0, 600),
-      text: `Watchdog: ${session} repeated "${sig}" ${sameCount} times in the last ${Math.round(loopWindowMs / 60_000)} minutes.`,
+      spoken: `Heads up, ${sessionLabel} repeated ${action} ${sameCount} times in a row. Say Jynx stop ${sessionLabel} if it looks stuck.`.slice(0, 600),
+      text: `Watchdog: ${sessionLabel} repeated "${sig}" ${sameCount} times in the last ${Math.round(loopWindowMs / 60_000)} minutes.`,
     };
   } else if (turnCalls >= turnCallThreshold && now - lastBurnAlertAt >= burnCooldownMs) {
     lastBurnAlertAt = now;
+    const sessionLabel = resolveSessionLabel();
     alert = {
       kind: "high_burn",
       level: "tell",
       count: turnCalls,
       signature: sig,
-      spoken: `Quick budget check: ${session} has made ${turnCalls} tool calls this turn. Say Jynx stop ${session} if you want to pause it.`.slice(0, 600),
-      text: `Watchdog: ${session} has executed ${turnCalls} tool calls in the current turn without a check-in.`,
+      spoken: `Quick budget check: ${sessionLabel} has made ${turnCalls} tool calls this turn. Say Jynx stop ${sessionLabel} if you want to pause it.`.slice(0, 600),
+      text: `Watchdog: ${sessionLabel} has executed ${turnCalls} tool calls in the current turn without a check-in.`,
     };
   }
 
@@ -216,9 +222,92 @@ export function evaluateWatchdog(
   };
 }
 
-/** The session's name as you hear it: the title you gave it, or its project's folder. */
+const HOOK_PLACEHOLDER_SESSIONS = new Set([
+  "",
+  "voice",
+  "voice chat",
+  "antigravity",
+  "antigravity chat",
+  "session",
+  "scratch",
+  "your project",
+]);
+
+function isPlaceholderSessionLabel(name) {
+  return HOOK_PLACEHOLDER_SESSIONS.has(String(name || "").trim().toLowerCase());
+}
+
+function isBrainScratchCwd(cwd) {
+  const normalized = String(cwd || "").replace(/\\/g, "/").toLowerCase();
+  return normalized.includes("/.gemini/antigravity/brain/") || normalized.endsWith("/scratch");
+}
+
+/** Extracts an explicit Jynx session directive from an agent prompt (`Pass \`session: "Title"\``). */
+export function extractDirectiveSessionName(prompt) {
+  const text = String(prompt ?? "");
+  if (!text) return "";
+  const match =
+    /pass\s+`?session\s*[:=]\s*["']([^"'\n]{2,40})["']`?/i.exec(text) ||
+    /`session\s*:\s*["']([^"'\n]{2,40})["']`/i.exec(text);
+  if (!match) return "";
+  const clean = match[1].trim().slice(0, 40);
+  return isPlaceholderSessionLabel(clean) ? "" : clean;
+}
+
+function readRegisteredSessionEntry(sessionId, harness = "") {
+  const id = String(sessionId || "").trim();
+  if (!id) return null;
+  try {
+    const regPath = join(stateDir(), "sessions.json");
+    if (!existsSync(regPath) || lstatSync(regPath).isSymbolicLink()) return null;
+    const doc = JSON.parse(readFileSync(regPath, "utf8"));
+    const sessions = doc?.sessions;
+    if (!sessions || typeof sessions !== "object") return null;
+    const safeTool = String(harness || "").trim();
+    const candidates = [
+      ...(safeTool ? [`${safeTool}:${id}`] : []),
+      `antigravity:${id}`,
+      `claude:${id}`,
+      `codex:${id}`,
+      `gemini:${id}`,
+      `opencode:${id}`,
+      `grok-build:${id}`,
+    ];
+    for (const key of candidates) {
+      const entry = sessions[key];
+      if (entry && typeof entry === "object" && entry.name) return entry;
+    }
+    return Object.values(sessions).find((entry) => entry && String(entry.id || "") === id && entry.name) || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The session's name as you hear it: the title you gave it, registered canonical name, or its project's folder. */
 export function sessionName(event) {
-  const name = String(event.session_title || projectName(event.cwd)).trim().slice(0, 40);
+  const explicitTitle = String(event?.session_title || "").trim().slice(0, 40);
+  if (explicitTitle) {
+    return explicitTitle.charAt(0).toUpperCase() + explicitTitle.slice(1);
+  }
+  const sessionId = String(event?.session_id || "").trim();
+  const reg = sessionId ? readRegisteredSessionEntry(sessionId, event?.harness) : null;
+  if (reg?.name) {
+    const regName = String(reg.name).trim().slice(0, 40);
+    if (reg.agentNamed && !isPlaceholderSessionLabel(regName)) {
+      return regName;
+    }
+    if (!isPlaceholderSessionLabel(regName) && (!event?.cwd || isBrainScratchCwd(event.cwd))) {
+      return regName;
+    }
+  }
+  const directiveName = extractDirectiveSessionName(event?.prompt);
+  if (directiveName) {
+    return directiveName;
+  }
+  if (reg?.name && !isPlaceholderSessionLabel(reg.name)) {
+    return String(reg.name).trim().slice(0, 40);
+  }
+  const name = String(projectName(event?.cwd)).trim().slice(0, 40);
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
@@ -618,8 +707,16 @@ function atKeyboard() {
 
 /** What a session shows as its status: the opening words of what it was asked. */
 export function workingOn(prompt) {
-  const words = plainText(String(prompt ?? "").replace(/```[\s\S]*?```/g, " ")).split(" ").filter(Boolean);
+  const cleaned = plainText(String(prompt ?? "").replace(/```[\s\S]*?```/g, " ")).trim();
+  const words = cleaned.split(" ").filter(Boolean);
   if (words.length === 0) return "Working";
+  const low = cleaned.toLowerCase().replace(/[.!?,]+$/g, "").trim();
+  if (
+    /^(?:yes|yeah|yep|yup|ok|okay|sure|k|kk|go|go ahead|do it|do it all|continue|proceed|please|sounds good|lgtm|approved?|no|nope|nah|thanks|thank you|ty|thx|great|cool|nice|awesome|perfect|done|next)$/.test(low) ||
+    (words.length === 1 && low.length <= 10)
+  ) {
+    return "Thinking";
+  }
   let line = words.slice(0, 9).join(" ");
   if (line.length > 64) line = line.slice(0, 64).replace(/\s+\S*$/, "");
   return `Working on: ${line}${words.length > 9 || line.length < words.slice(0, 9).join(" ").length ? "\u2026" : ""}`.slice(0, 80);
@@ -698,7 +795,51 @@ export function encryptBoundedForPhone(
   return encryptForPhone("", recipientPublicKeyBase64);
 }
 
-function config() {
+function loadAntigravityHarnessConfig(home = homedir()) {
+  const mcpPath = join(home, ".gemini", "config", "mcp_config.json");
+  try {
+    if (existsSync(mcpPath) && !lstatSync(mcpPath).isSymbolicLink()) {
+      const doc = JSON.parse(readFileSync(mcpPath, "utf8"));
+      const srv = doc?.mcpServers?.jynx;
+      const url = srv?.serverUrl || srv?.url;
+      const auth = srv?.headers?.Authorization || srv?.headers?.authorization || "";
+      const m = /^bearer\s+(.+)$/i.exec(String(auth).trim());
+      if (url && m) return { url: String(url).trim(), key: m[1].trim() };
+    }
+  } catch {
+    // Non-fatal: check harness-keys.json next.
+  }
+  const hkPath = join(home, ".jynx", "harness-keys.json");
+  try {
+    if (existsSync(hkPath) && !lstatSync(hkPath).isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(hkPath, "utf8"));
+      const entry = parsed?.harnesses?.antigravity || parsed?.keys?.antigravity || parsed?.antigravity;
+      if (entry?.url && entry?.key) {
+        return { url: String(entry.url).trim(), key: String(entry.key).trim() };
+      }
+    }
+  } catch {
+    // Non-fatal: fall back to ~/.jynx/config.json.
+  }
+  return null;
+}
+
+function config(harness = "") {
+  if (!process.env.JYNX_CONFIG && harness === "antigravity") {
+    const ag = loadAntigravityHarnessConfig();
+    if (ag) {
+      let e2eePublicKey = null;
+      try {
+        const base = JSON.parse(readFileSync(join(homedir(), ".jynx", "config.json"), "utf8"));
+        if (typeof base?.e2eePublicKey === "string" && base.e2eePublicKey.trim()) {
+          e2eePublicKey = base.e2eePublicKey.trim();
+        }
+      } catch {
+        // No shared config or E2EE key.
+      }
+      return { url: ag.url, key: ag.key, e2eePublicKey };
+    }
+  }
   const path = process.env.JYNX_CONFIG ?? join(homedir(), ".jynx", "config.json");
   const { url, key, e2eePublicKey } = JSON.parse(readFileSync(path, "utf8"));
   if (!url || !key) throw new Error("config needs url and key");
@@ -945,12 +1086,14 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
     const controller = {
       hello: null,
       isLive: () => phoneLive,
+      isConnected: () => phoneConnected || phoneLive,
       isClosed: () => closed,
       takeAnswer: (id) => answers.get(id) ?? null,
-      waitForAnswer: (id, deadlineMs) => {
+      waitForAnswer: (id, deadlineMs, { acceptConnected = false } = {}) => {
         const existing = answers.get(id);
         if (existing) return Promise.resolve({ kind: "answer", message: existing });
-        if (!phoneLive) return Promise.resolve({ kind: "offline" });
+        const reachable = acceptConnected ? (phoneLive || phoneConnected) : phoneLive;
+        if (!reachable) return Promise.resolve({ kind: "offline" });
         if (closed) return Promise.resolve({ kind: "closed" });
         const remaining = deadlineMs - Date.now();
         if (remaining <= 0) return Promise.resolve({ kind: "timeout" });
@@ -958,7 +1101,10 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
           const onEvent = (evt) => {
             if (evt.type === "answer" && evt.message?.id === id) {
               finish({ kind: "answer", message: evt.message });
-            } else if (evt.type === "presence" && evt.phone_live === false) {
+            } else if (
+              evt.type === "presence" &&
+              (acceptConnected ? (evt.phone_live === false && evt.phone_connected === false) : evt.phone_live === false)
+            ) {
               finish({ kind: "offline" });
             } else if (evt.type === "pending" && Array.isArray(evt.questions) && !evt.questions.some((q) => q?.id === id)) {
               finish({ kind: "removed" });
@@ -1045,7 +1191,7 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
   });
 }
 
-function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes }) {
+function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes, onSessionClosed }) {
   if (typeof globalThis.WebSocket !== "function") {
     return Promise.resolve({ supported: false, sawHello: false, code: 0 });
   }
@@ -1139,6 +1285,16 @@ function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes }) {
         phoneConnected = frame.phone_connected === true;
         lastCacheRefresh = Date.now();
         writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+        if (Array.isArray(frame.session_commands) && frame.session_commands.some((c) => c?.action === "delete" || c?.action === "archive")) {
+          try {
+            socket.close(1000, "session_closed");
+          } catch {
+            // Ignore.
+          }
+          finish(1000);
+          onSessionClosed?.();
+          return;
+        }
         if (Array.isArray(frame.notes) && frame.notes.length > 0) {
           try {
             socket.close(1000, "notes");
@@ -1153,6 +1309,16 @@ function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes }) {
         phoneConnected = frame.phone_connected === true;
         lastCacheRefresh = Date.now();
         writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+      } else if (frame.type === "session_commands") {
+        if (Array.isArray(frame.commands) && frame.commands.some((c) => c?.action === "delete" || c?.action === "archive")) {
+          try {
+            socket.close(1000, "session_closed");
+          } catch {
+            // Ignore.
+          }
+          finish(1000);
+          onSessionClosed?.();
+        }
       } else if (frame.type === "notes") {
         if (Array.isArray(frame.notes) && frame.notes.length > 0) {
           try {
@@ -1454,6 +1620,8 @@ export function evaluateSmartStatusUpdate(prevState, candidate, now = Date.now()
   // Deduplicate identical labels unless we need a 90s heartbeat.
   if (sameText && !stepChanged) {
     if (elapsed < 90_000) return { send: false, nextState: prev };
+  } else if (candidate.phase === "explicit") {
+    // Explicit harness status updates (update_focus, update_steps, TodoWrite, TaskUpdate) always mirror immediately.
   } else if (candidate.priority === "high") {
     const minInterval = phaseChanged || stepChanged ? 3_000 : 6_000;
     if (elapsed < minInterval) return { send: false, nextState: prev };
@@ -1674,13 +1842,13 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
  * for stuck retry loops / high-burn turns and pushes a throttled live status
  * update every 25s so Jynx knows what this session is doing mid-turn.
  */
-async function guard(event) {
+async function guard(event, getSession = () => sessionName(event)) {
   if (isInteractiveQuestionTool(event.tool_name)) return;
   const sessionId = String(event.session_id ?? "");
   if (!sessionId) return;
   let cfg = null;
   try {
-    cfg = config();
+    cfg = config(event.harness);
   } catch {
     return;
   }
@@ -1720,10 +1888,9 @@ async function guard(event) {
   } catch {
     // Not asked yet.
   }
-  const session = sessionName(event);
   if (stopped === null) {
     try {
-      const pres = await call("presence", { session }, 2_500, sessionId, cfg);
+      const pres = await call("presence", { session: getSession() }, 2_500, sessionId, cfg);
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
       phoneConnected = pres.phone_connected === true || phoneLive;
@@ -1758,13 +1925,13 @@ async function guard(event) {
     const { nextState, alert } = evaluateWatchdog(watchdog, {
       toolName: event.tool_name,
       input: event.tool_input,
-      session,
+      session: getSession,
     });
     let nextStatusState = statusState;
     if (alert && phoneLive && !atKeyboard()) {
       await call(
         "tell",
-        { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session },
+        { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session: getSession() },
         4_000,
         sessionId,
         cfg,
@@ -1776,7 +1943,7 @@ async function guard(event) {
       if (decision.send && decision.payload) {
         const statusArgs = {
           doing: decision.payload.doing,
-          session,
+          session: getSession(),
           ...(typeof decision.payload.progress === "number" ? { progress: decision.payload.progress } : {}),
           ...(decision.payload.step ? { step: decision.payload.step } : {}),
         };
@@ -1793,19 +1960,351 @@ async function guard(event) {
         ...(event.artifactDirectoryPath ? [event.artifactDirectoryPath] : []),
       ].filter(Boolean);
       if (targetPath && allowedRoots.length > 0 && allowedRoots.every((root) => isOutsideWorkspace(targetPath, root))) {
-        writeOut(
-          1,
-          JSON.stringify({
-            decision: "force_ask",
-            reason: `Jynx Workspace Boundary Guard: ${basename(targetPath)} is outside the active workspace.`,
-          }),
-        );
+        await handleAntigravityWorkspaceWriteGuard(event, {
+          targetPath,
+          cfg,
+          session: getSession(),
+          sessionId,
+          phoneLive,
+          phoneConnected,
+        });
       }
     }
     return;
   }
   saveGuardState(watchdog);
   writeOut(1, JSON.stringify(formatPreToolDeny(event.harness)));
+}
+
+/** Resolves the git repo root (or parent folder) used for "Always allow" out-of-workspace write grants. */
+export function resolveWorkspaceWriteScope(targetPath) {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw) return "";
+  const expanded = raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+  const resolved = resolve(expanded);
+  let probeDir = dirname(resolved);
+  while (probeDir && probeDir !== dirname(probeDir) && !existsSync(probeDir)) {
+    probeDir = dirname(probeDir);
+  }
+  if (probeDir && existsSync(probeDir)) {
+    try {
+      const top = execFileSync("git", ["-C", probeDir, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        timeout: 400,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (top) {
+        try {
+          return realpathSync(top);
+        } catch {
+          return resolve(top);
+        }
+      }
+    } catch {
+      // Not a git repository: scope to the target file's parent directory.
+    }
+    try {
+      return realpathSync(probeDir);
+    } catch {
+      return resolve(probeDir);
+    }
+  }
+  return dirname(resolved);
+}
+
+/** Allowlist rule key for an out-of-workspace write path, or null for sensitive paths. */
+export function workspaceWriteRuleFor(targetPath) {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw || SENSITIVE_PATH.test(raw)) return null;
+  const scope = resolveWorkspaceWriteScope(raw);
+  return scope ? `EditPath:${scope}` : null;
+}
+
+/** True when an out-of-workspace write path was already granted for this conversation or globally. */
+export function isWorkspaceWriteAllowed(targetPath, sessionId = "") {
+  const raw = String(targetPath ?? "").trim();
+  if (!raw || SENSITIVE_PATH.test(raw)) return false;
+  const rules = [...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()];
+  for (const rule of rules) {
+    if (typeof rule !== "string" || !rule.startsWith("EditPath:")) continue;
+    const allowedRoot = rule.slice("EditPath:".length).trim();
+    if (!allowedRoot) continue;
+    if (!isOutsideWorkspace(raw, allowedRoot)) return true;
+  }
+  return false;
+}
+
+/** Builds a Jynx `ask` payload mirroring Antigravity's out-of-workspace write permission options. */
+export function buildWorkspaceWriteAskPayload({
+  targetPath,
+  scopeRoot = "",
+  sensitive = false,
+  session = "Antigravity",
+  expiresIn = ANSWER_SECONDS,
+  waitSeconds = 25,
+} = {}) {
+  const rawPath = String(targetPath ?? "").trim();
+  const safePath = redactSecrets(rawPath);
+  const fileName = basename(rawPath) || "a file";
+  const resolvedScope = scopeRoot || dirname(rawPath);
+  const folderLabel = basename(resolvedScope).replace(/[-_]+/g, " ").trim() || "another folder";
+  const choices = sensitive
+    ? ["Allow this time", "No"]
+    : ["Allow this time", "Always in this chat", "Always allow", "No"];
+  const choice_aliases = sensitive
+    ? {
+        "Allow this time": ["yes", "yeah", "yep", "allow", "allow once", "this time", "once", "go ahead", "approve", "option 1", "one"],
+        No: ["no", "nope", "nah", "deny", "block", "skip", "stop", "cancel", "hold off", "option 2", "two"],
+      }
+    : {
+        "Allow this time": ["yes", "yeah", "yep", "allow", "allow once", "just once", "this time", "once", "go ahead", "approve", "option 1", "one"],
+        "Always in this chat": ["always in this conversation", "this conversation", "for this session", "for this chat", "conversation", "option 2", "two"],
+        "Always allow": ["always", "always allow", "globally", "forever", "every session", "all sessions", "option 3", "three"],
+        No: ["no", "nope", "nah", "deny", "block", "skip", "stop", "cancel", "hold off", "option 4", "four"],
+      };
+  const acks = sensitive
+    ? {
+        "Allow this time": "Got it, allowing this edit.",
+        No: "Okay, blocking that edit.",
+        default: "Got it, passing that back.",
+      }
+    : {
+        "Allow this time": "Got it, allowing this edit.",
+        "Always in this chat": "Got it, allowing edits there for this conversation.",
+        "Always allow": "Got it, always allowing edits to that folder.",
+        No: "Okay, blocking that edit.",
+        default: "Got it, passing that back.",
+      };
+  const spoken = sensitive
+    ? `Antigravity wants to edit a sensitive file outside the active workspace in ${folderLabel}. Should I allow this time or say no?`
+    : `Antigravity wants to edit a file in ${folderLabel}, which is outside the active workspace. Allow this time, always in this chat, always allow, or no?`;
+  const optionLines = sensitive
+    ? ["1. Allow this time", "2. No (tell the agent what to do instead)"]
+    : [
+        "1. Allow this time",
+        `2. Always in this chat (${redactSecrets(resolvedScope)})`,
+        `3. Always allow (${redactSecrets(resolvedScope)})`,
+        "4. No (tell the agent what to do instead)",
+      ];
+  const text = redactSecrets(
+    [
+      "Allow write access to this path?",
+      "",
+      `Antigravity wants to edit ${fileName} outside the active workspace:`,
+      safePath,
+      "",
+      ...optionLines,
+    ].join("\n"),
+  ).slice(0, 3900);
+  const terms = [];
+  for (const candidate of [folderLabel, fileName]) {
+    const clean = String(candidate || "").trim();
+    if (clean && clean.length >= 2 && clean.length <= 36 && !terms.some((t) => t.toLowerCase() === clean.toLowerCase())) {
+      terms.push(clean);
+    }
+  }
+  return {
+    spoken: redactSecrets(spoken).slice(0, 600),
+    text,
+    context: safePath ? { file_path: safePath.slice(0, 400) } : undefined,
+    choices,
+    choice_aliases,
+    acks,
+    ...(sensitive ? { confirm: true } : { recommend: "Allow this time" }),
+    reprompt: sensitive
+      ? "Say yes, allow this time, or no to block."
+      : "Say allow this time, always in this chat, always allow, or no.",
+    ...(terms.length > 0 ? { terms } : {}),
+    tone: "heads_up",
+    listen_seconds: 15,
+    pause_seconds: 1.5,
+    expires_in: expiresIn,
+    wait_seconds: waitSeconds,
+    session,
+  };
+}
+
+/** Parses a Jynx voice or tap answer for an Antigravity out-of-workspace write prompt. */
+export function parseWorkspaceWriteDecision(answer, { sensitive = false } = {}) {
+  const raw = String(answer ?? "").trim();
+  if (!raw) return null;
+  const normalized = ` ${raw.toLowerCase().replace(/[\u2019']/g, "").replace(/[^a-z0-9]+/g, " ").trim()} `;
+  let cleaned = normalized;
+  for (const phrase of DONT_ASK_PHRASES) {
+    cleaned = cleaned.replaceAll(` ${phrase} `, " ");
+  }
+  const hasPhrase = (text, list) => list.some((p) => text.includes(` ${p} `));
+
+  if (hasPhrase(cleaned, REFUSALS) || /^option\s*(?:4|four)$/.test(raw.toLowerCase()) || (!sensitive && raw === "4") || (sensitive && (raw === "2" || /^option\s*(?:2|two)$/.test(raw.toLowerCase())))) {
+    const plain = /^(no|nope|nah|deny|block|skip|cancel|stop|4|2|option\s*(?:2|4|two|four))[.!]?$/i.test(raw);
+    return { decision: "deny", customReason: plain ? "" : raw };
+  }
+
+  if (
+    hasPhrase(cleaned, [
+      "always in this chat",
+      "always in this conversation",
+      "always allow in this conversation",
+      "always allow in this chat",
+      "in this conversation",
+      "in this chat",
+      "for this conversation",
+      "for this chat",
+      "for this session",
+      "for the rest of the session",
+      "option 2",
+      "option two",
+      "second",
+    ]) ||
+    (!sensitive && raw === "2")
+  ) {
+    return { decision: sensitive ? "allow_once" : "allow_conversation" };
+  }
+
+  if (
+    hasPhrase(cleaned, [
+      "always allow",
+      "always",
+      "globally",
+      "forever",
+      "every session",
+      "all sessions",
+      "option 3",
+      "option three",
+      "third",
+    ]) ||
+    (!sensitive && raw === "3")
+  ) {
+    return { decision: sensitive ? "allow_once" : "allow_always" };
+  }
+
+  if (
+    hasPhrase(cleaned, [
+      "allow this time",
+      "allow once",
+      "just once",
+      "this time",
+      "once",
+      "option 1",
+      "option one",
+      "first",
+    ]) ||
+    raw === "1" ||
+    answerMeaning(raw) === "yes"
+  ) {
+    return { decision: "allow_once" };
+  }
+
+  return null;
+}
+
+async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, session, sessionId, phoneLive, phoneConnected }) {
+  const fileName = basename(targetPath) || "this file";
+  const fallbackForceAsk = () => {
+    writeOut(
+      1,
+      JSON.stringify({
+        decision: "force_ask",
+        reason: `Jynx Workspace Boundary Guard: ${fileName} is outside the active workspace.`,
+      }),
+    );
+  };
+
+  if (isWorkspaceWriteAllowed(targetPath, sessionId)) {
+    writeOut(1, JSON.stringify({ decision: "allow" }));
+    return;
+  }
+
+  if (atKeyboard()) {
+    fallbackForceAsk();
+    return;
+  }
+
+  const sensitive = SENSITIVE_PATH.test(targetPath);
+  const scopeRoot = resolveWorkspaceWriteScope(targetPath);
+  const rule = workspaceWriteRuleFor(targetPath);
+  const clientId = `agwrite-${stateKey(sessionId, session)}`;
+  const ws = await openAgentSocket(cfg, { session, clientId });
+  let result = null;
+  try {
+    if (ws) {
+      if (!ws.isConnected()) {
+        fallbackForceAsk();
+        return;
+      }
+    } else if (!phoneLive && !phoneConnected) {
+      fallbackForceAsk();
+      return;
+    }
+
+    const deadline = Date.now() + ANSWER_SECONDS * 1000;
+    const payload = buildWorkspaceWriteAskPayload({
+      targetPath,
+      scopeRoot,
+      sensitive,
+      session,
+      expiresIn: ANSWER_SECONDS,
+      waitSeconds: ws ? 0 : 25,
+    });
+    result = await waitForAskResult({
+      cfg,
+      ws,
+      session,
+      sessionId,
+      payload,
+      deadline,
+      acceptConnected: true,
+    });
+  } catch {
+    fallbackForceAsk();
+    return;
+  } finally {
+    ws?.close();
+  }
+
+  if (!result) {
+    fallbackForceAsk();
+    return;
+  }
+  if (result.status === "pending") {
+    await call("cancel", { id: result.id }, 4_000, sessionId, cfg).catch(() => {});
+    fallbackForceAsk();
+    return;
+  }
+  if (result.status !== "answered") {
+    fallbackForceAsk();
+    return;
+  }
+
+  const parsed = parseWorkspaceWriteDecision(result.answer, { sensitive });
+  if (!parsed) {
+    fallbackForceAsk();
+    return;
+  }
+
+  if (parsed.decision === "allow_conversation") {
+    if (rule && sessionId) rememberAllowed(sessionId, rule);
+    writeOut(1, JSON.stringify({ decision: "allow" }));
+    return;
+  }
+  if (parsed.decision === "allow_always") {
+    if (rule) rememberGlobalAllowed(rule);
+    writeOut(1, JSON.stringify({ decision: "allow" }));
+    return;
+  }
+  if (parsed.decision === "allow_once") {
+    writeOut(1, JSON.stringify({ decision: "allow" }));
+    return;
+  }
+  if (parsed.decision === "deny") {
+    const reason = parsed.customReason
+      ? `The user denied write access to ${fileName} via Jynx, saying: "${parsed.customReason}". Treat that as their instruction.`
+      : `The user denied write access to ${fileName} via Jynx.`;
+    writeOut(1, JSON.stringify({ decision: "deny", reason }));
+    return;
+  }
+
+  fallbackForceAsk();
 }
 
 /** Extracts concise domain/tool/filename terms to boost on-device speech recognition. */
@@ -2193,16 +2692,18 @@ export function formatInteractiveAnswersDenyReason(answers) {
   return lines.join("\n");
 }
 
-async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline }) {
+async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline, acceptConnected = false }) {
+  const isPhoneReachable = (res) =>
+    acceptConnected ? (res.phone_live !== false || res.phone_connected === true) : res.phone_live !== false;
   let result = await call("ask", payload, 30_000, sessionId, cfg);
-  if (ws && result.status === "pending" && result.phone_live !== false) {
-    const outcome = await ws.waitForAnswer(result.id, deadline);
+  if (ws && result.status === "pending" && isPhoneReachable(result)) {
+    const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected });
     if (outcome.kind === "answer") {
       result = outcome.message;
     } else if (outcome.kind === "removed") {
       result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId, cfg).catch(() => result);
     } else if (outcome.kind === "closed" && Date.now() < deadline) {
-      while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+      while (result.status === "pending" && isPhoneReachable(result) && Date.now() < deadline) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 1000) break;
         const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -2210,7 +2711,7 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
       }
     }
   } else {
-    while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+    while (result.status === "pending" && isPhoneReachable(result) && Date.now() < deadline) {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 1000) break;
       const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -2227,11 +2728,142 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
  * back to their computer. Falls back silently to the normal screen modal if offline,
  * at the keyboard, or unanswered.
  */
+function mimeExtensionForAttachment(mime) {
+  const m = String(mime || "").split(";")[0].trim().toLowerCase();
+  const map = {
+    "image/jpeg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/heic": "heic",
+    "image/heif": "heif",
+    "application/pdf": "pdf",
+    "application/json": "json",
+    "application/xml": "xml",
+    "application/yaml": "yaml",
+    "application/x-yaml": "yaml",
+    "application/javascript": "js",
+    "application/typescript": "ts",
+    "application/x-sh": "sh",
+    "application/zip": "zip",
+    "text/plain": "txt",
+    "text/markdown": "md",
+    "text/csv": "csv",
+  };
+  if (map[m]) return map[m];
+  if (m.startsWith("audio/")) return m.slice(6).replace(/[^a-z0-9]/g, "") || "m4a";
+  if (m.startsWith("text/")) return "txt";
+  return "bin";
+}
+
+function safeAttachmentFileName(rawName, mime, index) {
+  const rawBase = basename(String(rawName || "").replace(/\\/g, "/"))
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .replace(/^\.+/, "")
+    .slice(0, 120);
+  if (rawBase && rawBase.includes(".")) return rawBase;
+  const ext = mimeExtensionForAttachment(mime);
+  return rawBase ? `${rawBase}.${ext}` : `attachment-${index + 1}.${ext}`;
+}
+
+function pruneOldAttachmentDirs(rootDir, maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
+  try {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const ent of readdirSync(rootDir, { withFileTypes: true })) {
+      const full = join(rootDir, ent.name);
+      try {
+        const st = statSync(full);
+        if (st.mtimeMs < cutoff) rmSync(full, { recursive: true, force: true });
+      } catch {
+        // Ignore disappearances.
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+async function fetchDeferredAttachmentsForNote(cfg, noteId) {
+  if (!cfg?.url || !cfg?.key || !noteId) return [];
+  try {
+    const origin = new URL(cfg.url).origin;
+    const res = await fetch(`${origin}/v1/agent/notes/${encodeURIComponent(noteId)}/attachments`, {
+      headers: { Authorization: `Bearer ${cfg.key}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.attachments) ? data.attachments : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Materializes phone image/file attachments from notes/answers to `~/.jynx/attachments/` (`0o600`). */
+export async function materializeAttachmentsForHooks(items, cfg = null, { dir = stateDir(), idPrefix = "att" } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const rootDir = join(dir, "attachments");
+  const saved = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const itemId = String(item.id || `${idPrefix}-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || idPrefix;
+    let attachments = Array.isArray(item.attachments) && item.attachments.length > 0
+      ? item.attachments
+      : item.attachment
+        ? [item.attachment]
+        : [];
+    if ((item.attachments_deferred || attachments.some((a) => !a?.data)) && item.id && cfg) {
+      const fetched = await fetchDeferredAttachmentsForNote(cfg, String(item.id));
+      if (fetched.length > 0) attachments = fetched;
+    }
+    const valid = attachments.filter((att) => att && typeof att.data === "string" && att.data.length > 0);
+    if (valid.length === 0) continue;
+    const noteDir = join(rootDir, itemId);
+    try {
+      mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+      mkdirSync(noteDir, { recursive: true, mode: 0o700 });
+      for (let i = 0; i < valid.length; i++) {
+        const att = valid[i];
+        let name = safeAttachmentFileName(att.filename, att.mime_type, i);
+        let dest = join(noteDir, name);
+        if (existsSync(dest)) {
+          name = `${i + 1}-${name}`;
+          dest = join(noteDir, name);
+        }
+        const buf = Buffer.from(att.data, "base64");
+        writeFileSync(dest, buf, { mode: 0o600 });
+        saved.push({
+          path: dest,
+          mime_type: String(att.mime_type || "application/octet-stream"),
+          filename: name,
+          size_bytes: buf.length,
+          ...(att.caption ? { caption: String(att.caption) } : {}),
+        });
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+  if (saved.length > 0) pruneOldAttachmentDirs(rootDir);
+  return saved;
+}
+
+function formatSavedAttachmentsNote(saved) {
+  if (!Array.isArray(saved) || saved.length === 0) return "";
+  const lines = saved.map((s) => {
+    const cap = s.caption ? `, caption: "${s.caption}"` : "";
+    return `- ${s.path} (${s.mime_type}, ${s.size_bytes} bytes${cap})`;
+  });
+  return `\n\nAttached files from user (saved locally):\n${lines.join("\n")}`;
+}
+
 async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
   const questions = extractInteractiveQuestions(event.tool_name, event.tool_input);
   if (questions.length === 0) return;
   if (atKeyboard()) return;
-  const cfg = config();
+  const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
   if (cachedPresence && !cachedPresence.phone_live) return;
 
@@ -2263,7 +2895,18 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
         return;
       }
       if (result.status !== "answered") return;
-      const answer = String(result.answer ?? "").trim();
+      let answer = String(result.answer ?? "").trim();
+      const ansAttachments =
+        Array.isArray(result.answer_attachments) && result.answer_attachments.length > 0
+          ? result.answer_attachments
+          : result.answer_attachment
+            ? [result.answer_attachment]
+            : [];
+      if (ansAttachments.length > 0) {
+        const saved = await materializeAttachmentsForHooks([{ id: result.id || "answer", attachments: ansAttachments }], cfg);
+        const note = formatSavedAttachmentsNote(saved);
+        if (note) answer = `${answer}${note}`;
+      }
       if (!answer) return;
       answers.push({ question: q.question, answer });
     }
@@ -2293,7 +2936,7 @@ async function permissionRequest(event) {
   }
   // You are at the keyboard: the usual dialog is in front of you.
   if (atKeyboard()) return;
-  const cfg = config();
+  const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
   if (cachedPresence && !cachedPresence.phone_live) return;
 
@@ -2403,12 +3046,13 @@ async function listen(session, sessionId) {
       // Already cleaned.
     }
   };
-  const wakeClaude = (said) => {
+  const wakeClaude = (said, savedAttachments = []) => {
     // Voice instruction resumes a stopped session immediately so the first tool call isn't denied by stale cache.
     if (sessionId) rmSync(guardPath(sessionId), { force: true });
     cleanupPid();
     const checkpoint = loadTurnCheckpoint(key);
-    writeOut(2, formatCheckpointWakeNote(said, checkpoint));
+    const fullSaid = `${said}${formatSavedAttachmentsNote(savedAttachments)}`;
+    writeOut(2, formatCheckpointWakeNote(fullSaid, checkpoint));
     process.exit(2);
   };
   const deadline = Date.now() + LISTEN_SECONDS * 1000;
@@ -2421,16 +3065,21 @@ async function listen(session, sessionId) {
       if (kept.length) wakeClaude(kept.join(" "));
 
       if (httpFallbackPolls === 0) {
+        let sessionClosedByApp = false;
         const wsOutcome = await listenOverWebSocket(cfg, {
           session,
           clientId: `listen-${key}`,
           deadlineMs: deadline,
-          onNotes: (notes) => {
+          onNotes: async (notes) => {
             const said = notes.map((note) => String(note.text)).join(" ").trim();
-            if (said) wakeClaude(said);
+            const saved = await materializeAttachmentsForHooks(notes, cfg);
+            if (said || saved.length > 0) wakeClaude(said || "[User sent attachments]", saved);
+          },
+          onSessionClosed: () => {
+            sessionClosedByApp = true;
           },
         });
-        if (wsOutcome.code === 4001) return;
+        if (sessionClosedByApp || wsOutcome.code === 4001) return;
         if (wsOutcome.sawHello) {
           if (Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, Math.min(2_000, Math.max(0, deadline - Date.now()))));
@@ -2446,7 +3095,8 @@ async function listen(session, sessionId) {
       const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId, cfg);
       if (heard.status === "said") {
         const said = heard.user_said.map((note) => String(note.text)).join(" ");
-        wakeClaude(said);
+        const saved = await materializeAttachmentsForHooks(heard.user_said, cfg);
+        wakeClaude(said, saved);
       }
       if (httpFallbackPolls > 0) httpFallbackPolls -= 1;
     }
@@ -2596,20 +3246,56 @@ function atomicWriteJsonLocked(targetPath, lockPath, mutator) {
   }
 }
 
-function recordLocalSession(sessionId, session, cwd, tool = "claude") {
+function recordLocalSession(sessionId, session, cwd, tool = "claude", { allowRecreate = false, prompt = "", agentNamed = false } = {}) {
   if (!sessionId || !session) return;
   try {
     const dir = stateDir();
+    const safeTool = String(tool || "claude").trim() || "claude";
+    const entryKey = `${safeTool}:${sessionId}`;
+    const deletedPath = join(dir, "deleted-sessions.json");
+    const now = Date.now();
+    try {
+      if (existsSync(deletedPath)) {
+        const delDoc = JSON.parse(readFileSync(deletedPath, "utf8"));
+        const deletedAt = Number(delDoc?.deleted?.[entryKey] ?? 0);
+        if (deletedAt > 0 && now - deletedAt < 7 * 24 * 60 * 60 * 1000) {
+          if (!allowRecreate) return;
+          delete delDoc.deleted[entryKey];
+          writeFileSync(deletedPath, JSON.stringify(delDoc, null, 2) + "\n", { mode: 0o600 });
+        }
+      }
+    } catch {
+      // Non-fatal.
+    }
+
     const path = join(dir, "sessions.json");
     const lockPath = join(dir, "sessions.lock");
     atomicWriteJsonLocked(path, lockPath, (doc) => {
-      const now = Date.now();
-      const safeTool = String(tool || "claude").trim() || "claude";
-      doc.sessions[`${safeTool}:${sessionId}`] = {
+      const prev = doc.sessions[entryKey];
+      const keepArchived = !allowRecreate && prev?.archived === true;
+      const incomingName = String(session).trim().slice(0, 40);
+      const directiveName = extractDirectiveSessionName(prompt);
+      const keepPrevNamed =
+        prev?.agentNamed &&
+        prev?.name &&
+        !isPlaceholderSessionLabel(prev.name);
+      const keepPrevForScratch =
+        prev?.name &&
+        !isPlaceholderSessionLabel(prev.name) &&
+        (isPlaceholderSessionLabel(incomingName) || isBrainScratchCwd(cwd));
+      const resolvedName =
+        directiveName ||
+        (keepPrevNamed ? prev.name : keepPrevForScratch ? prev.name : incomingName);
+      const isAgentNamed = Boolean(agentNamed || directiveName || prev?.agentNamed);
+      const aliases = Array.isArray(prev?.aliases) ? prev.aliases : [];
+      doc.sessions[entryKey] = {
         tool: safeTool,
         id: String(sessionId),
-        name: String(session).slice(0, 40),
-        cwd: String(cwd || ""),
+        name: String(resolvedName || incomingName).slice(0, 40),
+        ...(isAgentNamed ? { agentNamed: true } : {}),
+        cwd: String(cwd || prev?.cwd || ""),
+        ...(aliases.length > 0 ? { aliases } : {}),
+        ...(keepArchived ? { archived: true } : {}),
         updatedAt: now,
       };
       const cutoff = now - 7 * 24 * 60 * 60 * 1000;
@@ -2668,8 +3354,14 @@ async function main() {
   }
   const { eventName: name, harness, harnessLabel, event } = normalizeHookInvocation(rawName, rawEvent, process.argv[3] || "");
   const project = projectName(event.cwd);
-  const session = sessionName(event);
+  // Defer reading/parsing ~/.jynx/sessions.json unless a hook branch actually needs the session label.
+  let cachedSession = null;
+  const getSession = () => (cachedSession ??= sessionName(event));
   const sessionId = String(event.session_id ?? "");
+  if (name === "PreToolUse") {
+    return guard(event, getSession);
+  }
+  const session = getSession();
   let previousSession = "";
   if (["UserPromptSubmit", "Stop", "SessionEnd"].includes(name)) {
     previousSession = await forgetOldName(event, session);
@@ -2689,8 +3381,6 @@ async function main() {
       return permissionRequest(event);
     case "AskQuestion":
       return askQuestionHook(event);
-    case "PreToolUse":
-      return guard(event);
     case "UserPromptSubmit":
       // A notice from the app itself (a finished task, a hook's feedback) is
       // not something you asked for: it neither names the work nor ends a stop.
@@ -2698,7 +3388,7 @@ async function main() {
       // Stop any background listener from the previous turn and clear any cached stop.
       stopPreviousListener(stateKey(sessionId, session));
       if (sessionId) rmSync(guardPath(sessionId), { force: true });
-      recordLocalSession(sessionId, session, event.cwd, harness);
+      recordLocalSession(sessionId, session, event.cwd, harness, { allowRecreate: true, prompt: event.prompt });
       spawnHistorySync({
         harness,
         sessionId,
@@ -2736,7 +3426,7 @@ async function main() {
           // Ignore cache write errors.
         }
       }
-      await call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId);
+      await call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId, config(harness));
       return;
     case "Listen":
       return listen(session, sessionId);
@@ -2751,7 +3441,7 @@ async function main() {
       await call("status", { doing: "", session }, 4_000, sessionId);
       return;
     case "Stop": {
-      recordLocalSession(sessionId, session, event.cwd, harness);
+      recordLocalSession(sessionId, session, event.cwd, harness, { prompt: event.prompt });
       spawnHistorySync({
         harness,
         sessionId,

@@ -6,12 +6,12 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, loadTurnCheckpoint, normalizeHookInvocation, parseGitNumstat, plainText, readPresenceCache, redactSecrets, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, buildWorkspaceWriteAskPayload, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractDirectiveSessionName, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, HOOK_VERSION, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, isWorkspaceWriteAllowed, loadTurnCheckpoint, materializeAttachmentsForHooks, normalizeHookInvocation, parseGitNumstat, parseWorkspaceWriteDecision, plainText, readPresenceCache, redactSecrets, resolveWorkspaceWriteScope, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, workspaceWriteRuleFor, writePresenceCache } from "./hook.mjs";
 
-function runHook(hookPath, eventName, payload, configPath) {
+function runHook(hookPath, eventName, payload, configPath, extraEnv = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [hookPath, eventName], {
-      env: { ...process.env, JYNX_CONFIG: configPath },
+      env: { ...process.env, JYNX_CONFIG: configPath, ...extraEnv },
     });
     let stdout = "";
     let stderr = "";
@@ -155,6 +155,9 @@ test("finishing is said as what was done, in a sentence or two", () => {
 test("a session's status is the opening of what it was asked", () => {
   assert.equal(workingOn("Fix the login bug in `auth.ts` please"), "Working on: Fix the login bug in auth.ts please");
   assert.equal(workingOn(""), "Working");
+  assert.equal(workingOn("yes"), "Thinking");
+  assert.equal(workingOn("do it all"), "Thinking");
+  assert.equal(workingOn("ok!"), "Thinking");
   const long = workingOn("word ".repeat(40));
   assert.ok(long.length <= 80 && long.endsWith("\u2026"), long);
 });
@@ -1352,6 +1355,364 @@ test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPr
   } finally {
     if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
     else process.env.JYNX_CONFIG = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("HOOK_VERSION is exported as a valid semver string", () => {
+  assert.equal(HOOK_VERSION, "0.6.1");
+  assert.match(HOOK_VERSION, /^\d+\.\d+\.\d+$/);
+});
+
+test("sessionName and UserPromptSubmit preserve agentNamed canonical titles against Scratch/brain cwd and extract directives", async () => {
+  const prevCfg = process.env.JYNX_CONFIG;
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-canon-"));
+  const jynxDir = join(tmp, ".jynx");
+  const cfgPath = join(jynxDir, "config.json");
+  mkdirSync(jynxDir, { recursive: true });
+  writeFileSync(cfgPath, JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "agt_k" }));
+
+  const convId = "6e4c149d-2548-4e20-bb68-1dc69214957e";
+  writeFileSync(
+    join(jynxDir, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [`antigravity:${convId}`]: {
+          tool: "antigravity",
+          id: convId,
+          name: "Jynx Mobile App",
+          agentNamed: true,
+          cwd: `/Users/nick/.gemini/antigravity/brain/${convId}/scratch`,
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+  );
+  process.env.JYNX_CONFIG = cfgPath;
+  try {
+    assert.equal(
+      extractDirectiveSessionName('Pass `session: "Auth Login Fix"` on your Jynx tool calls.'),
+      "Auth Login Fix",
+    );
+    assert.equal(
+      sessionName({
+        session_id: convId,
+        harness: "antigravity",
+        cwd: `/Users/nick/.gemini/antigravity/brain/${convId}/scratch`,
+      }),
+      "Jynx Mobile App",
+    );
+    const hookPath = new URL("./hook.mjs", import.meta.url).pathname;
+    const res = await runHook(
+      hookPath,
+      "UserPromptSubmit",
+      {
+        session_id: convId,
+        harness: "antigravity",
+        cwd: `/Users/nick/.gemini/antigravity/brain/${convId}/scratch`,
+        prompt: "follow up request",
+      },
+      cfgPath,
+    );
+    assert.equal(res.status, 0);
+    const regAfter = JSON.parse(readFileSync(join(jynxDir, "sessions.json"), "utf8"));
+    assert.equal(regAfter.sessions[`antigravity:${convId}`].name, "Jynx Mobile App");
+    assert.equal(regAfter.sessions[`antigravity:${convId}`].agentNamed, true);
+  } finally {
+    if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
+    else process.env.JYNX_CONFIG = prevCfg;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("materializeAttachmentsForHooks saves inline images/files and fetches deferred attachments", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-att-"));
+  const inlineTextB64 = Buffer.from("hello log\n", "utf8").toString("base64");
+  const deferredPdfB64 = Buffer.from("%PDF-1.4\n%%EOF\n", "utf8").toString("base64");
+
+  const srv = createServer((req, res) => {
+    if (req.url === "/v1/agent/notes/note_def_1/attachments" && req.headers.authorization === "Bearer agt_k") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          note_id: "note_def_1",
+          attachments: [{ mime_type: "application/pdf", data: deferredPdfB64, filename: "../design/spec.pdf" }],
+        }),
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  try {
+    const saved = await materializeAttachmentsForHooks(
+      [
+        {
+          id: "note_inline_1",
+          attachments: [{ mime_type: "text/plain", data: inlineTextB64, filename: "app.log", caption: "crash trace" }],
+        },
+        {
+          id: "note_def_1",
+          attachments_deferred: true,
+          attachments: [{ mime_type: "application/pdf", data: "", filename: "spec.pdf" }],
+        },
+      ],
+      { url: `http://127.0.0.1:${port}/mcp`, key: "agt_k" },
+      { dir: tmp },
+    );
+    assert.equal(saved.length, 2);
+    assert.equal(readFileSync(saved[0].path, "utf8"), "hello log\n");
+    assert.equal(saved[0].caption, "crash trace");
+    assert.equal(saved[1].filename, "spec.pdf");
+    assert.equal(readFileSync(saved[1].path, "utf8"), "%PDF-1.4\n%%EOF\n");
+  } finally {
+    srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("buildWorkspaceWriteAskPayload and parseWorkspaceWriteDecision cover all 4 Antigravity path options and sensitive guard", () => {
+  const normal = buildWorkspaceWriteAskPayload({
+    targetPath: "/Users/nick/Apps/jynx/MacApp/Sources/JynxMacCore/MacBridge.swift",
+    scopeRoot: "/Users/nick/Apps/jynx",
+    sensitive: false,
+    session: "I setup an automation",
+  });
+  assert.deepEqual(normal.choices, ["Allow this time", "Always in this chat", "Always allow", "No"]);
+  assert.equal(normal.confirm, undefined);
+  assert.equal(normal.context?.file_path, "/Users/nick/Apps/jynx/MacApp/Sources/JynxMacCore/MacBridge.swift");
+  assert.doesNotMatch(normal.spoken, /\.swift|\/Users\//, "spoken line must stay plain English without raw paths or extensions");
+  assert.match(normal.text, /MacBridge\.swift/);
+  assert.match(normal.text, /\/Users\/nick\/Apps\/jynx\/MacApp\/Sources\/JynxMacCore\/MacBridge\.swift/);
+
+  const sensitive = buildWorkspaceWriteAskPayload({
+    targetPath: "/Users/nick/Apps/jynx/.env.production",
+    scopeRoot: "/Users/nick/Apps/jynx",
+    sensitive: true,
+    session: "I setup an automation",
+  });
+  assert.deepEqual(sensitive.choices, ["Allow this time", "No"]);
+  assert.equal(sensitive.confirm, true);
+
+  // Parsing all 4 options + natural speech + refusals
+  assert.deepEqual(parseWorkspaceWriteDecision("Allow this time"), { decision: "allow_once" });
+  assert.deepEqual(parseWorkspaceWriteDecision("yes, allow this time"), { decision: "allow_once" });
+  assert.deepEqual(parseWorkspaceWriteDecision("1"), { decision: "allow_once" });
+  assert.deepEqual(parseWorkspaceWriteDecision("Always in this chat"), { decision: "allow_conversation" });
+  assert.deepEqual(parseWorkspaceWriteDecision("yes, and always allow in this conversation"), { decision: "allow_conversation" });
+  assert.deepEqual(parseWorkspaceWriteDecision("option 2"), { decision: "allow_conversation" });
+  assert.deepEqual(parseWorkspaceWriteDecision("Always allow"), { decision: "allow_always" });
+  assert.deepEqual(parseWorkspaceWriteDecision("always allow globally"), { decision: "allow_always" });
+  assert.deepEqual(parseWorkspaceWriteDecision("option 3"), { decision: "allow_always" });
+  assert.deepEqual(parseWorkspaceWriteDecision("No"), { decision: "deny", customReason: "" });
+  assert.deepEqual(parseWorkspaceWriteDecision("No, edit the worktree copy instead"), {
+    decision: "deny",
+    customReason: "No, edit the worktree copy instead",
+  });
+  assert.deepEqual(parseWorkspaceWriteDecision("do not always allow"), {
+    decision: "deny",
+    customReason: "do not always allow",
+  });
+  // Sensitive files never allow conversation/global persistence
+  assert.deepEqual(parseWorkspaceWriteDecision("Always allow", { sensitive: true }), { decision: "allow_once" });
+  assert.deepEqual(parseWorkspaceWriteDecision("Always in this chat", { sensitive: true }), { decision: "allow_once" });
+  assert.equal(workspaceWriteRuleFor("/Users/nick/Apps/jynx/.env"), null);
+  assert.equal(parseWorkspaceWriteDecision("maybe later"), null);
+});
+
+test("end-to-end: AntigravityPreTool routes out-of-workspace edits to Jynx with allow-once, conversation, global, deny, connected-chat, and offline fallback", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ag-write-guard-"));
+  const activeWs = join(tmp, "active-ws");
+  const externalRepo = join(tmp, "external-repo");
+  const globalRepo = join(tmp, "global-repo");
+  mkdirSync(activeWs, { recursive: true });
+  mkdirSync(externalRepo, { recursive: true });
+  mkdirSync(globalRepo, { recursive: true });
+  const fileA = join(externalRepo, "MacBridge.swift");
+  const fileB = join(externalRepo, "JynxMacApp.swift");
+  const fileC = join(globalRepo, "FlowEngine.swift");
+  const fileD = join(globalRepo, "Prefs.swift");
+  writeFileSync(fileA, "// a\n");
+  writeFileSync(fileB, "// b\n");
+  writeFileSync(fileC, "// c\n");
+  writeFileSync(fileD, "// d\n");
+
+  const askCalls = [];
+  let presenceMode = { phone_live: true, phone_connected: true };
+  let nextAnswer = "Allow this time";
+
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    const tool = body?.params?.name;
+    const args = body?.params?.arguments || {};
+    let structuredContent = {};
+    if (tool === "presence") {
+      structuredContent = { ...presenceMode, stopped: false };
+    } else if (tool === "status") {
+      structuredContent = { ok: true };
+    } else if (tool === "ask") {
+      askCalls.push(args);
+      structuredContent = {
+        id: `ask_${askCalls.length}`,
+        status: "answered",
+        answer: nextAnswer,
+        ...presenceMode,
+      };
+    } else {
+      structuredContent = { ok: true };
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { structuredContent } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "agt_test_key" }));
+  const hookPath = new URL("./hook.mjs", import.meta.url).pathname;
+
+  const runAgEdit = (convId, targetFile) =>
+    runHook(
+      hookPath,
+      "AntigravityPreTool",
+      {
+        conversationId: convId,
+        workspacePaths: [activeWs],
+        cwd: activeWs,
+        toolCall: { name: "edit_file", args: { Path: targetFile } },
+      },
+      cfgPath,
+      { JYNX_IGNORE_IDLE: "1" },
+    );
+
+  try {
+    // 1. Allow this time -> decision: allow, asks Jynx with 4 choices
+    nextAnswer = "Allow this time";
+    const r1 = await runAgEdit("conv-1", fileA);
+    assert.equal(r1.status, 0);
+    assert.deepEqual(JSON.parse(r1.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 1);
+    assert.deepEqual(askCalls[0].choices, ["Allow this time", "Always in this chat", "Always allow", "No"]);
+
+    // 2. Always in this chat -> remembers externalRepo for conv-1 only
+    nextAnswer = "Always in this chat";
+    const r2 = await runAgEdit("conv-1", fileA);
+    assert.deepEqual(JSON.parse(r2.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 2);
+
+    // Next edit in the same externalRepo & same conv-1 auto-allows with zero extra asks
+    const r3 = await runAgEdit("conv-1", fileB);
+    assert.deepEqual(JSON.parse(r3.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 2);
+
+    // 3. Always allow -> remembers globalRepo across conversations
+    nextAnswer = "Always allow";
+    const r4 = await runAgEdit("conv-2", fileC);
+    assert.deepEqual(JSON.parse(r4.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 3);
+
+    const r5 = await runAgEdit("conv-3", fileD);
+    assert.deepEqual(JSON.parse(r5.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 3);
+
+    // 4. Deny with custom instruction
+    nextAnswer = "No, edit the worktree copy instead";
+    const r6 = await runAgEdit("conv-4", fileA);
+    const out6 = JSON.parse(r6.stdout);
+    assert.equal(out6.decision, "deny");
+    assert.match(out6.reason, /edit the worktree copy instead/);
+    assert.equal(askCalls.length, 4);
+
+    // 5. Connected iPhone Session Chat (phone_live: false, phone_connected: true) still routes to Jynx
+    presenceMode = { phone_live: false, phone_connected: true };
+    nextAnswer = "Allow this time";
+    const r7 = await runAgEdit("conv-5", fileA);
+    assert.deepEqual(JSON.parse(r7.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 5);
+
+    // 6. Fully offline (phone_live: false, phone_connected: false) falls back to force_ask without asking
+    presenceMode = { phone_live: false, phone_connected: false };
+    const r8 = await runAgEdit("conv-6", fileA);
+    const out8 = JSON.parse(r8.stdout);
+    assert.equal(out8.decision, "force_ask");
+    assert.match(out8.reason, /Jynx Workspace Boundary Guard/);
+    assert.equal(askCalls.length, 5);
+  } finally {
+    srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("evaluateWatchdog resolves lazy session getter only on alert and PreToolUse skips sessions.json on cached hot path", async () => {
+  let calls = 0;
+  const lazySession = () => {
+    calls += 1;
+    return "Lazy Session";
+  };
+  let state = null;
+  for (let i = 0; i < 4; i++) {
+    const res = evaluateWatchdog(state, {
+      toolName: "Read",
+      input: { file_path: "/tmp/a.js" },
+      session: lazySession,
+      now: 1_000_000 + i * 100,
+    });
+    state = res.nextState;
+    assert.equal(res.alert, null);
+    assert.equal(calls, 0, "session getter must not be invoked when no watchdog alert fires");
+  }
+  const triggered = evaluateWatchdog(state, {
+    toolName: "Read",
+    input: { file_path: "/tmp/a.js" },
+    session: lazySession,
+    now: 1_000_500,
+  });
+  assert.ok(triggered.alert);
+  assert.equal(calls, 1, "session getter must be invoked once when alert triggers");
+  assert.match(triggered.alert.spoken, /Lazy Session/);
+
+  // End-to-end PreToolUse with warm guard + throttled status must succeed cleanly without touching sessions.json
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-lazy-"));
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "k" }));
+  const now = Date.now();
+  writeFileSync(
+    join(tmp, "presence-cache.json"),
+    JSON.stringify({ url: "http://127.0.0.1:9/mcp", phone_live: false, phone_connected: false, at: now, source: "ws" }),
+  );
+  writeFileSync(
+    join(tmp, "stop-sess-lazy-1.json"),
+    JSON.stringify({
+      at: now,
+      stopped: false,
+      phoneLive: false,
+      phoneConnected: false,
+      statusAt: now,
+      statusState: { text: "Exploring the codebase", phase: "explore", priority: "low", at: now },
+      watchdog: null,
+    }),
+  );
+  // Write malformed sessions.json: cached hot path should not even touch it, and must still exit 0 cleanly
+  writeFileSync(join(tmp, "sessions.json"), "{invalid-json");
+  try {
+    const res = await runHook(
+      join(import.meta.dirname, "hook.mjs"),
+      "PreToolUse",
+      {
+        session_id: "sess-lazy-1",
+        cwd: tmp,
+        tool_name: "Read",
+        tool_input: { file_path: join(tmp, "file.txt") },
+      },
+      cfgPath,
+    );
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout, "");
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

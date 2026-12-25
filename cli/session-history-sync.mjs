@@ -46,7 +46,12 @@ import {
 } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
+export const CLI_VERSION = "1.9.2";
 
 export const HARNESS_IDS = [
   "claude",
@@ -1027,7 +1032,9 @@ function cleanSessionTitle(raw, cwd = "", home = homedir()) {
     const realHome = safeRealpath(home);
     if (realCwd && realHome && realCwd === realHome) return "Home";
     const folder = basename(realCwd || cwd).replace(/[-_]+/g, " ").trim();
-    if (folder) return (folder[0].toUpperCase() + folder.slice(1)).slice(0, 40);
+    if (folder && folder.toLowerCase() !== "scratch") {
+      return (folder[0].toUpperCase() + folder.slice(1)).slice(0, 40);
+    }
   }
   return "";
 }
@@ -1070,9 +1077,9 @@ function listRecentFiles(rootDir, { maxDepth = 3, filter = () => true, limit = M
   return found.slice(0, limit);
 }
 
-function lookupRegistrySession(home, harness, externalId) {
+function lookupRegistrySession(home, harness, externalId, registryDoc = null) {
   if (!externalId) return null;
-  const reg = readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
+  const reg = registryDoc ?? readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
   const entry = reg?.sessions?.[`${harness}:${externalId}`];
   return entry && typeof entry === "object" ? entry : null;
 }
@@ -1118,7 +1125,7 @@ function isPathInsideDir(targetPath, parentDir) {
   }
 }
 
-function collectClaudeSessions({ home, cursorDoc, sessionId, sessionName, cwd, transcriptPath }) {
+function collectClaudeSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd, transcriptPath }) {
   const results = [];
   const projectsDir = join(home, ".claude", "projects");
   let files = [];
@@ -1170,7 +1177,7 @@ function collectClaudeSessions({ home, cursorDoc, sessionId, sessionName, cwd, t
     if (!tail) continue;
     if (tail.unchanged && !transcriptPath) continue;
 
-    const reg = lookupRegistrySession(home, "claude", metaSessionId);
+    const reg = lookupRegistrySession(home, "claude", metaSessionId, registryDoc);
     const nonPromptTitle = sessionName || reg?.name || cleanSessionTitle(metaTitle, metaCwd, home);
     const promptTitle = cleanSessionTitle(tail.records.find((r) => r.role === "user")?.rawText || "", metaCwd, home);
     const resolvedName = nonPromptTitle || promptTitle || "Claude Code";
@@ -1216,7 +1223,7 @@ function manifestDisplayName(harnessId) {
   return HARNESS_DISPLAY_NAMES[harnessId] || harnessId || "Agent";
 }
 
-function collectAntigravitySessions({ home, cursorDoc, sessionId, sessionName, cwd }) {
+function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
   const results = [];
   const brainDir = join(home, ".gemini", "antigravity", "brain");
   if (!existsSync(brainDir)) return results;
@@ -1245,30 +1252,75 @@ function collectAntigravitySessions({ home, cursorDoc, sessionId, sessionName, c
 
   for (const item of candidates.slice(0, MAX_RECENT_FILES_PER_HARNESS)) {
     const prev = cursorDoc.files[item.path] || null;
+    let metaModel = prev?.model || "";
+    let metaEffort = prev?.effort || "";
     let idx = 0;
     const tail = readJsonlTailIncremental(item.path, prev, {
       parseLine: (obj) => {
         if (!obj || typeof obj !== "object") return null;
+        const rawLineModel =
+          (typeof obj.model === "string" && obj.model) ||
+          (typeof obj.message?.model === "string" && obj.message.model) ||
+          (typeof obj.modelName === "string" && obj.modelName) ||
+          (typeof obj.metadata?.model === "string" && obj.metadata.model) ||
+          "";
+        if (rawLineModel) {
+          const parsedModel = parseAntigravityModelAndEffort(rawLineModel);
+          if (parsedModel.id) metaModel = parsedModel.id;
+          if (parsedModel.observedEffort) metaEffort = parsedModel.observedEffort.toLowerCase();
+        }
+        const rawType = String(obj.type || "").toUpperCase();
+        const rawSource = String(obj.source || "").toUpperCase();
         const rawRole = String(obj.role || obj.message?.role || obj.type || "").toLowerCase();
         let role = null;
-        if (rawRole === "user" || rawRole === "user_message") role = "user";
-        else if (rawRole === "assistant" || rawRole === "model" || rawRole === "assistant_message" || rawRole === "model_response") role = "assistant";
+        if (rawType === "USER_INPUT") {
+          if (rawSource === "SYSTEM") return null;
+          role = "user";
+        } else if (rawType === "PLANNER_RESPONSE") {
+          role = "assistant";
+        } else if (rawType === "GENERIC" || rawType === "TOOL_RESULT" || rawType === "SYSTEM") {
+          return null;
+        } else if (rawRole === "user" || rawRole === "user_message") {
+          role = "user";
+        } else if (rawRole === "assistant" || rawRole === "model" || rawRole === "assistant_message" || rawRole === "model_response") {
+          role = "assistant";
+        }
         if (!role) return null;
-        const rawText =
+        let rawText =
           extractTextFromContentBlocks(obj.message?.content) ||
           extractTextFromContentBlocks(obj.parts) ||
           extractTextFromContentBlocks(obj.content) ||
           (typeof obj.text === "string" ? obj.text : "");
         if (!rawText) return null;
+        if (role === "user") {
+          if (rawText.includes("<SYSTEM_MESSAGE>")) return null;
+          const reqMatch = rawText.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+          if (reqMatch) {
+            rawText = reqMatch[1].trim();
+          } else {
+            rawText = rawText.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, "").trim();
+          }
+          if (!rawText) return null;
+        }
         const ts = parseTimestampMs(obj.timestamp || obj.created_at, item.mtimeMs);
-        return { rawId: obj.id || obj.uuid || "", role, rawText, createdAt: ts, idx: idx++ };
+        const rawId = obj.id || obj.uuid || (obj.step_index != null ? `step_${obj.step_index}` : "");
+        return { rawId, role, rawText, createdAt: ts, idx: idx++ };
       },
     });
     if (!tail || (tail.unchanged && !sessionId)) continue;
 
-    const reg = lookupRegistrySession(home, "antigravity", item.id);
+    const reg = lookupRegistrySession(home, "antigravity", item.id, registryDoc);
     const resolvedCwd = cwd || reg?.cwd || "";
-    const nonPromptTitle = sessionName || reg?.name;
+    const rawSessionName = String(sessionName || "").trim();
+    const usableSessionName =
+      rawSessionName &&
+      !["scratch", "voice", "voice chat", "antigravity", "antigravity chat"].includes(rawSessionName.toLowerCase())
+        ? rawSessionName
+        : "";
+    const regName = reg?.name && !["scratch", "voice", "voice chat", "antigravity", "antigravity chat"].includes(String(reg.name).trim().toLowerCase())
+      ? reg.name
+      : "";
+    const nonPromptTitle = reg?.agentNamed && regName ? regName : (usableSessionName || regName);
     const promptTitle = cleanSessionTitle(tail.records.find((r) => r.role === "user")?.rawText || "", resolvedCwd, home);
     const resolvedName = nonPromptTitle || promptTitle || "Antigravity Chat";
     const isPromptDerivedTitle = !nonPromptTitle && Boolean(promptTitle);
@@ -1281,12 +1333,21 @@ function collectAntigravitySessions({ home, cursorDoc, sessionId, sessionName, c
     const projectLabel = resolvedCwd && !resolvedCwd.includes(".gemini/antigravity/brain") ? safeProjectLabel(resolvedCwd, home) : "";
     results.push({
       filePath: item.path,
-      cursor: { ...tail.cursor, externalId: item.id, sessionName: resolvedName, cwd: resolvedCwd },
+      cursor: {
+        ...tail.cursor,
+        externalId: item.id,
+        sessionName: resolvedName,
+        cwd: resolvedCwd,
+        ...(metaModel ? { model: metaModel } : {}),
+        ...(metaEffort ? { effort: metaEffort } : {}),
+      },
       externalId: item.id,
       sessionName: resolvedName,
       isPromptDerivedTitle,
       cwd: resolvedCwd,
       meta: {
+        ...(metaModel ? { model: metaModel } : {}),
+        ...(metaEffort ? { effort: metaEffort } : {}),
         ...(projectLabel ? { project: projectLabel } : {}),
       },
       turns,
@@ -1295,7 +1356,7 @@ function collectAntigravitySessions({ home, cursorDoc, sessionId, sessionName, c
   return results;
 }
 
-function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) {
+function collectCodexSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
   const results = [];
   const sessionsDir = join(home, ".codex", "sessions");
   if (!existsSync(sessionsDir)) return results;
@@ -1310,6 +1371,7 @@ function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) 
     let metaId = prev?.externalId || basename(f.path, ".jsonl");
     let metaCwd = cwd || prev?.cwd || "";
     let metaModel = prev?.model || "";
+    let metaEffort = prev?.effort || "";
     let idx = 0;
 
     if (sessionId && prev?.externalId && prev.externalId !== sessionId && !f.path.includes(sessionId)) {
@@ -1323,6 +1385,14 @@ function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) 
           if (typeof obj.payload.id === "string" && obj.payload.id) metaId = obj.payload.id;
           if (typeof obj.payload.cwd === "string" && obj.payload.cwd) metaCwd = obj.payload.cwd;
           if (typeof obj.payload.model === "string" && obj.payload.model) metaModel = obj.payload.model;
+          const rawEff = obj.payload.model_reasoning_effort || obj.payload.effort;
+          if (typeof rawEff === "string" && isValidEffortToken(rawEff.trim())) metaEffort = rawEff.trim().toLowerCase();
+          return null;
+        }
+        if (obj.type === "turn_context" && obj.payload && typeof obj.payload === "object") {
+          if (typeof obj.payload.model === "string" && obj.payload.model) metaModel = obj.payload.model;
+          const rawEff = obj.payload.effort || obj.payload.model_reasoning_effort;
+          if (typeof rawEff === "string" && isValidEffortToken(rawEff.trim())) metaEffort = rawEff.trim().toLowerCase();
           return null;
         }
         const ts = parseTimestampMs(obj.timestamp, f.mtimeMs);
@@ -1363,7 +1433,7 @@ function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) 
       dedupedRecords.push(r);
     }
 
-    const reg = lookupRegistrySession(home, "codex", metaId);
+    const reg = lookupRegistrySession(home, "codex", metaId, registryDoc);
     const nonPromptTitle = sessionName || reg?.name;
     const promptTitle = cleanSessionTitle(dedupedRecords.find((r) => r.role === "user")?.rawText || "", metaCwd, home);
     const resolvedName = nonPromptTitle || promptTitle || "Codex";
@@ -1377,13 +1447,21 @@ function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) 
     const projectLabel = safeProjectLabel(metaCwd, home);
     results.push({
       filePath: f.path,
-      cursor: { ...tail.cursor, externalId: metaId, sessionName: resolvedName, cwd: metaCwd, model: metaModel },
+      cursor: {
+        ...tail.cursor,
+        externalId: metaId,
+        sessionName: resolvedName,
+        cwd: metaCwd,
+        model: metaModel,
+        ...(metaEffort ? { effort: metaEffort } : {}),
+      },
       externalId: metaId,
       sessionName: resolvedName,
       isPromptDerivedTitle,
       cwd: metaCwd,
       meta: {
         ...(metaModel ? { model: metaModel } : {}),
+        ...(metaEffort ? { effort: metaEffort } : {}),
         ...(projectLabel ? { project: projectLabel } : {}),
       },
       turns,
@@ -1392,7 +1470,7 @@ function collectCodexSessions({ home, cursorDoc, sessionId, sessionName, cwd }) 
   return results;
 }
 
-function collectCursorSessions({ home, cursorDoc, sessionId, sessionName, cwd }) {
+function collectCursorSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
   const results = [];
   const projectsDir = join(home, ".cursor", "projects");
   if (!existsSync(projectsDir)) return results;
@@ -1444,7 +1522,7 @@ function collectCursorSessions({ home, cursorDoc, sessionId, sessionName, cwd })
       nextCursor = { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, turnCount: arr.length };
     }
 
-    const reg = lookupRegistrySession(home, "grok-build", extId);
+    const reg = lookupRegistrySession(home, "grok-build", extId, registryDoc);
     const resolvedCwd = cwd || reg?.cwd || "";
     const nonPromptTitle = sessionName || reg?.name;
     const promptTitle = cleanSessionTitle(records.find((r) => r.role === "user")?.rawText || "", resolvedCwd, home);
@@ -1471,7 +1549,7 @@ function collectCursorSessions({ home, cursorDoc, sessionId, sessionName, cwd })
   return results;
 }
 
-function collectGeminiCliSessions({ home, cursorDoc, sessionId, sessionName, cwd }) {
+function collectGeminiCliSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
   const results = [];
   const tmpDir = join(home, ".gemini", "tmp");
   if (!existsSync(tmpDir)) return results;
@@ -1509,7 +1587,7 @@ function collectGeminiCliSessions({ home, cursorDoc, sessionId, sessionName, cwd
       if (turn) turns.push(turn);
     }
 
-    const reg = lookupRegistrySession(home, "gemini", extId);
+    const reg = lookupRegistrySession(home, "gemini", extId, registryDoc);
     const resolvedCwd = cwd || reg?.cwd || "";
     const nonPromptTitle = sessionName || reg?.name;
     const promptTitle = cleanSessionTitle(msgs.find((m) => String(m?.type || m?.role).toLowerCase() === "user")?.content || "", resolvedCwd, home);
@@ -1896,6 +1974,513 @@ function sanitizeHooksList(hooksObj, isJynxCheck) {
   return out;
 }
 
+/** Reads the bundled CLI package version from package.json, falling back to CLI_VERSION. */
+export function readCliVersion(packageJsonPath = join(__dirname, "package.json")) {
+  const pkg = readJsonNoSymlink(packageJsonPath);
+  const ver = typeof pkg?.version === "string" ? pkg.version.trim() : "";
+  return ver || CLI_VERSION;
+}
+
+/** Detects the installed hook version from ~/.jynx/hook.mjs by matching `HOOK_VERSION = "..."`. */
+export function detectInstalledHookVersion(home = homedir()) {
+  const hookPath = join(home, ".jynx", "hook.mjs");
+  try {
+    const st = assertNotSymlink(hookPath);
+    if (!st || !st.isFile()) return null;
+    const fd = openSync(hookPath, "r");
+    try {
+      const len = Math.min(st.size, 8192);
+      if (len <= 0) return null;
+      const buf = Buffer.allocUnsafe(len);
+      const n = readSync(fd, buf, 0, len, 0);
+      const head = buf.subarray(0, n).toString("utf8");
+      const m = head.match(/\bHOOK_VERSION\s*=\s*["']([^"'\r\n]+)["']/);
+      return m ? m[1].trim() || null : null;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
+const MODEL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+
+function isValidEffortToken(val) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  return Boolean(trimmed) && !trimmed.startsWith("-") && !trimmed.includes("..") && EFFORT_TOKEN_RE.test(trimmed);
+}
+
+function isValidModelToken(val) {
+  if (typeof val !== "string") return false;
+  const trimmed = val.trim();
+  return Boolean(trimmed) && !trimmed.startsWith("-") && !trimmed.includes("..") && !trimmed.startsWith("<") && MODEL_TOKEN_RE.test(trimmed);
+}
+
+function normalizeEffortDisplay(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!isValidEffortToken(trimmed)) return null;
+  const low = trimmed.toLowerCase();
+  if (low === "low") return "Low";
+  if (low === "medium" || low === "med") return "Medium";
+  if (low === "high") return "High";
+  if (low === "xhigh" || low === "extra" || low === "extra_high" || low === "extra-high") return "XHigh";
+  if (low === "max") return "Max";
+  if (low === "minimal" || low === "min") return "Minimal";
+  return trimmed[0].toUpperCase() + trimmed.slice(1);
+}
+
+function inferProviderForModel(modelId, explicitProvider = "") {
+  const exp = String(explicitProvider || "").trim().toLowerCase();
+  if (exp === "anthropic" || exp === "claude") return "claude";
+  if (exp === "google" || exp === "gemini" || exp === "vertex") return "gemini";
+  if (exp === "openai") return "openai";
+  if (exp === "xai" || exp === "grok") return "xai";
+  if (exp && /^[a-z0-9._-]{1,32}$/.test(exp) && !exp.startsWith("-") && !exp.includes("..")) return exp;
+
+  const s = String(modelId || "").toLowerCase();
+  if (/claude|sonnet|opus|haiku/.test(s)) return "claude";
+  if (/gemini|neon|carbon|hydrogen|orchestrator/.test(s)) return "gemini";
+  if (/\bgpt[-_.0-9]|codex|\bo[134](?:-|$)/.test(s)) return "openai";
+  if (/grok/.test(s)) return "xai";
+  return "custom";
+}
+
+function inferTierForModel(modelId) {
+  const s = String(modelId || "").toLowerCase();
+  if (/haiku|hydrogen|flash|mini|nano|fast/.test(s)) return "fast";
+  if (/opus|neon|carbon|orchestrator|\bo3\b|pro|deep|ultra/.test(s)) return "deep";
+  return "balanced";
+}
+
+function formatModelLabel(modelId, explicitLabel = "") {
+  const cleanExp = redactAndWithholdSensitive(String(explicitLabel || "").trim()).slice(0, 80);
+  if (cleanExp) return cleanExp;
+  const id = String(modelId || "").trim();
+  const low = id.toLowerCase();
+  if (low === "sonnet") return "Claude Sonnet";
+  if (low === "opus") return "Claude Opus";
+  if (low === "haiku") return "Claude Haiku";
+  if (low === "orchestrator") return "Orchestrator";
+  if (low === "gemini-4-neon") return "Gemini 4 Neon";
+  if (low === "gemini-4-carbon") return "Gemini 4 Carbon";
+  if (low === "gemini-4-hydrogen" || low === "gemini-4-hydrogen-tiered") return "Gemini 4 Hydrogen";
+  const claudeVer = /^claude-(opus|sonnet|haiku)-(\d+)-(\d+)(?:-\d{8})?$/i.exec(id);
+  if (claudeVer) {
+    const family = claudeVer[1][0].toUpperCase() + claudeVer[1].slice(1).toLowerCase();
+    return `Claude ${family} ${claudeVer[2]}.${claudeVer[3]}`;
+  }
+  const gptVer = /^gpt-(\d+(?:\.\d+)?)(?:-(.+))?$/i.exec(id);
+  if (gptVer) {
+    const suffix = gptVer[2] ? ` ${gptVer[2].replace(/[-_]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase())}` : "";
+    return `GPT-${gptVer[1]}${suffix}`.slice(0, 80);
+  }
+  return id.slice(0, 80);
+}
+
+function describeModel(modelId, provider, explicitDesc = "") {
+  const cleanExp = redactAndWithholdSensitive(String(explicitDesc || "").trim()).slice(0, 120);
+  if (cleanExp) return cleanExp;
+  const low = String(modelId || "").toLowerCase();
+  if (low.includes("orchestrator")) return "Pairs a planner model with a fast executor";
+  if (low.includes("neon")) return "Flagship Gemini reasoning model";
+  if (low.includes("carbon")) return "Frontier Gemini model for complex coding";
+  if (low.includes("hydrogen")) return "Fast Gemini model for everyday tasks";
+  if (low.includes("opus")) return "Deepest reasoning for complex tasks";
+  if (low.includes("sonnet")) return "Balanced speed and reasoning for daily work";
+  if (low.includes("haiku")) return "Fastest lightweight model for quick tasks";
+  if (provider === "openai") return "OpenAI reasoning model for coding";
+  if (provider === "gemini") return "Google Gemini model";
+  if (provider === "claude") return "Anthropic Claude model";
+  if (provider === "xai") return "xAI Grok coding model";
+  return "Configured model";
+}
+
+function formatQuotaRemaining(raw) {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    const pct = raw >= 0 && raw <= 1 ? Math.round(raw * 100) : Math.round(Math.max(0, Math.min(100, raw)));
+    return `${pct}%`;
+  }
+  const str = String(raw).trim();
+  if (!str) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(str)) {
+    const n = Number(str);
+    const pct = n >= 0 && n <= 1 ? Math.round(n * 100) : Math.round(Math.max(0, Math.min(100, n)));
+    return `${pct}%`;
+  }
+  return redactAndWithholdSensitive(str).slice(0, 16) || undefined;
+}
+
+function defaultEffortsForModel(modelId, provider) {
+  const low = String(modelId || "").toLowerCase();
+  if (low.includes("orchestrator")) return null;
+  if (provider === "openai") {
+    if (/gpt-5|codex|\bo[134](?:-|$)/.test(low)) return ["Low", "Medium", "High", "XHigh"];
+    return null;
+  }
+  if (provider === "claude") return ["Low", "Medium", "High"];
+  if (provider === "gemini") {
+    if (/gemini-2\.5|gemini-3|gemini-4|neon|carbon|hydrogen/.test(low)) return ["Low", "Medium", "High", "XHigh"];
+    return null;
+  }
+  return null;
+}
+
+function buildModelEntry({
+  id,
+  label = "",
+  tier = "",
+  is_default = false,
+  controllable = true,
+  scope = "per_turn",
+  description = "",
+  efforts = null,
+  default_effort = null,
+  effort_controllable = undefined,
+  quota_remaining = undefined,
+  provider = "",
+}) {
+  const cleanId = String(id || "").trim();
+  if (!isValidModelToken(cleanId)) return null;
+  const resolvedProvider = inferProviderForModel(cleanId, provider);
+  const resolvedTier = ["fast", "balanced", "deep"].includes(tier) ? tier : inferTierForModel(cleanId);
+  const validEfforts = Array.isArray(efforts)
+    ? efforts
+        .map((e) => normalizeEffortDisplay(String(e || "")))
+        .filter((e, idx, arr) => e && arr.indexOf(e) === idx)
+        .slice(0, 8)
+    : null;
+  let resolvedDefaultEffort = default_effort ? normalizeEffortDisplay(default_effort) : null;
+  if (validEfforts && validEfforts.length > 0) {
+    if (!resolvedDefaultEffort || !validEfforts.some((e) => e.toLowerCase() === resolvedDefaultEffort.toLowerCase())) {
+      resolvedDefaultEffort = validEfforts.includes("Medium") ? "Medium" : validEfforts[0];
+    } else {
+      const exact = validEfforts.find((e) => e.toLowerCase() === resolvedDefaultEffort.toLowerCase());
+      if (exact) resolvedDefaultEffort = exact;
+    }
+  } else {
+    resolvedDefaultEffort = null;
+  }
+  const cleanDesc = describeModel(cleanId, resolvedProvider, description);
+  const cleanQuota = formatQuotaRemaining(quota_remaining);
+
+  const entry = {
+    id: cleanId.slice(0, 80),
+    label: formatModelLabel(cleanId, label),
+    tier: resolvedTier,
+    is_default: Boolean(is_default),
+    controllable: Boolean(controllable),
+    scope: scope === "new_session" ? "new_session" : "per_turn",
+    provider: resolvedProvider,
+    ...(cleanDesc ? { description: cleanDesc } : {}),
+    ...(validEfforts && validEfforts.length > 0 ? { efforts: validEfforts } : {}),
+    ...(resolvedDefaultEffort ? { default_effort: resolvedDefaultEffort } : {}),
+    ...(typeof effort_controllable === "boolean"
+      ? { effort_controllable }
+      : validEfforts && validEfforts.length > 0
+        ? { effort_controllable: Boolean(controllable) }
+        : {}),
+    ...(cleanQuota ? { quota_remaining: cleanQuota } : {}),
+  };
+  return entry;
+}
+
+function readRecentJsonlObjects(filePath, maxBytes = 96 * 1024) {
+  try {
+    const st = assertNotSymlink(filePath);
+    if (!st || !st.isFile() || st.size <= 0) return [];
+    const start = Math.max(0, st.size - maxBytes);
+    const len = st.size - start;
+    const fd = openSync(filePath, "r");
+    let raw = "";
+    try {
+      const buf = Buffer.allocUnsafe(len);
+      const n = readSync(fd, buf, 0, len, start);
+      raw = buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+    const lines = raw.split(/\r?\n/);
+    if (start > 0 && lines.length > 0) lines.shift();
+    const out = [];
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t || Buffer.byteLength(t, "utf8") > MAX_JSONL_LINE_BYTES) continue;
+      try {
+        const obj = JSON.parse(t);
+        if (obj && typeof obj === "object") out.push(obj);
+      } catch {
+        // Ignore truncated/corrupt line.
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function readJsonOrJsoncNoSymlink(filePath) {
+  const direct = readJsonNoSymlink(filePath);
+  if (direct) return direct;
+  try {
+    const st = assertNotSymlink(filePath);
+    if (!st || !st.isFile() || st.size > MAX_JSON_FILE_BYTES) return null;
+    const raw = readFileSync(filePath, "utf8");
+    const stripped = raw
+      .replace(/^\uFEFF/, "")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^\s*\/\/.*$/gm, "")
+      .replace(/,\s*([}\]])/g, "$1");
+    const parsed = JSON.parse(stripped);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parses an Antigravity model ID (e.g. `gemini-4-neon-high`) into base model, effort, and provider. */
+export function parseAntigravityModelAndEffort(rawModel) {
+  const raw = String(rawModel || "").trim();
+  if (!raw || !isValidModelToken(raw)) return { id: "", observedEffort: null, provider: "gemini", efforts: null };
+  const low = raw.toLowerCase();
+  if (low.includes("orchestrator")) {
+    return { id: low, observedEffort: null, provider: "gemini", efforts: null };
+  }
+  const suffixMatch = /^(.*)-(low|medium|high|xhigh|extra)$/i.exec(raw);
+  const baseId = suffixMatch && suffixMatch[1] ? suffixMatch[1] : raw;
+  const observedEffort = suffixMatch ? normalizeEffortDisplay(suffixMatch[2]) : null;
+  const provider = inferProviderForModel(baseId);
+  const efforts =
+    provider === "claude"
+      ? ["Low", "Medium", "High"]
+      : provider === "gemini"
+        ? ["Low", "Medium", "High", "XHigh"]
+        : defaultEffortsForModel(baseId, provider);
+  return { id: baseId, observedEffort, provider, efforts };
+}
+
+function scanAntigravityTranscriptModels(home, limit = 16) {
+  const brainDir = join(home, ".gemini", "antigravity", "brain");
+  if (!existsSync(brainDir)) return [];
+  let dirs = [];
+  try {
+    dirs = readdirSync(brainDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
+  } catch {
+    return [];
+  }
+  const logs = [];
+  for (const d of dirs) {
+    const logPath = join(brainDir, d.name, ".system_generated", "logs", "transcript.jsonl");
+    try {
+      const st = lstatSync(logPath);
+      if (st.isFile() && !st.isSymbolicLink()) {
+        logs.push({ path: logPath, mtimeMs: st.mtimeMs });
+      }
+    } catch {
+      // Ignore missing transcript.
+    }
+  }
+  logs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const seen = new Map();
+  for (const item of logs.slice(0, limit)) {
+    const objs = readRecentJsonlObjects(item.path);
+    for (let i = objs.length - 1; i >= 0; i--) {
+      const obj = objs[i];
+      const rawModel =
+        (typeof obj.model === "string" && obj.model) ||
+        (typeof obj.message?.model === "string" && obj.message.model) ||
+        (typeof obj.modelName === "string" && obj.modelName) ||
+        (typeof obj.metadata?.model === "string" && obj.metadata.model) ||
+        "";
+      if (!rawModel) continue;
+      const parsed = parseAntigravityModelAndEffort(rawModel);
+      if (!parsed.id) continue;
+      if (!seen.has(parsed.id)) {
+        seen.set(parsed.id, { ...parsed, mtimeMs: item.mtimeMs });
+      }
+    }
+  }
+  return [...seen.values()];
+}
+
+function parseAntigravityLsModelPayload(data) {
+  const list =
+    data?.userStatus?.cascadeModelConfigData?.clientModelConfigs ??
+    data?.cascadeModelConfigData?.clientModelConfigs ??
+    data?.clientModelConfigs ??
+    data?.models;
+  if (!Array.isArray(list)) return [];
+  const defaultId =
+    data?.userStatus?.cascadeModelConfigData?.defaultOverrideModelConfig?.modelOrAlias?.model ||
+    data?.defaultModel ||
+    "";
+  const out = [];
+  for (const cfg of list) {
+    if (!cfg || typeof cfg !== "object") continue;
+    const rawId =
+      cfg?.modelOrAlias?.model ||
+      cfg?.modelOrAlias?.alias ||
+      cfg?.modelId ||
+      cfg?.id ||
+      cfg?.model ||
+      "";
+    if (typeof rawId !== "string" || !rawId.trim()) continue;
+    const quotaRemaining =
+      cfg?.quotaInfo?.remainingFraction ??
+      cfg?.quotaRemaining ??
+      cfg?.quota_remaining ??
+      cfg?.remainingFraction;
+    const explicitEfforts = Array.isArray(cfg?.efforts)
+      ? cfg.efforts
+      : Array.isArray(cfg?.thinkingLevels)
+        ? cfg.thinkingLevels
+        : null;
+    out.push({
+      rawId: rawId.trim(),
+      label: typeof cfg.label === "string" ? cfg.label.trim() : typeof cfg.displayName === "string" ? cfg.displayName.trim() : "",
+      description: typeof cfg.description === "string" ? cfg.description.trim() : "",
+      quotaRemaining,
+      isDefault: Boolean(cfg.isDefault || cfg.is_default || (defaultId && rawId.trim() === defaultId)),
+      efforts: explicitEfforts,
+      defaultEffort: typeof cfg.default_effort === "string" ? cfg.default_effort : typeof cfg.defaultEffort === "string" ? cfg.defaultEffort : "",
+      provider: typeof cfg.provider === "string" ? cfg.provider : "",
+    });
+  }
+  return out;
+}
+
+/**
+ * Queries the local Antigravity Language Server (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`)
+ * for available models and live `quota_remaining` fractions when running alongside Antigravity.
+ */
+export async function discoverLiveAntigravityModels({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
+  const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!addr || !csrf || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(addr) || typeof fetchImpl !== "function") return null;
+
+  const headers = {
+    "Content-Type": "application/json",
+    "Connect-Protocol-Version": "1",
+    "x-antigravity-csrf-token": csrf,
+  };
+  for (const method of [
+    "exa.language_server_pb.LanguageServerService/GetUserStatus",
+    "exa.language_server_pb.LanguageServerService/GetCommandModelConfigs",
+  ]) {
+    try {
+      const res = await fetchImpl(`http://${addr}/${method}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const body = await res.json();
+        const parsed = parseAntigravityLsModelPayload(body);
+        if (parsed.length > 0) return parsed;
+        return null;
+      }
+      if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function scanClaudeTranscriptModels(home, limit = 12) {
+  const projectsDir = join(home, ".claude", "projects");
+  if (!existsSync(projectsDir)) return [];
+  const files = listRecentFiles(projectsDir, {
+    maxDepth: 2,
+    filter: (_full, name) => name.endsWith(".jsonl") && !name.startsWith("agent-"),
+    limit,
+  });
+  const seen = new Map();
+  for (const f of files) {
+    const objs = readRecentJsonlObjects(f.path, 64 * 1024);
+    for (let i = objs.length - 1; i >= 0; i--) {
+      const m = objs[i]?.message?.model ?? objs[i]?.model;
+      if (typeof m !== "string") continue;
+      const clean = m.trim();
+      if (!isValidModelToken(clean)) continue;
+      if (!seen.has(clean)) seen.set(clean, clean);
+    }
+  }
+  return [...seen.values()];
+}
+
+function scanCodexRolloutModels(home, limit = 12) {
+  const sessionsDir = join(home, ".codex", "sessions");
+  if (!existsSync(sessionsDir)) return { models: [], effort: null };
+  const files = listRecentFiles(sessionsDir, {
+    maxDepth: 5,
+    filter: (_full, name) => name.startsWith("rollout-") && name.endsWith(".jsonl"),
+    limit,
+  });
+  const seen = new Map();
+  let latestEffort = null;
+  for (const f of files) {
+    const objs = readRecentJsonlObjects(f.path, 64 * 1024);
+    for (let i = 0; i < objs.length; i++) {
+      const obj = objs[i];
+      const payload = obj?.payload;
+      if (!payload || typeof payload !== "object") continue;
+      const m = payload.model;
+      if (typeof m === "string" && isValidModelToken(m.trim()) && !seen.has(m.trim())) {
+        seen.set(m.trim(), m.trim());
+      }
+      const eff = payload.model_reasoning_effort || payload.effort;
+      if (!latestEffort && typeof eff === "string") {
+        const norm = normalizeEffortDisplay(eff);
+        if (norm) latestEffort = norm;
+      }
+    }
+  }
+  return { models: [...seen.values()], effort: latestEffort };
+}
+
+function scanSingleJsonChatModels(dirPath, { maxDepth = 3, fileFilter, extractor, limit = 12 }) {
+  if (!existsSync(dirPath)) return [];
+  const files = listRecentFiles(dirPath, { maxDepth, filter: fileFilter, limit });
+  const seen = new Map();
+  for (const f of files) {
+    const read = readSingleJsonBounded(f.path);
+    if (!read?.data) continue;
+    const found = extractor(read.data);
+    for (const item of found) {
+      const id = typeof item === "string" ? item.trim() : String(item?.id || "").trim();
+      const provider = typeof item === "object" && item ? String(item.provider || "") : "";
+      if (!isValidModelToken(id) || seen.has(id)) continue;
+      seen.set(id, { id, provider });
+    }
+  }
+  return [...seen.values()];
+}
+
+function addUniqueModel(map, entry) {
+  if (!entry || !entry.id) return;
+  const existing = map.get(entry.id);
+  if (!existing) {
+    map.set(entry.id, entry);
+    return;
+  }
+  map.set(entry.id, {
+    ...existing,
+    ...entry,
+    is_default: Boolean(existing.is_default || entry.is_default),
+    efforts: entry.efforts || existing.efforts,
+    default_effort: entry.default_effort || existing.default_effort,
+    quota_remaining: entry.quota_remaining || existing.quota_remaining,
+  });
+}
+
 /**
  * Discovers normalized capabilities for a local harness, stripping all raw local paths
  * and secrets, deriving opaque `projects[].id = sha256(realpath).slice(0, 16)`, and
@@ -1903,7 +2488,7 @@ function sanitizeHooksList(hooksObj, isJynxCheck) {
  */
 export function discoverHarnessCapabilities(
   harnessId,
-  { home = homedir(), plat = platform(), discoveredCwds = [], now = Date.now() } = {},
+  { home = homedir(), plat = platform(), discoveredCwds = [], now = Date.now(), packageJsonPath, liveAntigravityModels = null } = {},
 ) {
   const displayNames = {
     claude: "Claude Code",
@@ -1956,12 +2541,52 @@ export function discoverHarnessCapabilities(
   if (harnessId === "claude") {
     const settings = readJsonNoSymlink(join(home, ".claude", "settings.json")) || {};
     const claudeJson = readJsonNoSymlink(join(home, ".claude.json")) || {};
-    const defaultModel = typeof settings.model === "string" ? settings.model.trim() : "";
-    models = [
-      { id: "sonnet", label: "Claude Sonnet", tier: "balanced", is_default: !defaultModel || defaultModel.includes("sonnet"), controllable: true, scope: "per_turn" },
-      { id: "opus", label: "Claude Opus", tier: "deep", is_default: defaultModel.includes("opus"), controllable: true, scope: "per_turn" },
-      { id: "haiku", label: "Claude Haiku", tier: "fast", is_default: defaultModel.includes("haiku"), controllable: true, scope: "per_turn" },
+    const defaultModel = typeof settings.model === "string" && isValidModelToken(settings.model.trim()) ? settings.model.trim() : "";
+    const defaultEffort = normalizeEffortDisplay(settings.effortLevel) || "Medium";
+    const claudeEfforts = ["Low", "Medium", "High", "Max"];
+    const recentModels = scanClaudeTranscriptModels(home);
+
+    const modelMap = new Map();
+    const coreSpecs = [
+      { id: "sonnet", label: "Claude Sonnet", tier: "balanced", description: "Balanced speed and reasoning for daily work" },
+      { id: "opus", label: "Claude Opus", tier: "deep", description: "Deepest reasoning for complex tasks" },
+      { id: "haiku", label: "Claude Haiku", tier: "fast", description: "Fastest lightweight model for quick tasks" },
     ];
+    const hasCustomExact = Boolean(defaultModel && !["sonnet", "opus", "haiku"].includes(defaultModel));
+    for (const spec of coreSpecs) {
+      const isDef = hasCustomExact ? false : !defaultModel ? spec.id === "sonnet" : defaultModel.includes(spec.id);
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          ...spec,
+          is_default: isDef,
+          controllable: true,
+          scope: "per_turn",
+          efforts: claudeEfforts,
+          default_effort: defaultEffort,
+          effort_controllable: true,
+          provider: "claude",
+        }),
+      );
+    }
+    const extraCandidates = [...(hasCustomExact ? [defaultModel] : []), ...recentModels];
+    for (const mId of extraCandidates) {
+      if (modelMap.has(mId)) continue;
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: hasCustomExact && mId === defaultModel,
+          controllable: true,
+          scope: "per_turn",
+          efforts: claudeEfforts,
+          default_effort: defaultEffort,
+          effort_controllable: true,
+          provider: "claude",
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     modes = [
       {
         id: "plan_mode",
@@ -1981,6 +2606,91 @@ export function discoverHarnessCapabilities(
   } else if (harnessId === "antigravity") {
     const mcp = readJsonNoSymlink(join(home, ".gemini", "config", "mcp_config.json")) || {};
     const agHooks = readJsonNoSymlink(join(home, ".gemini", "config", "hooks.json")) || {};
+    const agCliSettings = readJsonNoSymlink(join(home, ".gemini", "antigravity-cli", "settings.json")) || {};
+    const agSettings = readJsonNoSymlink(join(home, ".gemini", "antigravity", "settings.json")) || {};
+    const configuredModelRaw =
+      (typeof agCliSettings.model === "string" && agCliSettings.model.trim()) ||
+      (typeof agSettings.model === "string" && agSettings.model.trim()) ||
+      "";
+    const configuredEffortRaw =
+      (typeof agCliSettings.effort === "string" && agCliSettings.effort.trim()) ||
+      (typeof agSettings.effort === "string" && agSettings.effort.trim()) ||
+      "";
+    const configuredEffort = normalizeEffortDisplay(configuredEffortRaw);
+    const transcriptModels = scanAntigravityTranscriptModels(home);
+
+    const modelMap = new Map();
+    if (Array.isArray(liveAntigravityModels)) {
+      for (const lm of liveAntigravityModels) {
+        const parsed = parseAntigravityModelAndEffort(lm.rawId);
+        if (!parsed.id) continue;
+        const explicitProvider = lm.provider ? inferProviderForModel(parsed.id, lm.provider) : parsed.provider;
+        const efforts = lm.efforts
+          ? lm.efforts
+          : parsed.id.includes("orchestrator")
+            ? null
+            : explicitProvider === "claude"
+              ? ["Low", "Medium", "High"]
+              : ["Low", "Medium", "High", "XHigh"];
+        addUniqueModel(
+          modelMap,
+          buildModelEntry({
+            id: parsed.id,
+            label: lm.label || "",
+            description: lm.description || "",
+            is_default: Boolean(lm.isDefault),
+            controllable: true,
+            scope: "per_turn",
+            efforts,
+            default_effort: lm.defaultEffort || parsed.observedEffort || configuredEffort || (efforts ? "Medium" : null),
+            effort_controllable: Boolean(efforts && efforts.length > 0),
+            quota_remaining: lm.quotaRemaining,
+            provider: explicitProvider,
+          }),
+        );
+      }
+    }
+
+    const addDiscoveredAg = (rawModel, isDefault = false) => {
+      const parsed = parseAntigravityModelAndEffort(rawModel);
+      if (!parsed.id) return;
+      const existing = modelMap.get(parsed.id);
+      if (existing) {
+        if (isDefault && !existing.is_default) existing.is_default = true;
+        if (parsed.observedEffort && !existing.default_effort) existing.default_effort = parsed.observedEffort;
+        return;
+      }
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: parsed.id,
+          is_default: isDefault,
+          controllable: true,
+          scope: "per_turn",
+          efforts: parsed.efforts,
+          default_effort: parsed.observedEffort || configuredEffort || (parsed.efforts ? "Medium" : null),
+          effort_controllable: Boolean(parsed.efforts && parsed.efforts.length > 0),
+          provider: parsed.provider,
+        }),
+      );
+    };
+
+    if (configuredModelRaw) {
+      addDiscoveredAg(configuredModelRaw, true);
+    }
+    for (let i = 0; i < transcriptModels.length; i++) {
+      addDiscoveredAg(
+        transcriptModels[i].observedEffort
+          ? `${transcriptModels[i].id}-${transcriptModels[i].observedEffort.toLowerCase()}`
+          : transcriptModels[i].id,
+        false,
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
+    if (models.length > 0 && !models.some((m) => m.is_default)) {
+      models[0].is_default = true;
+    }
+
     plugins = [
       ...sanitizeMcpServerNames(mcp.mcpServers),
       ...listSkillDirEntries(join(home, ".gemini", "config", "skills")),
@@ -1997,11 +2707,33 @@ export function discoverHarnessCapabilities(
         rawToml = "";
       }
     }
-    const modelMatch = rawToml.match(/^\s*model\s*=\s*"([^"]+)"/m);
-    const defaultModel = modelMatch ? modelMatch[1].trim() : "gpt-5";
-    models = [
-      { id: defaultModel, label: defaultModel, tier: "balanced", is_default: true, controllable: true, scope: "per_turn" },
-    ];
+    const modelMatch = rawToml.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+    const effortMatch = rawToml.match(/^\s*model_reasoning_effort\s*=\s*["']([^"']+)["']/m);
+    const rolloutInfo = scanCodexRolloutModels(home);
+    const defaultModel =
+      (modelMatch && isValidModelToken(modelMatch[1].trim()) ? modelMatch[1].trim() : "") ||
+      rolloutInfo.models[0] ||
+      "gpt-5";
+    const defaultEffort = normalizeEffortDisplay(effortMatch?.[1]) || rolloutInfo.effort || "Medium";
+    const codexEfforts = ["Low", "Medium", "High", "XHigh"];
+
+    const modelMap = new Map();
+    for (const mId of [defaultModel, ...rolloutInfo.models]) {
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: mId === defaultModel,
+          controllable: true,
+          scope: "per_turn",
+          efforts: codexEfforts,
+          default_effort: defaultEffort,
+          effort_controllable: true,
+          provider: "openai",
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     const mcpNames = [];
     for (const m of rawToml.matchAll(/^\s*\[mcp_servers\.([^\]]+)\]/gm)) {
       const name = redactSecrets(m[1].trim()).slice(0, 60);
@@ -2019,6 +2751,60 @@ export function discoverHarnessCapabilities(
   } else if (harnessId === "grok-build") {
     const mcp = readJsonNoSymlink(join(home, ".cursor", "mcp.json")) || {};
     const cursorHooks = readJsonNoSymlink(join(home, ".cursor", "hooks.json")) || {};
+    const cliCfg = readJsonNoSymlink(join(home, ".cursor", "cli-config.json")) || {};
+    const cursorSettings = readJsonNoSymlink(join(home, ".cursor", "settings.json")) || {};
+    const grokSettings = readJsonNoSymlink(join(home, ".grok", "settings.json")) || {};
+    const configuredModel =
+      (typeof cliCfg.model === "string" && cliCfg.model.trim()) ||
+      (typeof cliCfg.defaultModel === "string" && cliCfg.defaultModel.trim()) ||
+      (typeof cursorSettings.model === "string" && cursorSettings.model.trim()) ||
+      (typeof grokSettings.model === "string" && grokSettings.model.trim()) ||
+      "";
+    const transcriptModels = [];
+    const cursorProjectsDir = join(home, ".cursor", "projects");
+    if (existsSync(cursorProjectsDir)) {
+      const files = listRecentFiles(cursorProjectsDir, {
+        maxDepth: 4,
+        filter: (full, name) => full.includes("agent-transcripts") && (name.endsWith(".jsonl") || name.endsWith(".json")),
+        limit: 12,
+      });
+      for (const f of files) {
+        if (f.path.endsWith(".jsonl")) {
+          for (const obj of readRecentJsonlObjects(f.path, 64 * 1024)) {
+            const m = obj.model || obj.message?.model || obj.modelName;
+            if (typeof m === "string" && isValidModelToken(m.trim())) transcriptModels.push(m.trim());
+          }
+        } else {
+          const read = readSingleJsonBounded(f.path);
+          const arr = Array.isArray(read?.data) ? read.data : Array.isArray(read?.data?.messages) ? read.data.messages : [];
+          for (const item of arr) {
+            const m = item?.model || item?.modelName;
+            if (typeof m === "string" && isValidModelToken(m.trim())) transcriptModels.push(m.trim());
+          }
+          if (typeof read?.data?.model === "string" && isValidModelToken(read.data.model.trim())) {
+            transcriptModels.push(read.data.model.trim());
+          }
+        }
+      }
+    }
+    const modelMap = new Map();
+    for (const mId of [...(configuredModel ? [configuredModel] : []), ...transcriptModels]) {
+      const prov = inferProviderForModel(mId);
+      const eff = defaultEffortsForModel(mId, prov);
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: configuredModel ? mId === configuredModel : modelMap.size === 0,
+          controllable: true,
+          scope: "per_turn",
+          efforts: eff,
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = [
       ...sanitizeMcpServerNames(mcp.mcpServers),
       ...listSkillDirEntries(join(home, ".cursor", "skills")),
@@ -2026,8 +2812,34 @@ export function discoverHarnessCapabilities(
     hooks = sanitizeHooksList(cursorHooks.hooks, (_ev, val) => JSON.stringify(val).includes(".jynx"));
   } else if (harnessId === "gemini") {
     const settings = readJsonNoSymlink(join(home, ".gemini", "settings.json")) || {};
-    const defaultModel = typeof settings.model === "string" ? settings.model.trim() : "gemini-2.5-pro";
-    models = [{ id: defaultModel, label: defaultModel, tier: "balanced", is_default: true, controllable: true, scope: "per_turn" }];
+    const cfgModel =
+      (typeof settings.model === "string" && settings.model.trim()) ||
+      (typeof settings.model?.name === "string" && settings.model.name.trim()) ||
+      (typeof settings.general?.model === "string" && settings.general.model.trim()) ||
+      "";
+    const recentModels = scanSingleJsonChatModels(join(home, ".gemini", "tmp"), {
+      maxDepth: 3,
+      fileFilter: (full, name) => basename(dirname(full)) === "chats" && name.startsWith("session-") && name.endsWith(".json"),
+      extractor: (data) => (Array.isArray(data?.messages) ? data.messages.map((m) => m?.model).filter(Boolean) : []),
+    });
+    const defaultModel = isValidModelToken(cfgModel) ? cfgModel : recentModels[0]?.id || "gemini-2.5-pro";
+    const modelMap = new Map();
+    for (const mId of [defaultModel, ...recentModels.map((r) => r.id)]) {
+      const eff = defaultEffortsForModel(mId, "gemini");
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: mId === defaultModel,
+          controllable: true,
+          scope: "per_turn",
+          efforts: eff,
+          effort_controllable: false,
+          provider: "gemini",
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = [
       ...sanitizeMcpServerNames(settings.mcpServers),
       ...listSkillDirEntries(join(home, ".gemini", "skills")),
@@ -2035,34 +2847,221 @@ export function discoverHarnessCapabilities(
     hooks = sanitizeHooksList(settings.hooks, (_ev, val) => JSON.stringify(val).includes(".jynx"));
   } else if (harnessId === "opencode") {
     const cfg = readJsonNoSymlink(join(home, ".config", "opencode", "opencode.json")) || {};
-    if (typeof cfg.model === "string" && cfg.model.trim()) {
-      models = [{ id: cfg.model.trim(), label: cfg.model.trim(), tier: "balanced", is_default: true, controllable: true, scope: "per_turn" }];
+    const msgRoot = join(home, ".local", "share", "opencode", "storage", "message");
+    const discovered = [];
+    if (existsSync(msgRoot)) {
+      try {
+        const sessionDirs = readdirSync(msgRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
+        for (const d of sessionDirs.slice(0, 12)) {
+          const items = scanSingleJsonChatModels(join(msgRoot, d.name), {
+            maxDepth: 1,
+            fileFilter: (_full, name) => name.endsWith(".json"),
+            extractor: (m) => (typeof m?.modelID === "string" ? [{ id: m.modelID, provider: m.providerID || "" }] : []),
+            limit: 12,
+          });
+          discovered.push(...items);
+        }
+      } catch {
+        // Ignore unreadable opencode storage.
+      }
     }
+    const cfgModels = [cfg.model, cfg.small_model].filter((m) => typeof m === "string" && isValidModelToken(m.trim())).map((m) => ({ id: m.trim(), provider: "" }));
+    const defaultEffort = normalizeEffortDisplay(cfg.reasoningEffort || cfg.effort);
+    const modelMap = new Map();
+    for (const item of [...cfgModels, ...discovered]) {
+      const prov = inferProviderForModel(item.id, item.provider);
+      const eff = defaultEffortsForModel(item.id, prov);
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: item.id,
+          is_default: cfgModels.length > 0 ? item.id === cfgModels[0].id : modelMap.size === 0,
+          controllable: true,
+          scope: "per_turn",
+          efforts: eff,
+          default_effort: defaultEffort,
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = sanitizeMcpServerNames(cfg.mcp);
   } else if (harnessId === "vscode") {
-    const mcp = readJsonNoSymlink(join(vsCodeUserDir(home, plat), "mcp.json")) || {};
+    const codeUser = vsCodeUserDir(home, plat);
+    const mcp = readJsonNoSymlink(join(codeUser, "mcp.json")) || {};
+    const vscSettings = readJsonOrJsoncNoSymlink(join(codeUser, "settings.json")) || {};
+    const cfgModel =
+      typeof vscSettings["github.copilot.selectedCompletionModel"] === "string"
+        ? vscSettings["github.copilot.selectedCompletionModel"].trim()
+        : "";
+    const recentModels = scanSingleJsonChatModels(join(codeUser, "workspaceStorage"), {
+      maxDepth: 3,
+      fileFilter: (full, name) => basename(dirname(full)) === "chatSessions" && name.endsWith(".json"),
+      extractor: (data) => (Array.isArray(data?.requests) ? data.requests.map((r) => r?.modelId).filter(Boolean) : []),
+    });
+    const modelMap = new Map();
+    for (const mId of [...(isValidModelToken(cfgModel) ? [cfgModel] : []), ...recentModels.map((r) => r.id)]) {
+      const prov = inferProviderForModel(mId);
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: modelMap.size === 0,
+          controllable: false,
+          scope: "new_session",
+          efforts: defaultEffortsForModel(mId, prov),
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = sanitizeMcpServerNames(mcp.servers);
   } else if (harnessId === "cline") {
-    const mcp = readJsonNoSymlink(
-      join(vsCodeUserDir(home, plat), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
-    ) || {};
+    const clineRoot = join(vsCodeUserDir(home, plat), "globalStorage", "saoudrizwan.claude-dev");
+    const mcp = readJsonNoSymlink(join(clineRoot, "settings", "cline_mcp_settings.json")) || {};
+    const state = readJsonNoSymlink(join(clineRoot, "state", "globalState.json")) || {};
+    const cfgEffort = normalizeEffortDisplay(state.reasoningEffort);
+    const cfgModels = [
+      state.actModeApiModelId,
+      state.planModeApiModelId,
+      state.apiModelId,
+      state.anthropicApiModelId,
+      state.openAiModelId,
+    ]
+      .filter((m) => typeof m === "string" && isValidModelToken(m.trim()))
+      .map((m) => m.trim());
+    const recentModels = scanSingleJsonChatModels(join(clineRoot, "tasks"), {
+      maxDepth: 2,
+      fileFilter: (_full, name) => name === "api_conversation_history.json",
+      extractor: (data) => (Array.isArray(data) ? data.map((m) => m?.model).filter(Boolean) : []),
+    });
+    const modelMap = new Map();
+    for (const mId of [...cfgModels, ...recentModels.map((r) => r.id)]) {
+      const prov = inferProviderForModel(mId, typeof state.apiProvider === "string" ? state.apiProvider : "");
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: modelMap.size === 0,
+          controllable: false,
+          scope: "new_session",
+          efforts: defaultEffortsForModel(mId, prov),
+          default_effort: cfgEffort,
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   } else if (harnessId === "roo") {
-    const mcp = readJsonNoSymlink(
-      join(vsCodeUserDir(home, plat), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
-    ) || {};
+    const rooRoot = join(vsCodeUserDir(home, plat), "globalStorage", "rooveterinaryinc.roo-cline");
+    const mcp = readJsonNoSymlink(join(rooRoot, "settings", "mcp_settings.json")) || {};
+    const state = readJsonNoSymlink(join(rooRoot, "state", "globalState.json")) || {};
+    const cfgEffort = normalizeEffortDisplay(state.reasoningEffort);
+    const cfgModels = [state.apiModelId, state.openAiModelId, state.model]
+      .filter((m) => typeof m === "string" && isValidModelToken(m.trim()))
+      .map((m) => m.trim());
+    const recentModels = scanSingleJsonChatModels(join(rooRoot, "tasks"), {
+      maxDepth: 2,
+      fileFilter: (_full, name) => name === "api_conversation_history.json",
+      extractor: (data) => (Array.isArray(data) ? data.map((m) => m?.model).filter(Boolean) : []),
+    });
+    const modelMap = new Map();
+    for (const mId of [...cfgModels, ...recentModels.map((r) => r.id)]) {
+      const prov = inferProviderForModel(mId, typeof state.apiProvider === "string" ? state.apiProvider : "");
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: modelMap.size === 0,
+          controllable: false,
+          scope: "new_session",
+          efforts: defaultEffortsForModel(mId, prov),
+          default_effort: cfgEffort,
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   } else if (harnessId === "windsurf") {
-    const mcp = readJsonNoSymlink(join(home, ".codeium", "windsurf", "mcp_config.json")) || {};
+    const wsRoot = join(home, ".codeium", "windsurf");
+    const mcp = readJsonNoSymlink(join(wsRoot, "mcp_config.json")) || {};
+    const userSettings = readJsonNoSymlink(join(wsRoot, "user_settings.json")) || readJsonNoSymlink(join(wsRoot, "settings.json")) || {};
+    const cfgModel = typeof userSettings.model === "string" ? userSettings.model.trim() : "";
+    const recentModels = [];
+    const cascadeDir = join(wsRoot, "cascade");
+    if (existsSync(cascadeDir)) {
+      const files = listRecentFiles(cascadeDir, {
+        maxDepth: 2,
+        filter: (_full, name) => name.endsWith(".json") || name.endsWith(".jsonl"),
+        limit: 12,
+      });
+      for (const f of files) {
+        if (f.path.endsWith(".jsonl")) {
+          for (const obj of readRecentJsonlObjects(f.path, 64 * 1024)) {
+            const m = obj.model || obj.modelId;
+            if (typeof m === "string" && isValidModelToken(m.trim())) recentModels.push(m.trim());
+          }
+        } else {
+          const read = readSingleJsonBounded(f.path);
+          if (typeof read?.data?.model === "string" && isValidModelToken(read.data.model.trim())) {
+            recentModels.push(read.data.model.trim());
+          }
+          const arr = Array.isArray(read?.data) ? read.data : Array.isArray(read?.data?.messages) ? read.data.messages : Array.isArray(read?.data?.turns) ? read.data.turns : [];
+          for (const item of arr) {
+            const m = item?.model || item?.modelId;
+            if (typeof m === "string" && isValidModelToken(m.trim())) recentModels.push(m.trim());
+          }
+        }
+      }
+    }
+    const modelMap = new Map();
+    for (const mId of [...(isValidModelToken(cfgModel) ? [cfgModel] : []), ...recentModels]) {
+      const prov = inferProviderForModel(mId);
+      addUniqueModel(
+        modelMap,
+        buildModelEntry({
+          id: mId,
+          is_default: modelMap.size === 0,
+          controllable: false,
+          scope: "new_session",
+          efforts: defaultEffortsForModel(mId, prov),
+          effort_controllable: false,
+          provider: prov,
+        }),
+      );
+    }
+    models = [...modelMap.values()].slice(0, 20);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   }
+
+  const cliVersion = readCliVersion(packageJsonPath);
+  const hookVersion = detectInstalledHookVersion(home);
 
   const rawManifest = {
     schema_version: 1,
     harness_id: harnessId,
     display_name: displayNames[harnessId] || harnessId,
     supports_history_sync: true,
-    supports_remote_launch: ["claude", "antigravity", "codex", "grok-build", "gemini", "opencode"].includes(harnessId),
+    supports_remote_launch: [
+      "claude",
+      "antigravity",
+      "codex",
+      "grok-build",
+      "gemini",
+      "opencode",
+      "windsurf",
+      "vscode",
+      "cline",
+      "roo",
+    ].includes(harnessId),
+    ...(cliVersion ? { cli_version: cliVersion } : {}),
+    ...(hookVersion ? { hook_version: hookVersion } : {}),
     models,
     modes,
     projects: [...projectsMap.values()].slice(0, 25),
@@ -2184,7 +3183,9 @@ export async function syncHarnessHistory({
   plat = platform(),
   source = "hook",
   force = false,
+  env = process.env,
   fetchImpl = globalThis.fetch,
+  registryDoc = undefined,
 } = {}) {
   if (!harness || !HARNESS_IDS.includes(harness)) {
     return { ok: false, reason: "unsupported_harness" };
@@ -2203,7 +3204,8 @@ export async function syncHarnessHistory({
     lockPath,
     async () => {
       const cursorDoc = readCursorFile(harness, home);
-      const collectorArgs = { home, plat, cursorDoc, sessionId, sessionName: session, cwd, transcriptPath };
+      const loadedRegistryDoc = registryDoc !== undefined ? registryDoc : readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
+      const collectorArgs = { home, plat, cursorDoc, registryDoc: loadedRegistryDoc, sessionId, sessionName: session, cwd, transcriptPath };
 
       let sessions = [];
       switch (harness) {
@@ -2259,11 +3261,15 @@ export async function syncHarnessHistory({
             ? safeProjectLabel(item.cwd, home) || manifestDisplayName(harness)
             : item.sessionName;
         if (turnsWithSource.length > 0) {
+          const mergedMeta = {
+            ...(item.meta || {}),
+            ...(harness ? { harness } : {}),
+          };
           const payload = {
             session: safeSessionName.slice(0, 40),
             ...(item.externalId ? { external_id: item.externalId } : {}),
             ...(previousSession && previousSession !== safeSessionName ? { previous_session: previousSession.slice(0, 40) } : {}),
-            ...(item.meta && Object.keys(item.meta).length > 0 ? { meta: sanitizeCapabilitiesManifest(item.meta, home) } : {}),
+            ...(Object.keys(mergedMeta).length > 0 ? { meta: sanitizeCapabilitiesManifest(mergedMeta, home) } : {}),
           };
           const res = await postHistoryBatches(conn, payload, turnsWithSource, fetchImpl);
           uploadOk = res.ok;
@@ -2300,7 +3306,17 @@ export async function syncHarnessHistory({
       }
 
       // Capabilities discovery + 24h heartbeat cache
-      const manifest = discoverHarnessCapabilities(harness, { home, plat, discoveredCwds, now });
+      const liveAntigravityModels =
+        harness === "antigravity"
+          ? await discoverLiveAntigravityModels({ env, fetchImpl }).catch(() => null)
+          : null;
+      const manifest = discoverHarnessCapabilities(harness, {
+        home,
+        plat,
+        discoveredCwds,
+        now,
+        liveAntigravityModels,
+      });
       const capHash = stableManifestHash(manifest);
       const capStale = now - Number(cursorDoc.last_capabilities_at || 0) >= CAPABILITY_HEARTBEAT_MS;
       let capabilitiesUpdated = false;
@@ -2357,12 +3373,15 @@ export async function runHistorySyncSweep({
   plat = platform(),
   harnesses = HARNESS_IDS,
   force = false,
+  env = process.env,
   fetchImpl = globalThis.fetch,
+  registryDoc = undefined,
 } = {}) {
   const lockPath = join(home, ".jynx", "sweep.lock");
   const { acquired, result } = await withFileLock(
     lockPath,
     async () => {
+      const registryDoc = readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
       const results = [];
       for (const harness of harnesses) {
         const conn = resolveHarnessConnection(harness, { home, plat });
@@ -2374,7 +3393,9 @@ export async function runHistorySyncSweep({
             plat,
             source: "sweep",
             force,
+            env,
             fetchImpl,
+            registryDoc,
           });
           results.push(r);
         } catch (err) {

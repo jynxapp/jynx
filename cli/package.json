@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.9.0",
+  "version": "1.9.2",
   "description": "Layer Jynx hands-free voice control, Composable Automation Chains ([FLOW_ACTION] bridge), and per-session routing on top of Claude, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code, Gemini, and OpenCode in one command",
   "type": "module",
   "license": "MIT",

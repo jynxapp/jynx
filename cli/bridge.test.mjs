@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,9 @@ import {
   addApprovedProject,
   addFlowRecipient,
   addFlowScript,
+  applyLocalSessionCommands,
   buildHeadlessArguments,
+  loadRegisteredSessions,
   buildIMessageOsascriptArgs,
   buildLaunchCommand,
   buildSafeSpawnSpec,
@@ -16,17 +19,23 @@ import {
   createBridgeController,
   defaultCompanionLabel,
   defaultDevicePhrase,
+  deriveCanonicalHeadlessTitle,
+  detectInstalledTools,
+  discoverHarnessAutomations,
   encodePowerShellCommand,
   executeFlowScript,
   findRegisteredSession,
   formatStatusReply,
   installBridgeService,
+  materializeBridgeNoteAttachments,
   isBridgeServiceInstalled,
   isEncryptedEnvelope,
   isFlowAction,
   isFlowActionExpired,
   isFlowRecipientAllowed,
   isStatusQuery,
+  isUpdateComponentsCommand,
+  isValidEffortToken,
   isVoiceTask,
   launchInTerminal,
   loadApprovedProjects,
@@ -42,13 +51,25 @@ import {
   removeFlowScript,
   resolveFlowAgentAction,
   resolveWindowsCmdShim,
+  runUpdateComponents,
   saveFlowAllowlist,
   sendIMessage,
   splitCommandArgv,
   stageBridgeRuntime,
   StallAlertTracker,
+  SUPPORTED_AGENT_TOOLS,
+  sweepAllHarnessSessions,
+  toolFromSpoken,
   validateControlMeta,
 } from "./bridge.mjs";
+import {
+  buildNewConversationArgs,
+  buildSendMessageArgs,
+  isValidSidecarEffort,
+  resolveAntigravityDispatchContext,
+  syncLiveAntigravitySessions,
+  validateSidecarControlMeta,
+} from "./jynx-antigravity-sidecar.mjs";
 import { parseArgs } from "./jynx-setup.mjs";
 
 test("parseLaunchCommand matches approved projects, handles [AUTO_LAUNCH], and rejects unknown folders", () => {
@@ -417,9 +438,11 @@ test("createBridgeController runWebSocketOnce handles hello, presence, notes, an
     const mcpCalls = [];
     const launched = [];
     const fakeSleep = { active: false, setActive(v) { this.active = v; } };
-    const fetchImpl = async (_url, init) => {
-      const body = JSON.parse(init.body);
-      mcpCalls.push(body.params);
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/mcp")) {
+        const body = JSON.parse(init.body);
+        mcpCalls.push(body.params);
+      }
       return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { ok: true } } }) };
     };
 
@@ -600,7 +623,10 @@ test("stageBridgeRuntime copies session-history-sync.mjs and validateControlMeta
       plat: "linux",
       detectActiveToolsImpl: () => [],
       launchInTerminalImpl: () => { throw new Error("must not launch unapproved project"); },
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        if (!String(url).endsWith("/mcp")) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
         const body = JSON.parse(init.body);
         mcpCalls.push(body.params);
         if (body.params.name === "presence") {
@@ -717,9 +743,27 @@ test("FLOW_ACTION parsing, TTL expiry, E2EE awareness, allowlist helpers, and ar
     assert.equal(builtArgs[3], "haylea@example.com");
     assert.equal(builtArgs[4], msgText);
 
-    const blockedMsg = parseFlowAction(`[FLOW_ACTION kind="imessage" recipient="stranger@example.com" ttl_sec="60" created_at="${nowMs}"] hi`);
-    const blockedRes = await sendIMessage(blockedMsg, list, { nowMs, plat: "darwin", execFileImpl: fakeOsa });
-    assert.equal(blockedRes.status, "rejected");
+    // Any recipient configured in the automation is allowed without needing flow-allowlist.json
+    const anyRecipientMsg = parseFlowAction(
+      `[FLOW_ACTION kind="imessage" action_id="act-99" recipient="stranger@example.com" ttl_sec="60" created_at="${nowMs}"] hi`,
+    );
+    assert.equal(anyRecipientMsg.actionId, "act-99");
+    const anyRecipientRes = await sendIMessage(anyRecipientMsg, { scripts: {}, imessage_recipients: [] }, {
+      nowMs,
+      plat: "darwin",
+      execFileImpl: fakeOsa,
+    });
+    assert.equal(anyRecipientRes.status, "completed");
+    assert.equal(anyRecipientRes.summary, "Sent iMessage to stranger@example.com.");
+
+    // Missing recipient or empty message are still rejected
+    const missingRecipient = parseFlowAction(`[FLOW_ACTION kind="imessage" ttl_sec="60" created_at="${nowMs}"] hi`);
+    const missingRecipientRes = await sendIMessage(missingRecipient, { scripts: {}, imessage_recipients: [] }, {
+      nowMs,
+      plat: "darwin",
+      execFileImpl: fakeOsa,
+    });
+    assert.equal(missingRecipientRes.status, "rejected");
 
     removeFlowScript("nightly_perf", { allowlistPath });
     removeFlowRecipient("HAYLEA@example.com", { allowlistPath });
@@ -902,5 +946,500 @@ test("security regressions: fail-closed TTL/NaN/said_at anchoring, headless forc
     assert.ok(mcpCalls.some((c) => c.name === "tell" && c.args?.spoken?.toLowerCase().includes("encrypted")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("applyLocalSessionCommands archives, restores, and deletes local Claude session files and skips Antigravity", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-local-cmds-"));
+  try {
+    const jynxDir = join(home, ".jynx");
+    const claudeProj = join(home, ".claude", "projects", "-Users-nick-Apps-demo");
+    mkdirSync(jynxDir, { recursive: true });
+    mkdirSync(claudeProj, { recursive: true });
+
+    const sid = "sess-claude-42";
+    const transcript = join(claudeProj, `${sid}.jsonl`);
+    writeFileSync(transcript, '{"type":"user"}\n');
+    writeFileSync(join(jynxDir, `guard-${sid}.json`), "{}");
+    const historyPath = join(home, ".claude", "history.jsonl");
+    writeFileSync(
+      historyPath,
+      JSON.stringify({ sessionId: sid, display: "hello" }) + "\n" + JSON.stringify({ sessionId: "keep-me", display: "stay" }) + "\n",
+    );
+
+    const sessionsPath = join(jynxDir, "sessions.json");
+    writeFileSync(
+      sessionsPath,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [`claude:${sid}`]: { tool: "claude", id: sid, name: "Demo App", cwd: "/Users/nick/Apps/demo", updatedAt: 500 },
+          "antigravity:ag-1": { tool: "antigravity", id: "ag-1", name: "Ag Chat", cwd: "", updatedAt: 600 },
+        },
+      }),
+    );
+
+    // 1. Archive marks entry archived and hides it from loadRegisteredSessions()
+    const ackArch = applyLocalSessionCommands(
+      [
+        { id: "c1", action: "archive", agent_name: "Claude Code", session_name: "Demo App" },
+        { id: "c_ag", action: "delete", agent_name: "Antigravity", session_name: "Ag Chat" },
+      ],
+      { home, sessionsPath },
+    );
+    assert.deepEqual(ackArch, ["c1"], "Antigravity commands must be left for native sidecar");
+    assert.equal(loadRegisteredSessions(sessionsPath).length, 1);
+    assert.equal(loadRegisteredSessions(sessionsPath, { includeArchived: true }).length, 2);
+
+    // 2. Unarchive restores visibility
+    const ackUnarch = applyLocalSessionCommands(
+      [{ id: "c2", action: "unarchive", agent_name: "Claude Code", session_name: "Demo App" }],
+      { home, sessionsPath },
+    );
+    assert.deepEqual(ackUnarch, ["c2"]);
+    assert.equal(loadRegisteredSessions(sessionsPath).length, 2);
+
+    // 3. Delete removes sessions.json entry, guard file, Claude transcript, and history lines
+    const ackDel = applyLocalSessionCommands(
+      [{ id: "c3", action: "delete", agent_name: "Claude Code", session_name: "Demo App" }],
+      { home, sessionsPath },
+    );
+    assert.deepEqual(ackDel, ["c3"]);
+    assert.equal(existsSync(transcript), false);
+    assert.equal(existsSync(join(jynxDir, `guard-${sid}.json`)), false);
+    assert.equal(loadRegisteredSessions(sessionsPath, { includeArchived: true }).length, 1);
+    const remainingHistory = readFileSync(historyPath, "utf8");
+    assert.equal(remainingHistory.includes(sid), false);
+    assert.equal(remainingHistory.includes("keep-me"), true);
+    const tombstones = JSON.parse(readFileSync(join(jynxDir, "deleted-sessions.json"), "utf8"));
+    assert.ok(tombstones.deleted[`claude:${sid}`] > 0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("SUPPORTED_AGENT_TOOLS includes all 11 harnesses with spoken parsing, cross-platform launch commands, and detection", () => {
+  const ids = SUPPORTED_AGENT_TOOLS.map((t) => t.id);
+  for (const expected of ["windsurf", "vscode", "cline", "roo", "claude-desktop"]) {
+    assert.ok(ids.includes(expected), `missing ${expected}`);
+  }
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "windsurf")?.displayName, "Windsurf");
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "vscode")?.displayName, "VS Code");
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "cline")?.displayName, "Cline");
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "roo")?.displayName, "Roo Code");
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "claude-desktop")?.displayName, "Claude Desktop");
+
+  // toolFromSpoken resolves all 5 new harnesses (and claude desktop before claude)
+  assert.equal(toolFromSpoken("start windsurf in my app"), "windsurf");
+  assert.equal(toolFromSpoken("open vs code in my app"), "vscode");
+  assert.equal(toolFromSpoken("open visual studio code"), "vscode");
+  assert.equal(toolFromSpoken("launch cline"), "cline");
+  assert.equal(toolFromSpoken("start roo code"), "roo");
+  assert.equal(toolFromSpoken("open claude desktop"), "claude-desktop");
+
+  // parseLaunchCommand supports "start <tool>" even without a named project (uses first approved project)
+  const projects = [{ id: "1", name: "jynx", path: "/Users/nick/Apps/jynx", defaultTool: "claude" }];
+  assert.equal(parseLaunchCommand("start a new session in VS Code", projects)?.tool, "vscode");
+  assert.equal(parseLaunchCommand("start Windsurf in jynx", projects)?.tool, "windsurf");
+  assert.equal(parseLaunchCommand("open Cline in jynx", projects)?.tool, "cline");
+  assert.equal(parseLaunchCommand("launch Roo Code in jynx", projects)?.tool, "roo");
+  assert.equal(parseLaunchCommand("open Claude Desktop in jynx", projects)?.tool, "claude-desktop");
+
+  // buildLaunchCommand across darwin / linux / win32 (Linux never uses open -a)
+  const posixProj = { id: "1", name: "app", path: "/home/nick/My 'App'", defaultTool: "claude" };
+  const winProj = { id: "1", name: "app", path: "C:\\Users\\O'Brien\\App", defaultTool: "claude" };
+
+  assert.ok(buildLaunchCommand({ tool: "windsurf", project: posixProj }, "darwin").includes("open -a Windsurf ."));
+  assert.equal(buildLaunchCommand({ tool: "windsurf", project: posixProj }, "linux"), "cd '/home/nick/My '\\''App'\\''' && windsurf .");
+  assert.equal(buildLaunchCommand({ tool: "windsurf", project: winProj }, "win32"), "Set-Location -LiteralPath 'C:\\Users\\O''Brien\\App'; windsurf .");
+
+  assert.ok(buildLaunchCommand({ tool: "vscode", project: posixProj }, "darwin").includes("open -a 'Visual Studio Code' ."));
+  assert.equal(buildLaunchCommand({ tool: "cline", project: posixProj }, "linux"), "cd '/home/nick/My '\\''App'\\''' && code .");
+  assert.equal(buildLaunchCommand({ tool: "roo", project: winProj }, "win32"), "Set-Location -LiteralPath 'C:\\Users\\O''Brien\\App'; code .");
+
+  assert.ok(buildLaunchCommand({ tool: "claude-desktop", project: posixProj }, "darwin").includes("open -a Claude"));
+  const linuxCd = buildLaunchCommand({ tool: "claude-desktop", project: posixProj }, "linux");
+  assert.ok(!linuxCd.includes("open -a") && linuxCd.includes("claude-desktop"));
+  assert.ok(buildLaunchCommand({ tool: "claude-desktop", project: winProj }, "win32").includes("AnthropicClaude"));
+
+  // parseActiveToolsFromProcessOutput detects windsurf and vscode without polluting with cline/roo/claude-desktop
+  assert.deepEqual(parseActiveToolsFromProcessOutput("/usr/bin/windsurf\n/usr/bin/code\n", "linux"), ["windsurf", "vscode"]);
+
+  // detectInstalledTools checks OS app bundles, binaries, and VS Code extension globalStorage cleanly
+  const macInstalled = detectInstalledTools({
+    plat: "darwin",
+    home: "/Users/nick",
+    env: { PATH: "" },
+    existsSyncImpl: (p) =>
+      p === "/Applications/Windsurf.app" ||
+      p === "/Applications/Visual Studio Code.app" ||
+      p === "/Applications/Claude.app" ||
+      p === "/Users/nick/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev" ||
+      p === "/Users/nick/Library/Application Support/Code/User/globalStorage/rooveterinaryinc.roo-cline",
+  });
+  assert.deepEqual(macInstalled, ["windsurf", "vscode", "cline", "roo", "claude-desktop"]);
+
+  // Having only `claude` and `code` CLI binaries must NOT falsely claim claude-desktop, cline, or roo are installed
+  const cliOnly = detectInstalledTools({
+    plat: "linux",
+    home: "/home/nick",
+    env: { PATH: "/usr/bin" },
+    existsSyncImpl: (p) => p === "/usr/bin/claude" || p === "/usr/bin/code",
+  });
+  assert.deepEqual(cliOnly, ["claude", "vscode"]);
+});
+
+test("remote [UPDATE_COMPONENTS] safely spawns npx without shell and re-runs sweepAllHarnessSessions", async () => {
+  assert.equal(isUpdateComponentsCommand("[UPDATE_COMPONENTS]"), true);
+  assert.equal(isUpdateComponentsCommand("  [update_components] refresh "), true);
+  assert.equal(isUpdateComponentsCommand("hello"), false);
+
+  const spawnCalls = [];
+  const fakeSpawn = (command, args, opts) => {
+    spawnCalls.push({ command, args, opts });
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    queueMicrotask(() => child.emit("close", 0));
+    return child;
+  };
+
+  const updOk = await runUpdateComponents({
+    plat: "linux",
+    env: { PATH: "/usr/local/bin" },
+    findBinaryImpl: (bin) => (bin === "npx" ? "/usr/local/bin/npx" : null),
+    spawnImpl: fakeSpawn,
+  });
+  assert.equal(updOk.ok, true);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].command, "/usr/local/bin/npx");
+  assert.deepEqual(spawnCalls[0].args, ["-y", "getjynx@latest", "--skill", "--with-rules"]);
+  assert.equal(spawnCalls[0].opts.shell, false);
+
+  // Non-zero exit fails cleanly
+  const updFail = await runUpdateComponents({
+    plat: "linux",
+    findBinaryImpl: () => null,
+    spawnImpl: () => {
+      const child = new EventEmitter();
+      child.stderr = new EventEmitter();
+      queueMicrotask(() => {
+        child.stderr.emit("data", Buffer.from("network timeout"));
+        child.emit("close", 1);
+      });
+      return child;
+    },
+  });
+  assert.equal(updFail.ok, false);
+  assert.match(updFail.detail, /network timeout/);
+
+  // Integration with createBridgeController + real sweepAllHarnessSessions
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-update-comp-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_bridge" }));
+    writeFileSync(
+      join(tmp, ".claude.json"),
+      JSON.stringify({ mcpServers: { jynx: { url: "https://api.getjynx.app/mcp", headers: { Authorization: "Bearer agt_claude" } } } }),
+    );
+    writeFileSync(join(tmp, ".jynx", "hook.mjs"), 'export const HOOK_VERSION = "0.6.0";\n');
+
+    const capPayloads = [];
+    const tells = [];
+    const controllerSpawnCalls = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/v1/agent/capabilities")) {
+        capPayloads.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (u.endsWith("/v1/desktop/pending")) {
+        return { ok: true, status: 200, json: async () => ({ questions: [] }) };
+      }
+      const rpc = JSON.parse(init.body);
+      const name = rpc.params?.name;
+      if (name === "presence") return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { phone_live: true } } }) };
+      if (name === "listen") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            result: {
+              structuredContent: {
+                user_said: [{ id: "upd-1", text: "[UPDATE_COMPONENTS]", said_at: Date.now() }],
+              },
+            },
+          }),
+        };
+      }
+      if (name === "tell") tells.push(rpc.params.arguments);
+      return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { ok: true } } }) };
+    };
+
+    const ctrl = createBridgeController({
+      plat: "darwin",
+      home: tmp,
+      fetchImpl,
+      detectActiveToolsImpl: () => [],
+      sleepGuard: { active: false, setActive() {} },
+      runUpdateComponentsImpl: async () =>
+        runUpdateComponents({
+          plat: "darwin",
+          findBinaryImpl: () => "npx",
+          spawnImpl: (cmd, args, opts) => {
+            controllerSpawnCalls.push({ cmd, args, opts });
+            // Simulate npx updating ~/.jynx/hook.mjs to 0.7.0
+            writeFileSync(join(tmp, ".jynx", "hook.mjs"), 'export const HOOK_VERSION = "0.7.0";\n');
+            const child = new EventEmitter();
+            child.stderr = new EventEmitter();
+            queueMicrotask(() => child.emit("close", 0));
+            return child;
+          },
+        }),
+      sweepAllHarnessSessionsImpl: (opts) => sweepAllHarnessSessions({ home: tmp, plat: "darwin", fetchImpl, ...opts }),
+    });
+
+    const outcome = await ctrl.pollOnce();
+    assert.equal(outcome.handled[0]?.kind, "update_components");
+    assert.equal(outcome.handled[0]?.ok, true);
+    assert.equal(controllerSpawnCalls.length, 1);
+    assert.deepEqual(controllerSpawnCalls[0].args, ["-y", "getjynx@latest", "--skill", "--with-rules"]);
+    assert.equal(controllerSpawnCalls[0].opts.shell, false);
+    assert.equal(capPayloads.length, 1);
+    assert.equal(capPayloads[0].hook_version, "0.7.0");
+    assert.equal(capPayloads[0].cli_version, "1.9.2");
+    assert.ok(tells.some((t) => t.spoken.includes("Updated Jynx hooks and CLI tools")));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("control_meta.effort is strictly validated and safely dispatched across Claude, Codex, and Antigravity sidecar", () => {
+  const validEfforts = ["Low", "Medium", "High", "XHigh", "Max", "high_1.0", "a".repeat(32)];
+  for (const eff of validEfforts) {
+    assert.equal(isValidEffortToken(eff), true);
+    assert.equal(isValidSidecarEffort(eff), true);
+    const bridgeRes = validateControlMeta({ effort: eff });
+    assert.equal(bridgeRes.ok, true);
+    assert.equal(bridgeRes.value?.effort, eff);
+    const sidecarRes = validateSidecarControlMeta({ effort: eff });
+    assert.equal(sidecarRes.ok, true);
+    assert.equal(sidecarRes.value?.effort, eff);
+  }
+
+  const badEfforts = [
+    "-high",
+    "--effort",
+    "high..low",
+    "../high",
+    "high; rm -rf /",
+    "high $(id)",
+    "high`id`",
+    "high\n--yolo",
+    "high/low",
+    "high:low",
+    "high space",
+    "a".repeat(33),
+  ];
+  for (const bad of badEfforts) {
+    assert.equal(isValidEffortToken(bad), false, `bridge must reject effort: ${bad}`);
+    assert.equal(isValidSidecarEffort(bad), false, `sidecar must reject effort: ${bad}`);
+    assert.deepEqual(validateControlMeta({ effort: bad }), { ok: false, reason: "invalid_effort" });
+    assert.deepEqual(validateSidecarControlMeta({ effort: bad }), { ok: false, reason: "invalid_effort" });
+  }
+
+  // Capabilities-aware effort checks
+  const caps = {
+    models: [
+      { id: "opus", controllable: true, efforts: ["Low", "Medium", "High", "Max"], effort_controllable: true },
+      { id: "orchestrator", controllable: true, effort_controllable: false },
+    ],
+  };
+  assert.equal(validateControlMeta({ model: "opus", effort: "Max" }, { capabilities: caps }).ok, true);
+  assert.equal(validateControlMeta({ model: "opus", effort: "XHigh" }, { capabilities: caps }).reason, "effort_not_supported");
+  assert.equal(validateControlMeta({ model: "orchestrator", effort: "High" }, { capabilities: caps }).reason, "effort_not_controllable");
+
+  // Claude Code headless & launch command apply lowercased --effort and keep sandbox flags intact
+  const claudeArgs = buildHeadlessArguments({
+    tool: "claude",
+    prompt: "Audit auth",
+    controlMeta: { model: "opus", effort: "Max" },
+  });
+  assert.equal(claudeArgs[claudeArgs.indexOf("--effort") + 1], "max");
+  assert.equal(claudeArgs[claudeArgs.indexOf("--permission-mode") + 1], "dontAsk");
+  assert.deepEqual(claudeArgs.slice(-2), ["--", "Audit auth"]);
+
+  const proj = { id: "1", name: "app", path: "/home/nick/app", defaultTool: "claude" };
+  const claudePosix = buildLaunchCommand({ tool: "claude", project: proj, initialPrompt: "hi", controlMeta: { model: "opus", effort: "High" } }, "linux");
+  assert.ok(claudePosix.includes("--model 'opus' --effort 'high' -- 'hi'"));
+  const claudeWin = buildLaunchCommand({ tool: "claude", project: proj, initialPrompt: "hi", controlMeta: { effort: "Max" } }, "win32");
+  assert.ok(claudeWin.includes("--effort 'max' -- 'hi'"));
+
+  // Codex headless & launch command apply -c model_reasoning_effort=<lowercased> and preserve --sandbox read-only
+  const codexFresh = buildHeadlessArguments({
+    tool: "codex",
+    prompt: "Check tests",
+    controlMeta: { model: "gpt-5.4", effort: "XHigh" },
+  });
+  assert.deepEqual(codexFresh.slice(0, 7), ["exec", "--sandbox", "read-only", "--model", "gpt-5.4", "-c", "model_reasoning_effort=xhigh"]);
+  assert.equal(codexFresh[7], "--");
+
+  const codexResume = buildHeadlessArguments({
+    tool: "codex",
+    prompt: "Continue",
+    resumeSessionId: "cx_1",
+    controlMeta: { effort: "High" },
+  });
+  assert.deepEqual(codexResume.slice(0, 7), ["exec", "resume", "--sandbox", "read-only", "cx_1", "-c", "model_reasoning_effort=high"]);
+  assert.equal(codexResume[7], "--");
+
+  const codexPosix = buildLaunchCommand({ tool: "codex", project: proj, initialPrompt: "hi", controlMeta: { model: "gpt-5.4", effort: "High" } }, "linux");
+  assert.ok(codexPosix.includes("--model 'gpt-5.4' -c 'model_reasoning_effort=high' -- 'hi'"));
+  const codexWin = buildLaunchCommand({ tool: "codex", project: proj, initialPrompt: "hi", controlMeta: { effort: "XHigh" } }, "win32");
+  assert.ok(codexWin.includes("-c 'model_reasoning_effort=xhigh' -- 'hi'"));
+
+  // Antigravity sidecar dispatch context preserves validated model & effort cleanly
+  assert.deepEqual(resolveAntigravityDispatchContext({ model: "gemini-4-neon", effort: "High" }), {
+    model: "gemini-4-neon",
+    effort: "high",
+    modelArg: "gemini-4-neon-high",
+  });
+  assert.deepEqual(resolveAntigravityDispatchContext({ model: "gemini-4-neon-medium", effort: "XHigh" }), {
+    model: "gemini-4-neon-medium",
+    effort: "xhigh",
+    modelArg: "gemini-4-neon-xhigh",
+  });
+  assert.deepEqual(resolveAntigravityDispatchContext({ model: "orchestrator", effort: "High" }), {
+    model: "orchestrator",
+    effort: "high",
+    modelArg: "orchestrator",
+  });
+  assert.deepEqual(resolveAntigravityDispatchContext({ model: "claude-sonnet-4-6", effort: "Medium" }), {
+    model: "claude-sonnet-4-6",
+    effort: "medium",
+    modelArg: "claude-sonnet-4-6",
+  });
+  assert.deepEqual(
+    buildSendMessageArgs("conv-123", "Check diff", { modelArg: "gemini-4-neon-high" }),
+    ["send-message", "--as-user", "--model=gemini-4-neon-high", "--", "conv-123", "Check diff"],
+  );
+  assert.deepEqual(
+    buildNewConversationArgs("Start audit", "Audit Repo", { modelArg: "gemini-4-neon-high" }),
+    ["new-conversation", "--model=gemini-4-neon-high", "--title=Audit Repo", "--", "Start audit"],
+  );
+});
+
+test("bridge headless session-id persistence, --add-dir, canonical title, and attachment materialization", async () => {
+  assert.equal(deriveCanonicalHeadlessTitle("[NEW_SESSION] Hey Claude, can you inspect the attached screenshots"), "Inspect the attached screenshots");
+  const argsWithSessionId = buildHeadlessArguments({
+    tool: "claude",
+    prompt: "Check logs",
+    newSessionId: "11111111-2222-3333-4444-555555555555",
+    addDirs: ["/tmp/jynx-att-1"],
+  });
+  assert.deepEqual(argsWithSessionId.slice(0, 4), [
+    "--session-id",
+    "11111111-2222-3333-4444-555555555555",
+    "--add-dir",
+    "/tmp/jynx-att-1",
+  ]);
+  assert.equal(argsWithSessionId.includes("--no-session-persistence"), false);
+
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-bridge-att-"));
+  try {
+    const b64 = Buffer.from("{\"ok\":true}", "utf8").toString("base64");
+    const mat = await materializeBridgeNoteAttachments(
+      { url: "https://api.getjynx.app/mcp", key: "agt_k" },
+      {
+        id: "note_bridge_1",
+        attachments: [{ mime_type: "application/json", data: b64, filename: "config.json" }],
+      },
+      { home: tmp },
+    );
+    assert.equal(mat.lines.length, 1);
+    assert.equal(mat.dirs.length, 1);
+    assert.ok(mat.lines[0].includes("config.json"));
+    assert.equal(readFileSync(join(mat.dirs[0], "config.json"), "utf8"), "{\"ok\":true}");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("discoverHarnessAutomations finds Antigravity and Claude Code schedules and parses [RUN_AUTOMATION]", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-bridge-auto-"));
+  try {
+    const agDir = join(home, ".gemini", "config", "sidecars", "jynx-ios-perf-auditor");
+    mkdirSync(agDir, { recursive: true });
+    writeFileSync(
+      join(agDir, "sidecar.json"),
+      JSON.stringify({
+        builtin: "schedule",
+        display_name: "Jynx iOS Performance Auditor",
+        description: "Audits SwiftUI hot paths daily.",
+        args: ["CRON_TZ=Australia/Melbourne 0 2 * * *", "agentapi", "new-conversation", "--", "Audit iOS perf."],
+        agent_permissions: { workspace_uris: ["file:///Users/nick/Apps/jynx"] },
+      }),
+    );
+
+    const claudeDir = join(home, ".claude", "scheduled-tasks", "memory-daily-reading");
+    mkdirSync(claudeDir, { recursive: true });
+    writeFileSync(
+      join(claudeDir, "SKILL.md"),
+      `---\nname: memory-daily-reading\ndescription: Daily memory insight report.\n---\n\nRun the report.`,
+    );
+
+    const list = discoverHarnessAutomations({ home });
+    assert.equal(list.length, 2);
+    assert.equal(list[0].metadata.id, "antigravity:jynx-ios-perf-auditor");
+    assert.equal(list[0].metadata.schedule, "Daily · 2:00 AM");
+    assert.equal(list[0].metadata.workspace_name, "jynx");
+    assert.equal(list[1].metadata.id, "claude:memory-daily-reading");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("syncLiveAntigravitySessions skips rewriting sessions.json when live conversations are unchanged", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-sidecar-noop-"));
+  try {
+    const updatedIso = "2026-12-25T00:00:00.000Z";
+    const fetchMock = async (url) => {
+      if (String(url).includes("ListConversations")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              conversations: [
+                {
+                  id: "conv-1",
+                  annotations: { title: "Auth Fix" },
+                  state: { updateTime: updatedIso, runState: "RUN_STATE_IDLE" },
+                },
+              ],
+            };
+          },
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+    const env = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:4321", ANTIGRAVITY_CSRF_TOKEN: "tok" };
+    const conn = { url: "https://api.getjynx.app/mcp", key: "ac_agent_0123456789abcdef_secret" };
+
+    const first = await syncLiveAntigravitySessions(conn, { home, env, fetchImpl: fetchMock });
+    assert.equal(first.synced, true);
+    const regPath = join(home, ".jynx", "sessions.json");
+    const st1 = statSync(regPath);
+
+    const second = await syncLiveAntigravitySessions(conn, {
+      home,
+      env,
+      prevSignature: first.signature,
+      fetchImpl: fetchMock,
+    });
+    assert.equal(second.synced, true);
+    const st2 = statSync(regPath);
+    assert.equal(st2.ino, st1.ino, "unchanged sessions.json should not be rewritten via tmp+rename");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
 });

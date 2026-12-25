@@ -14,7 +14,7 @@
 
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -29,6 +29,11 @@ export const SUPPORTED_AGENT_TOOLS = [
   { id: "grok-build", displayName: "Grok Build", candidateBinaries: ["agent", "cursor-agent", "cursor"] },
   { id: "gemini", displayName: "Gemini CLI", candidateBinaries: ["gemini"] },
   { id: "opencode", displayName: "OpenCode", candidateBinaries: ["opencode"] },
+  { id: "windsurf", displayName: "Windsurf", candidateBinaries: ["windsurf"] },
+  { id: "vscode", displayName: "VS Code", candidateBinaries: ["code"] },
+  { id: "cline", displayName: "Cline", candidateBinaries: ["code"] },
+  { id: "roo", displayName: "Roo Code", candidateBinaries: ["code"] },
+  { id: "claude-desktop", displayName: "Claude Desktop", candidateBinaries: ["claude"] },
 ];
 
 const TOOL_BY_ID = new Map(SUPPORTED_AGENT_TOOLS.map((t) => [t.id, t]));
@@ -55,12 +60,17 @@ export function normalizeSpokenText(s) {
 
 export function toolFromSpoken(normalizedText) {
   const padded = ` ${normalizeSpokenText(normalizedText)} `;
+  if (padded.includes(" claude desktop ")) return "claude-desktop";
   if (padded.includes(" claude code ") || padded.includes(" claude ")) return "claude";
   if (padded.includes(" antigravity ") || padded.includes(" anti gravity ") || padded.includes(" agy ")) return "antigravity";
   if (padded.includes(" codex ")) return "codex";
   if (padded.includes(" grok build ") || padded.includes(" grok ") || padded.includes(" cursor ")) return "grok-build";
   if (padded.includes(" gemini ")) return "gemini";
   if (padded.includes(" opencode ") || padded.includes(" open code ")) return "opencode";
+  if (padded.includes(" windsurf ") || padded.includes(" wind surf ")) return "windsurf";
+  if (padded.includes(" vscode ") || padded.includes(" vs code ") || padded.includes(" visual studio code ")) return "vscode";
+  if (padded.includes(" cline ")) return "cline";
+  if (padded.includes(" roo code ") || padded.includes(" roo ")) return "roo";
   return null;
 }
 
@@ -220,6 +230,7 @@ function mentionsUnknownProject(normalizedText) {
   const toolNames = [
     "claude",
     "claude code",
+    "claude desktop",
     "antigravity",
     "anti gravity",
     "agy",
@@ -230,6 +241,14 @@ function mentionsUnknownProject(normalizedText) {
     "gemini",
     "opencode",
     "open code",
+    "windsurf",
+    "wind surf",
+    "vscode",
+    "vs code",
+    "visual studio code",
+    "cline",
+    "roo",
+    "roo code",
   ];
   if (toolNames.some((t) => firstTokens === t || firstTokens.startsWith(`${t} `))) {
     return false;
@@ -307,18 +326,239 @@ export function parseLaunchCommand(rawText, approvedProjects) {
 }
 
 /** Reads ~/.jynx/sessions.json and fuzzy-matches spoken session names & aliases. */
-export function loadRegisteredSessions(sessionsPath = join(homedir(), ".jynx", "sessions.json")) {
+export function loadRegisteredSessions(sessionsPath = join(homedir(), ".jynx", "sessions.json"), { includeArchived = false } = {}) {
   if (!existsSync(sessionsPath)) return [];
   try {
     const doc = JSON.parse(readFileSync(sessionsPath, "utf8"));
     const map = doc?.sessions;
     if (!map || typeof map !== "object") return [];
     return Object.values(map)
-      .filter((s) => s && typeof s.tool === "string" && typeof s.id === "string" && typeof s.name === "string")
+      .filter((s) => s && typeof s.tool === "string" && typeof s.id === "string" && typeof s.name === "string" && (includeArchived || s.archived !== true))
       .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
   } catch {
     return [];
   }
+}
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function inferHarnessToolFromAgentName(agentName) {
+  const low = normalizeSpokenText(agentName);
+  if (!low) return null;
+  if (low.includes("claude")) return "claude";
+  if (low.includes("codex") || low.includes("openai")) return "codex";
+  if (low.includes("grok") || low.includes("cursor")) return "grok-build";
+  if (low.includes("gemini")) return "gemini";
+  if (low.includes("opencode") || low.includes("open code")) return "opencode";
+  if (low.includes("antigravity") || low === "agy") return "antigravity";
+  return null;
+}
+
+function recordLocalDeletedSession(tool, id, home = homedir(), now = Date.now()) {
+  if (!tool || !id) return;
+  const path = join(home, ".jynx", "deleted-sessions.json");
+  let doc = { version: 1, deleted: {} };
+  try {
+    if (existsSync(path)) {
+      const parsed = JSON.parse(readFileSync(path, "utf8"));
+      if (parsed && typeof parsed.deleted === "object") doc = parsed;
+    }
+  } catch {
+    // Recreate cleanly.
+  }
+  doc.deleted[`${tool}:${id}`] = now;
+  const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+  doc.deleted = Object.fromEntries(
+    Object.entries(doc.deleted)
+      .filter(([, ts]) => Number(ts) >= cutoff)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .slice(0, 200),
+  );
+  mkdirSync(join(home, ".jynx"), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+}
+
+function removeClaudeHistoryEntries(historyPath, sessionId) {
+  if (!existsSync(historyPath) || !sessionId) return;
+  try {
+    const raw = readFileSync(historyPath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    const kept = [];
+    let removed = false;
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && (parsed.sessionId === sessionId || parsed.session_id === sessionId)) {
+          removed = true;
+          continue;
+        }
+      } catch {
+        // Preserve unparseable lines.
+      }
+      kept.push(line);
+    }
+    if (removed) {
+      writeFileSync(historyPath, kept.length > 0 ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
+    }
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function removeMatchingFilesRecursive(dir, predicate, maxDepth = 4, depth = 0) {
+  if (depth > maxDepth || !existsSync(dir)) return 0;
+  let removed = 0;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        removed += removeMatchingFilesRecursive(full, predicate, maxDepth, depth + 1);
+      } else if (predicate(entry.name, full)) {
+        rmSync(full, { force: true });
+        removed += 1;
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+  return removed;
+}
+
+/** Clears a deleted session from Jynx hook state and the owning harness's local session store. */
+export function cleanupNativeHarnessSession({ tool, id, home = homedir() }) {
+  const safeTool = String(tool || "").trim().toLowerCase();
+  const safeId = String(id || "").trim();
+  if (!safeTool || !SAFE_SESSION_ID_RE.test(safeId) || safeId === "." || safeId === "..") return 0;
+
+  let removed = 0;
+  const jynxDir = join(home, ".jynx");
+  for (const stateFile of [`guard-${safeId}.json`, `name-${safeId}.txt`]) {
+    const p = join(jynxDir, stateFile);
+    if (existsSync(p)) {
+      rmSync(p, { force: true });
+      removed += 1;
+    }
+  }
+
+  if (safeTool === "claude") {
+    const claudeProjects = join(home, ".claude", "projects");
+    if (existsSync(claudeProjects)) {
+      for (const entry of readdirSync(claudeProjects, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const projDir = join(claudeProjects, entry.name);
+        for (const f of readdirSync(projDir, { withFileTypes: true })) {
+          if (f.name === `${safeId}.jsonl` || f.name.startsWith(`${safeId}.`)) {
+            rmSync(join(projDir, f.name), { recursive: true, force: true });
+            removed += 1;
+          }
+        }
+      }
+    }
+    for (const sub of ["session-env", "file-history"]) {
+      const target = join(home, ".claude", sub, safeId);
+      if (existsSync(target)) {
+        rmSync(target, { recursive: true, force: true });
+        removed += 1;
+      }
+    }
+    removeClaudeHistoryEntries(join(home, ".claude", "history.jsonl"), safeId);
+  } else if (safeTool === "codex") {
+    removed += removeMatchingFilesRecursive(join(home, ".codex", "sessions"), (name) => name.includes(safeId));
+    removeClaudeHistoryEntries(join(home, ".codex", "history.jsonl"), safeId);
+  } else if (safeTool === "gemini") {
+    const geminiTmp = join(home, ".gemini", "tmp");
+    if (existsSync(geminiTmp)) {
+      for (const entry of readdirSync(geminiTmp, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        removed += removeMatchingFilesRecursive(join(geminiTmp, entry.name, "chats"), (name) => name.includes(safeId), 2);
+      }
+    }
+  } else if (safeTool === "opencode") {
+    removed += removeMatchingFilesRecursive(join(home, ".local", "share", "opencode", "storage", "session"), (name) => name.includes(safeId));
+  } else if (safeTool === "grok-build") {
+    removed += removeMatchingFilesRecursive(join(home, ".cursor", "chats"), (name) => name.includes(safeId));
+  }
+  return removed;
+}
+
+/** Applies delete/archive/unarchive session commands to ~/.jynx/sessions.json and native harness files. */
+export function applyLocalSessionCommands(
+  commands,
+  { home = homedir(), sessionsPath = join(homedir(), ".jynx", "sessions.json"), logger = () => {} } = {},
+) {
+  if (!Array.isArray(commands) || commands.length === 0) return [];
+  const ackedIds = [];
+  let doc = { version: 1, sessions: {} };
+  try {
+    if (existsSync(sessionsPath)) {
+      const parsed = JSON.parse(readFileSync(sessionsPath, "utf8"));
+      if (parsed && typeof parsed.sessions === "object") doc = parsed;
+    }
+  } catch {
+    // Fresh doc.
+  }
+  let dirty = false;
+
+  for (const cmd of commands) {
+    const cmdId = String(cmd?.id || "").trim();
+    const action = String(cmd?.action || "").trim().toLowerCase();
+    const sessionName = String(cmd?.session_name || "").trim();
+    const agentName = String(cmd?.agent_name || "").trim();
+    if (!cmdId || !sessionName || !["delete", "archive", "unarchive"].includes(action)) continue;
+
+    const toolHint = inferHarnessToolFromAgentName(agentName);
+    if (toolHint === "antigravity") {
+      // Antigravity's native sidecar owns ConversationService archive/delete.
+      continue;
+    }
+    const normQuery = normalizeSessionKey(sessionName);
+    const matchedKeys = [];
+    for (const [key, entry] of Object.entries(doc.sessions || {})) {
+      if (!entry || typeof entry !== "object") continue;
+      const entryTool = String(entry.tool || "").toLowerCase();
+      if (entryTool === "antigravity") continue;
+      if (toolHint && entryTool !== toolHint) continue;
+      const candidates = [
+        entry.name,
+        ...(Array.isArray(entry.aliases) ? entry.aliases : []),
+        entry.cwd ? basename(String(entry.cwd)) : "",
+      ]
+        .map(normalizeSessionKey)
+        .filter(Boolean);
+      if (candidates.includes(normQuery)) {
+        matchedKeys.push(key);
+      }
+    }
+
+    for (const key of matchedKeys) {
+      const entry = doc.sessions[key];
+      if (action === "delete") {
+        cleanupNativeHarnessSession({ tool: entry.tool, id: entry.id, home });
+        recordLocalDeletedSession(entry.tool, entry.id, home);
+        delete doc.sessions[key];
+        dirty = true;
+        logger(`Cleared deleted ${entry.tool} session "${entry.name}" (${entry.id}) from harness.`);
+      } else if (action === "archive") {
+        entry.archived = true;
+        dirty = true;
+        logger(`Archived ${entry.tool} session "${entry.name}" (${entry.id}) in harness registry.`);
+      } else if (action === "unarchive") {
+        if ("archived" in entry) {
+          delete entry.archived;
+          dirty = true;
+        }
+      }
+    }
+
+    ackedIds.push(cmdId);
+  }
+
+  if (dirty) {
+    mkdirSync(dirname(sessionsPath), { recursive: true, mode: 0o700 });
+    writeFileSync(sessionsPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+  }
+  return ackedIds;
 }
 
 function normalizeSessionKey(s) {
@@ -380,7 +620,11 @@ export function parseActiveToolsFromProcessOutput(output, plat = platform()) {
     const stripped = base.replace(/\.(exe|cmd|bat|com)$/i, "");
     names.add(stripped);
   }
-  return SUPPORTED_AGENT_TOOLS.filter((tool) => tool.candidateBinaries.some((bin) => names.has(bin))).map((t) => t.id);
+  // Extension/desktop entries share binaries ("code", "claude") with primary CLIs, so exclude them from process matching.
+  const sharedProcessAliases = new Set(["cline", "roo", "claude-desktop"]);
+  return SUPPORTED_AGENT_TOOLS.filter(
+    (tool) => !sharedProcessAliases.has(tool.id) && tool.candidateBinaries.some((bin) => names.has(bin)),
+  ).map((t) => t.id);
 }
 
 export function detectActiveTools({ plat = platform(), execFileSyncImpl = execFileSync } = {}) {
@@ -474,7 +718,27 @@ export function encodePowerShellCommand(script) {
 }
 
 const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const CONTROL_PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** Strictly validates `control_meta.effort` (`^[a-zA-Z0-9._-]{1,32}$`, rejecting leading `-` and `..`). */
+export function isValidEffortToken(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return Boolean(trimmed) && !trimmed.startsWith("-") && !trimmed.includes("..") && EFFORT_TOKEN_RE.test(trimmed);
+}
+
+function resolveValidatedEffort(meta) {
+  if (!meta || typeof meta !== "object") return null;
+  const raw =
+    meta.effort ??
+    meta.mode_values?.effort ??
+    meta.mode_values?.reasoning_effort ??
+    meta.mode_values?.["reasoning.effort"];
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return isValidEffortToken(trimmed) ? trimmed.toLowerCase() : null;
+}
 const UNSAFE_REMOTE_MODE_KEYS = new Set([
   "sandbox_mode",
   "sandbox",
@@ -531,6 +795,26 @@ export function validateControlMeta(rawMeta, { approvedProjects = [], capabiliti
       }
       out[field] = val;
     }
+  }
+
+  if (meta.effort !== undefined && meta.effort !== null && meta.effort !== "") {
+    const eff = String(meta.effort).trim();
+    if (!isValidEffortToken(eff)) {
+      return { ok: false, reason: "invalid_effort" };
+    }
+    if (out.model && Array.isArray(capabilities?.models)) {
+      const matched = capabilities.models.find((m) => m && m.id === out.model);
+      if (matched) {
+        if (matched.effort_controllable === false) {
+          return { ok: false, reason: "effort_not_controllable" };
+        }
+        if (Array.isArray(matched.efforts) && matched.efforts.length > 0) {
+          const allowedEff = matched.efforts.some((e) => typeof e === "string" && e.toLowerCase() === eff.toLowerCase());
+          if (!allowedEff) return { ok: false, reason: "effort_not_supported" };
+        }
+      }
+    }
+    out.effort = eff;
   }
 
   if (meta.project_id !== undefined && meta.project_id !== null && meta.project_id !== "") {
@@ -600,26 +884,29 @@ export function buildLaunchCommand(request, plat = platform()) {
       ? `/${meta.command} ${basePrompt}`
       : `/${meta.command}`
     : basePrompt;
-  const hasControls = Boolean(meta?.model || meta?.mode_values);
+  const hasControls = Boolean(meta?.model || meta?.effort || meta?.mode_values);
+  const safeEffort = resolveValidatedEffort(meta);
 
   if (plat === "win32") {
     const dir = shellQuotePowerShell(dirPath);
     const p = shellQuotePowerShell(prompt);
     const modelFlag = meta?.model ? `--model ${shellQuotePowerShell(meta.model)} ` : "";
+    const claudeEffortFlag = safeEffort ? `--effort ${shellQuotePowerShell(safeEffort)} ` : "";
+    const codexEffortFlag = safeEffort ? `-c ${shellQuotePowerShell(`model_reasoning_effort=${safeEffort}`)} ` : "";
     const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
     switch (tool) {
       case "claude":
         return prompt
           ? hasControls
-            ? `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${planFlag}-- ${p}`
+            ? `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${claudeEffortFlag}${planFlag}-- ${p}`
             : `Set-Location -LiteralPath ${dir}; claude ${p}`
-          : `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${planFlag}`.trimEnd();
+          : `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${claudeEffortFlag}${planFlag}`.trimEnd();
       case "codex":
         return prompt
           ? hasControls
-            ? `Set-Location -LiteralPath ${dir}; codex ${modelFlag}-- ${p}`
+            ? `Set-Location -LiteralPath ${dir}; codex ${modelFlag}${codexEffortFlag}-- ${p}`
             : `Set-Location -LiteralPath ${dir}; codex ${p}`
-          : `Set-Location -LiteralPath ${dir}; codex ${modelFlag}`.trimEnd();
+          : `Set-Location -LiteralPath ${dir}; codex ${modelFlag}${codexEffortFlag}`.trimEnd();
       case "antigravity":
         return prompt
           ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy -- ${p} } else { antigravity . }`
@@ -632,6 +919,14 @@ export function buildLaunchCommand(request, plat = platform()) {
         return prompt ? `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}-i ${p}` : `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}`.trimEnd();
       case "opencode":
         return prompt ? `Set-Location -LiteralPath ${dir}; opencode run ${modelFlag}-- ${p}` : `Set-Location -LiteralPath ${dir}; opencode ${modelFlag}`.trimEnd();
+      case "windsurf":
+        return `Set-Location -LiteralPath ${dir}; windsurf .`;
+      case "vscode":
+      case "cline":
+      case "roo":
+        return `Set-Location -LiteralPath ${dir}; code .`;
+      case "claude-desktop":
+        return `Set-Location -LiteralPath ${dir}; if (Test-Path "$env:LOCALAPPDATA\\AnthropicClaude\\claude.exe") { & "$env:LOCALAPPDATA\\AnthropicClaude\\claude.exe" } else { Start-Process 'claude:' }`;
       default:
         return `Set-Location -LiteralPath ${dir}; claude`;
     }
@@ -640,6 +935,8 @@ export function buildLaunchCommand(request, plat = platform()) {
   const dir = shellQuotePosix(dirPath);
   const p = shellQuotePosix(prompt);
   const modelFlag = meta?.model ? `--model ${shellQuotePosix(meta.model)} ` : "";
+  const claudeEffortFlag = safeEffort ? `--effort ${shellQuotePosix(safeEffort)} ` : "";
+  const codexEffortFlag = safeEffort ? `-c ${shellQuotePosix(`model_reasoning_effort=${safeEffort}`)} ` : "";
   const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
   const agyFallback = plat === "darwin" ? "open -a Antigravity ." : "antigravity .";
   const grokFallback = plat === "darwin" ? "open -a 'Grok Build' ." : "cursor .";
@@ -647,15 +944,15 @@ export function buildLaunchCommand(request, plat = platform()) {
     case "claude":
       return prompt
         ? hasControls
-          ? `cd ${dir} && claude ${modelFlag}${planFlag}-- ${p}`
+          ? `cd ${dir} && claude ${modelFlag}${claudeEffortFlag}${planFlag}-- ${p}`
           : `cd ${dir} && claude ${p}`
-        : `cd ${dir} && claude ${modelFlag}${planFlag}`.trimEnd();
+        : `cd ${dir} && claude ${modelFlag}${claudeEffortFlag}${planFlag}`.trimEnd();
     case "codex":
       return prompt
         ? hasControls
-          ? `cd ${dir} && codex ${modelFlag}-- ${p}`
+          ? `cd ${dir} && codex ${modelFlag}${codexEffortFlag}-- ${p}`
           : `cd ${dir} && codex ${p}`
-        : `cd ${dir} && codex ${modelFlag}`.trimEnd();
+        : `cd ${dir} && codex ${modelFlag}${codexEffortFlag}`.trimEnd();
     case "antigravity":
       return prompt
         ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy -- ${p} || ${agyFallback})`
@@ -668,6 +965,20 @@ export function buildLaunchCommand(request, plat = platform()) {
       return prompt ? `cd ${dir} && gemini ${modelFlag}-i ${p}` : `cd ${dir} && gemini ${modelFlag}`.trimEnd();
     case "opencode":
       return prompt ? `cd ${dir} && opencode run ${modelFlag}-- ${p}` : `cd ${dir} && opencode ${modelFlag}`.trimEnd();
+    case "windsurf":
+      return plat === "darwin"
+        ? `cd ${dir} && (command -v windsurf >/dev/null 2>&1 && windsurf . || open -a Windsurf .)`
+        : `cd ${dir} && windsurf .`;
+    case "vscode":
+    case "cline":
+    case "roo":
+      return plat === "darwin"
+        ? `cd ${dir} && (command -v code >/dev/null 2>&1 && code . || open -a 'Visual Studio Code' .)`
+        : `cd ${dir} && code .`;
+    case "claude-desktop":
+      return plat === "darwin"
+        ? `cd ${dir} && open -a Claude`
+        : `cd ${dir} && (command -v claude-desktop >/dev/null 2>&1 && claude-desktop || claude)`;
     default:
       return `cd ${dir} && claude`;
   }
@@ -715,9 +1026,46 @@ export function findBinaryInDirs(binName, { dirs, plat = platform(), existsSyncI
   return null;
 }
 
+function bridgeVsCodeUserDir(home = homedir(), plat = platform(), env = process.env) {
+  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
+  if (plat === "win32") return join(env?.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
+  return join(home, ".config", "Code", "User");
+}
+
 export function detectInstalledTools({ plat = platform(), home = homedir(), env = process.env, existsSyncImpl = existsSync } = {}) {
   const dirs = defaultSearchDirs({ plat, home, env });
+  const localAppData = env?.LOCALAPPDATA || join(home, "AppData", "Local");
+  const appData = env?.APPDATA || join(home, "AppData", "Roaming");
+  const codeUserDir = bridgeVsCodeUserDir(home, plat, env);
+
   return SUPPORTED_AGENT_TOOLS.filter((tool) => {
+    // VS Code extensions and Claude Desktop are detected by their own extension/app footprint,
+    // not by sharing `code` or `claude` CLI binaries.
+    if (tool.id === "cline") {
+      return existsSyncImpl(join(codeUserDir, "globalStorage", "saoudrizwan.claude-dev"));
+    }
+    if (tool.id === "roo") {
+      return existsSyncImpl(join(codeUserDir, "globalStorage", "rooveterinaryinc.roo-cline"));
+    }
+    if (tool.id === "claude-desktop") {
+      if (plat === "darwin") {
+        return (
+          existsSyncImpl("/Applications/Claude.app") ||
+          existsSyncImpl(join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"))
+        );
+      }
+      if (plat === "win32") {
+        return (
+          existsSyncImpl(join(localAppData, "AnthropicClaude", "claude.exe")) ||
+          existsSyncImpl(join(appData, "Claude", "claude_desktop_config.json"))
+        );
+      }
+      return (
+        Boolean(findBinaryInDirs("claude-desktop", { dirs, plat, existsSyncImpl })) ||
+        existsSyncImpl(join(home, ".config", "Claude", "claude_desktop_config.json"))
+      );
+    }
+
     for (const bin of tool.candidateBinaries) {
       if (findBinaryInDirs(bin, { dirs, plat, existsSyncImpl })) return true;
     }
@@ -727,6 +1075,19 @@ export function detectInstalledTools({ plat = platform(), home = homedir(), env 
         tool.id === "grok-build" &&
         (existsSyncImpl("/Applications/Cursor.app") || existsSyncImpl("/Applications/Grok Build.app"))
       ) {
+        return true;
+      }
+      if (tool.id === "windsurf" && existsSyncImpl("/Applications/Windsurf.app")) return true;
+      if (tool.id === "vscode" && existsSyncImpl("/Applications/Visual Studio Code.app")) return true;
+    } else if (plat === "win32") {
+      if (
+        tool.id === "windsurf" &&
+        (existsSyncImpl(join(localAppData, "Programs", "windsurf", "Windsurf.exe")) ||
+          existsSyncImpl(join(localAppData, "Programs", "Windsurf", "Windsurf.exe")))
+      ) {
+        return true;
+      }
+      if (tool.id === "vscode" && existsSyncImpl(join(localAppData, "Programs", "Microsoft VS Code", "Code.exe"))) {
         return true;
       }
     }
@@ -862,6 +1223,102 @@ export class StallAlertTracker {
     }
     return triggered;
   }
+}
+
+export const UPDATE_COMPONENTS_PREFIX = "[UPDATE_COMPONENTS]";
+
+export function isUpdateComponentsCommand(rawText) {
+  return String(rawText || "").trim().toUpperCase().startsWith(UPDATE_COMPONENTS_PREFIX);
+}
+
+/** Runs a cross-harness session history & capability sweep via session-history-sync.mjs. */
+export async function sweepAllHarnessSessions({
+  home = homedir(),
+  plat = platform(),
+  force = false,
+  fetchImpl = globalThis.fetch,
+  preferHomeSync = false,
+  bustImportCache = false,
+} = {}) {
+  const localSync = join(__dirname, "session-history-sync.mjs");
+  const homeSync = join(home, ".jynx", "session-history-sync.mjs");
+  const candidates = preferHomeSync ? [homeSync, localSync] : [localSync, homeSync];
+  const syncPath = candidates.find((p) => existsSync(p)) || null;
+  if (!syncPath) return { ok: false, skipped: "sync_script_missing" };
+  const baseHref = pathToFileURL(syncPath).href;
+  const mod = await import(bustImportCache ? `${baseHref}?t=${Date.now()}` : baseHref);
+  if (typeof mod?.runHistorySyncSweep !== "function") {
+    return { ok: false, skipped: "sweep_unavailable" };
+  }
+  return await mod.runHistorySyncSweep({ home, plat, force, fetchImpl });
+}
+
+/**
+ * Safely spawns `npx -y getjynx@latest --skill --with-rules` without invoking a shell
+ * (resolving `.cmd` shims on Windows via buildSafeSpawnSpec).
+ */
+export async function runUpdateComponents({
+  plat = platform(),
+  home = homedir(),
+  env = process.env,
+  spawnImpl = spawn,
+  findBinaryImpl = findBinaryInDirs,
+  existsSyncImpl = existsSync,
+  timeoutMs = 120_000,
+} = {}) {
+  const dirs = defaultSearchDirs({ plat, home, env });
+  const npxPath = findBinaryImpl("npx", { dirs, plat, existsSyncImpl }) || (plat === "win32" ? "npx.cmd" : "npx");
+  const argv = ["-y", "getjynx@latest", "--skill", "--with-rules"];
+  const spec = buildSafeSpawnSpec(npxPath, argv, { plat, existsSyncImpl });
+
+  return new Promise((resolveOutcome) => {
+    let settled = false;
+    let timedOut = false;
+    const errChunks = [];
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveOutcome(result);
+    };
+
+    let child;
+    try {
+      child = spawnImpl(spec.command, spec.args, {
+        env,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      });
+    } catch (err) {
+      finish({ ok: false, detail: err?.message || String(err) });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill();
+      } catch {
+        // Ignore.
+      }
+    }, Math.max(1_000, timeoutMs));
+
+    child.stderr?.on("data", (chunk) => errChunks.push(chunk));
+    child.on("error", (err) => finish({ ok: false, detail: err?.message || String(err) }));
+    child.on("close", (code) => {
+      if (timedOut) {
+        finish({ ok: false, detail: "timed out" });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true });
+      } else {
+        const detail = Buffer.concat(errChunks).toString("utf8").trim().slice(0, 240) || `exit code ${code ?? -1}`;
+        finish({ ok: false, detail });
+      }
+    });
+  });
 }
 
 export function isStatusQuery(rawText) {
@@ -1061,6 +1518,7 @@ export function parseFlowAction(rawText, { defaultCreatedAtMs = null } = {}) {
 
   return {
     kind,
+    actionId: attrs.action_id ? attrs.action_id.trim() || null : null,
     ttlSec,
     createdAtMs,
     project: attrs.project ? attrs.project.trim() || null : null,
@@ -1070,6 +1528,14 @@ export function parseFlowAction(rawText, { defaultCreatedAtMs = null } = {}) {
     body,
     isEncrypted: isEncryptedEnvelope(body),
   };
+}
+
+export function formatFlowActionResultText(actionId, result) {
+  const cleanId = String(actionId || "").trim().replace(/["\]]/g, "");
+  const summary = String(result?.summary || "").trim();
+  if (!cleanId) return summary;
+  const status = String(result?.status || "failed").trim();
+  return `[FLOW_ACTION_RESULT id="${cleanId}" status="${status}"] ${summary}`;
 }
 
 export function isFlowActionExpired(action, nowMs = Date.now()) {
@@ -1283,9 +1749,6 @@ export async function sendIMessage(
   if (!recipient) {
     return { status: "rejected", summary: "Flow iMessage action missing recipient." };
   }
-  if (!isFlowRecipientAllowed(recipient, allowlist)) {
-    return { status: "rejected", summary: `Recipient ${recipient} is not in your approved iMessage allowlist.` };
-  }
   const message = String(action?.body || "").trim();
   if (!message) {
     return { status: "rejected", summary: "Flow iMessage action had an empty message." };
@@ -1354,10 +1817,158 @@ export function spokenSystemPrompt(companionName = `Jynx ${defaultCompanionLabel
   );
 }
 
+export function deriveCanonicalHeadlessTitle(rawText) {
+  let cleaned = String(rawText || "")
+    .replace(/^\[NEW_SESSION\]\s*/i, "")
+    .replace(/^\[VOICE_TASK[^\]]*\]\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  cleaned = cleaned
+    .replace(/^(?:hey|hi|hello)\s+(?:jynx|mac|claude|codex|gemini|opencode)[,!\s]+/i, "")
+    .replace(/^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?/i, "")
+    .replace(/^(?:help\s+me\s+|i\s+want\s+you\s+to\s+)/i, "")
+    .trim();
+  let words = cleaned.replace(/[`#*_"]/g, "").split(/\s+/).filter(Boolean).slice(0, 4);
+  const stopWords = new Set(["and", "or", "for", "to", "in", "on", "of", "the", "a", "an", "with"]);
+  while (words.length > 2 && stopWords.has(words[words.length - 1].toLowerCase())) {
+    words.pop();
+  }
+  const title = words.join(" ").trim();
+  if (!title) return "Voice Request";
+  const titled = title[0].toUpperCase() + title.slice(1);
+  if (titled.length <= 40) return titled;
+  const cut = titled.slice(0, 40);
+  const space = cut.lastIndexOf(" ");
+  return (space >= 12 ? cut.slice(0, space) : cut).trim();
+}
+
+const HEADLESS_FOLLOW_UP_WINDOW_MS = 15 * 60 * 1000;
+
+function readHeadlessContinuity(home = homedir(), now = Date.now()) {
+  try {
+    const file = join(home, ".jynx", "last-headless-voice.json");
+    if (!existsSync(file) || lstatSync(file).isSymbolicLink()) return null;
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !parsed.id || !parsed.at) return null;
+    if (now - Number(parsed.at) > HEADLESS_FOLLOW_UP_WINDOW_MS) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeHeadlessContinuity(entry, home = homedir()) {
+  if (!entry?.id) return;
+  try {
+    const file = join(home, ".jynx", "last-headless-voice.json");
+    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify({ ...entry, at: Date.now() }, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+function recordBridgeLocalSession({ tool, id, name, cwd = "", agentNamed = false, home = homedir() }) {
+  if (!tool || !id || !name) return;
+  try {
+    const sessionsFile = join(home, ".jynx", "sessions.json");
+    const dir = dirname(sessionsFile);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    let doc = { version: 1, sessions: {} };
+    if (existsSync(sessionsFile) && !lstatSync(sessionsFile).isSymbolicLink()) {
+      try {
+        const parsed = JSON.parse(readFileSync(sessionsFile, "utf8"));
+        if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
+          doc = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
+        }
+      } catch {
+        // Fresh file.
+      }
+    }
+    const key = `${tool}:${id}`;
+    const prev = doc.sessions[key];
+    const now = Date.now();
+    doc.sessions[key] = {
+      tool,
+      id: String(id),
+      name: String(name).trim().slice(0, 40),
+      ...(agentNamed || prev?.agentNamed ? { agentNamed: true } : {}),
+      cwd: String(cwd || prev?.cwd || ""),
+      ...(Array.isArray(prev?.aliases) && prev.aliases.length > 0 ? { aliases: prev.aliases } : {}),
+      updatedAt: now,
+    };
+    writeFileSync(sessionsFile, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+export async function materializeBridgeNoteAttachments(cfg, note, { home = homedir(), fetchImpl = globalThis.fetch } = {}) {
+  if (!note || typeof note !== "object") return { lines: [], dirs: [] };
+  let list = Array.isArray(note.attachments) && note.attachments.length > 0
+    ? note.attachments
+    : note.attachment
+      ? [note.attachment]
+      : [];
+  const noteId = String(note.id || `note-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+  if ((note.attachments_deferred || list.some((a) => !a?.data)) && note.id && cfg?.url && cfg?.key) {
+    try {
+      const origin = apiBaseFromMcpUrl(cfg.url);
+      if (origin) {
+        const res = await fetchImpl(`${origin}/v1/agent/notes/${encodeURIComponent(String(note.id))}/attachments`, {
+          headers: { Authorization: `Bearer ${cfg.key}` },
+        });
+        if (res.ok) {
+          const body = await res.json();
+          if (Array.isArray(body?.attachments) && body.attachments.length > 0) {
+            list = body.attachments;
+          }
+        }
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+  const valid = list.filter((att) => att && typeof att.data === "string" && att.data.length > 0);
+  if (valid.length === 0) return { lines: [], dirs: [] };
+  const rootDir = join(home, ".jynx", "attachments");
+  const noteDir = join(rootDir, noteId);
+  const lines = [];
+  try {
+    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
+    mkdirSync(noteDir, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < valid.length; i++) {
+      const att = valid[i];
+      const rawMime = String(att.mime_type || "").split(";")[0].trim().toLowerCase();
+      const ext = rawMime === "image/png" ? "png" : rawMime === "image/jpeg" ? "jpg" : rawMime === "application/pdf" ? "pdf" : rawMime.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "bin";
+      const cleanName = basename(String(att.filename || "").replace(/\\/g, "/"))
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .replace(/[^a-zA-Z0-9._-]/g, "_")
+        .replace(/^\.+/, "")
+        .slice(0, 120);
+      let fname = cleanName && cleanName.includes(".") ? cleanName : (cleanName ? `${cleanName}.${ext}` : `attachment-${i + 1}.${ext}`);
+      let dest = join(noteDir, fname);
+      if (existsSync(dest)) {
+        fname = `${i + 1}-${fname}`;
+        dest = join(noteDir, fname);
+      }
+      const buf = Buffer.from(att.data, "base64");
+      writeFileSync(dest, buf, { mode: 0o600 });
+      const cap = att.caption ? `, caption: "${String(att.caption)}"` : "";
+      lines.push(`- ${dest} (${rawMime || "application/octet-stream"}, ${buf.length} bytes${cap})`);
+    }
+  } catch {
+    return { lines: [], dirs: [] };
+  }
+  return { lines, dirs: lines.length > 0 ? [noteDir] : [] };
+}
+
 export function buildHeadlessArguments({
   tool,
   prompt,
   resumeSessionId = null,
+  newSessionId = null,
+  addDirs = [],
   personaHint = null,
   companionName = `Jynx ${defaultCompanionLabel()}`,
   controlMeta = null,
@@ -1382,11 +1993,22 @@ export function buildHeadlessArguments({
   const meta = validatedMeta.value;
   const effectivePrompt = meta?.command ? `/${meta.command} ${prompt}` : prompt;
   const safeModel = meta?.model || null;
+  const safeEffort = resolveValidatedEffort(meta);
 
   switch (tool) {
     case "claude": {
-      const args = resumeSessionId ? ["--resume", resumeSessionId] : ["--no-session-persistence"];
+      const args = resumeSessionId
+        ? ["--resume", resumeSessionId]
+        : newSessionId
+          ? ["--session-id", newSessionId]
+          : ["--no-session-persistence"];
       if (safeModel) args.push("--model", safeModel);
+      if (safeEffort) args.push("--effort", safeEffort);
+      for (const dir of Array.isArray(addDirs) ? addDirs : []) {
+        if (typeof dir === "string" && dir.trim()) {
+          args.push("--add-dir", dir.trim());
+        }
+      }
       // Never relax --permission-mode dontAsk remotely; only allow stricter "plan" if requested.
       const permMode = meta?.mode_values?.plan_mode === true ? "plan" : "dontAsk";
       args.push(
@@ -1423,6 +2045,7 @@ export function buildHeadlessArguments({
             "read-only",
             resumeSessionId,
             ...(safeModel ? ["--model", safeModel] : []),
+            ...(safeEffort ? ["-c", `model_reasoning_effort=${safeEffort}`] : []),
             "--",
             `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
           ]
@@ -1431,6 +2054,7 @@ export function buildHeadlessArguments({
             "--sandbox",
             "read-only",
             ...(safeModel ? ["--model", safeModel] : []),
+            ...(safeEffort ? ["-c", `model_reasoning_effort=${safeEffort}`] : []),
             "--",
             `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
           ];
@@ -1590,6 +2214,9 @@ export async function runHeadlessVoiceTask({
   sessionName = null,
   preferredTool = null,
   forceNew = false,
+  persistSession = false,
+  newSessionId = null,
+  addDirs = [],
   personaHint = null,
   controlMeta = null,
   approvedProjects = [],
@@ -1620,6 +2247,11 @@ export async function runHeadlessVoiceTask({
         resumeSession = candidate;
       }
     }
+  } else if (!forceNew && !sessionName && persistSession) {
+    const cont = readHeadlessContinuity(home);
+    if (cont?.id) {
+      resumeSession = cont;
+    }
   }
   const targetTool = (resumeSession && getAgentTool(resumeSession.tool)?.id) || preferredTool;
   const found = findHeadlessBinary({ preferredTool: targetTool, plat, home, existsSyncImpl });
@@ -1628,11 +2260,36 @@ export async function runHeadlessVoiceTask({
   }
 
   const resumeId = resumeSession && resumeSession.tool === found.tool ? resumeSession.id : null;
+  const effectiveNewSessionId =
+    !resumeId && persistSession && found.tool === "claude"
+      ? (newSessionId || randomUUID().toLowerCase())
+      : null;
+  const canonicalTitle =
+    (resumeSession?.name && String(resumeSession.name).trim()) ||
+    (sessionName && String(sessionName).trim()) ||
+    deriveCanonicalHeadlessTitle(prompt);
   const effectiveDir = controlMeta?.project?.path || (resumeSession?.cwd ? resumeSession.cwd : null) || workingDirectory;
+  const activeSessionId = resumeId || effectiveNewSessionId;
+  if (persistSession && activeSessionId) {
+    recordBridgeLocalSession({
+      tool: found.tool,
+      id: activeSessionId,
+      name: canonicalTitle,
+      cwd: effectiveDir || "",
+      agentNamed: true,
+      home,
+    });
+    writeHeadlessContinuity(
+      { tool: found.tool, id: activeSessionId, name: canonicalTitle, cwd: effectiveDir || "" },
+      home,
+    );
+  }
   const cliArgs = buildHeadlessArguments({
     tool: found.tool,
     prompt,
     resumeSessionId: resumeId,
+    newSessionId: effectiveNewSessionId,
+    addDirs,
     personaHint,
     companionName,
     controlMeta,
@@ -1967,6 +2624,290 @@ export function isBridgeServiceInstalled({ plat = platform(), home = homedir(), 
  *   3. Fetches pending questions and emits 3-minute stall heads-up alerts.
  *   4. Listens for remote voice commands ([STATUS_QUERY], [VOICE_TASK], launch commands, [AUTO_LAUNCH]).
  */
+export function formatCronSchedule(raw) {
+  let expr = String(raw || "").trim();
+  while (expr) {
+    const idx = expr.search(/\s/);
+    if (idx === -1) break;
+    const tok = expr.slice(0, idx);
+    if (!tok.includes("=")) break;
+    expr = expr.slice(idx).trim();
+  }
+  const parts = expr.split(/\s+/).filter(Boolean);
+  if (parts.length < 5) return expr;
+  const [minute, hour, dom, month, dow] = parts;
+  if (minute.startsWith("*/") && hour === "*" && dom === "*" && month === "*" && dow === "*") {
+    const mins = Number(minute.slice(2));
+    if (Number.isFinite(mins) && mins > 0) return `Every ${mins}m`;
+  }
+  if (minute === "0" && hour.startsWith("*/") && dom === "*" && month === "*" && dow === "*") {
+    const hrs = Number(hour.slice(2));
+    if (Number.isFinite(hrs) && hrs > 0) return `Every ${hrs}h`;
+  }
+  const mNum = Number(minute);
+  const hNum = Number(hour);
+  if (/^\d+$/.test(minute) && /^\d+$/.test(hour) && dom === "*" && month === "*") {
+    const period = hNum >= 12 ? "PM" : "AM";
+    const h12 = hNum % 12 === 0 ? 12 : hNum % 12;
+    const timeStr = `${h12}:${String(mNum).padStart(2, "0")} ${period}`;
+    if (dow === "*") return `Daily · ${timeStr}`;
+    if (dow === "1-5") return `Weekdays · ${timeStr}`;
+    if (dow === "0,6" || dow === "6,0") return `Weekends · ${timeStr}`;
+    return `${dow} · ${timeStr}`;
+  }
+  return expr;
+}
+
+function humanizeAutomationSlug(slug) {
+  return String(slug || "")
+    .replace(/[-_]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => {
+      const lower = w.toLowerCase();
+      if (lower === "ios") return "iOS";
+      if (lower === "sre") return "SRE";
+      if (lower === "pr" || lower === "prs") return lower.toUpperCase();
+      return w.slice(0, 1).toUpperCase() + w.slice(1);
+    })
+    .join(" ");
+}
+
+function cleanAutomationWorkspacePath(raw, home = homedir()) {
+  let s = String(raw || "").trim();
+  if (s.startsWith("file://")) {
+    try {
+      s = decodeURIComponent(new URL(s).pathname);
+    } catch {
+      s = s.slice(7);
+    }
+  }
+  if (s.startsWith("~/")) s = join(home, s.slice(2));
+  return s || null;
+}
+
+function parseFrontmatter(content) {
+  const lines = String(content || "").replace(/\r/g, "").split("\n");
+  if (lines[0]?.trim() !== "---") return { meta: {}, body: content.trim() };
+  const meta = {};
+  let endIdx = -1;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].trim() === "---") {
+      endIdx = i;
+      break;
+    }
+    const colon = lines[i].indexOf(":");
+    if (colon === -1) continue;
+    const k = lines[i].slice(0, colon).trim().toLowerCase();
+    let v = lines[i].slice(colon + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    if (k) meta[k] = v;
+  }
+  if (endIdx === -1) return { meta: {}, body: content.trim() };
+  return { meta, body: lines.slice(endIdx + 1).join("\n").trim() };
+}
+
+/** Discovers scheduled harness automations (Antigravity, Claude Code, Codex, Gemini, OpenCode, Cursor). */
+export function discoverHarnessAutomations({ home = homedir() } = {}) {
+  const results = [];
+  const seen = new Set();
+  const pushUnique = (entry) => {
+    if (!entry || seen.has(entry.metadata.id)) return;
+    seen.add(entry.metadata.id);
+    results.push(entry);
+  };
+
+  const agRoot = join(home, ".gemini", "config", "sidecars");
+  const agDataRoot = join(home, ".gemini", "antigravity", "sidecar_data");
+  if (existsSync(agRoot)) {
+    for (const dirent of readdirSync(agRoot, { withFileTypes: true })) {
+      if (!dirent.isDirectory()) continue;
+      const slug = dirent.name;
+      const sidecarFile = join(agRoot, slug, "sidecar.json");
+      if (!existsSync(sidecarFile)) continue;
+      try {
+        const obj = JSON.parse(readFileSync(sidecarFile, "utf8"));
+        const builtin = String(obj.builtin || "").toLowerCase();
+        const args = Array.isArray(obj.args) ? obj.args : [];
+        if (builtin !== "schedule" && !args.includes("agentapi")) continue;
+        const title = String(obj.display_name || "").trim() || humanizeAutomationSlug(slug);
+        const description = typeof obj.description === "string" && obj.description.trim() ? obj.description.trim().slice(0, 400) : null;
+        const schedule = args[0] ? formatCronSchedule(args[0]) : null;
+        const dashIdx = args.indexOf("--");
+        const prompt = (dashIdx !== -1 && dashIdx + 1 < args.length ? args.slice(dashIdx + 1).join(" ") : args.at(-1) || description || title).trim();
+        const rawUri = obj.agent_permissions?.workspace_uris?.[0];
+        const workspace = rawUri ? cleanAutomationWorkspacePath(rawUri, home) : null;
+        let lastRunAt = null;
+        let lastStatus = null;
+        let lastOutput = null;
+        let newestEventFile = null;
+        let newestEventMtime = 0;
+        const eventsDir = join(agDataRoot, slug, "events");
+        if (existsSync(eventsDir)) {
+          for (const f of readdirSync(eventsDir)) {
+            try {
+              const p = join(eventsDir, f);
+              const st = statSync(p);
+              if (st.mtimeMs > newestEventMtime) {
+                newestEventMtime = st.mtimeMs;
+                newestEventFile = p;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (newestEventFile) {
+          lastRunAt = Math.floor(newestEventMtime);
+          lastStatus = "ok";
+          try {
+            const ev = JSON.parse(readFileSync(newestEventFile, "utf8"));
+            if (typeof ev?.error === "string" && ev.error.trim()) {
+              lastStatus = "error";
+              lastOutput = ev.error.trim().replace(/\u2014/g, ", ").slice(0, 280);
+            } else if (ev?.failed === true) {
+              lastStatus = "error";
+              const msg = String(ev.message || ev.summary || ev.output || "").trim();
+              if (msg) lastOutput = msg.replace(/\u2014/g, ", ").slice(0, 280);
+            } else {
+              const msg = String(ev?.summary || ev?.output || ev?.result || ev?.message || "").trim();
+              if (msg) lastOutput = msg.replace(/\u2014/g, ", ").slice(0, 280);
+            }
+          } catch {
+            // ignore unreadable event JSON
+          }
+        }
+        const logsDir = join(agDataRoot, slug, "logs");
+        if (existsSync(logsDir)) {
+          for (const f of readdirSync(logsDir)) {
+            try {
+              const st = statSync(join(logsDir, f));
+              if (!lastRunAt || st.mtimeMs > lastRunAt) {
+                lastRunAt = Math.floor(st.mtimeMs);
+                lastStatus = lastStatus || "ok";
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
+        pushUnique({
+          metadata: {
+            id: `antigravity:${slug}`,
+            harness: "antigravity",
+            harness_name: "Antigravity",
+            title,
+            description,
+            schedule,
+            workspace,
+            workspace_name: workspace ? basename(workspace) : null,
+            last_run_at: lastRunAt,
+            last_status: lastStatus,
+            ...(lastOutput ? { last_output: lastOutput } : {}),
+            is_enabled: obj.enabled !== false,
+            can_run: prompt.length > 0,
+          },
+          spec: { kind: "antigravity", prompt, workingDirectory: workspace },
+        });
+      } catch {
+        // Ignore unreadable sidecar
+      }
+    }
+  }
+
+  const folders = [
+    { dir: join(home, ".claude", "scheduled-tasks"), harness: "claude_code", harnessName: "Claude Code", prefix: "claude", tool: "claude" },
+    { dir: join(home, ".codex", "automations"), harness: "codex", harnessName: "Codex", prefix: "codex", tool: "codex" },
+    { dir: join(home, ".gemini", "automations"), harness: "gemini", harnessName: "Gemini CLI", prefix: "gemini", tool: "gemini" },
+    { dir: join(home, ".config", "opencode", "automations"), harness: "opencode", harnessName: "OpenCode", prefix: "opencode", tool: "opencode" },
+    { dir: join(home, ".cursor", "automations"), harness: "cursor", harnessName: "Cursor", prefix: "cursor", tool: null },
+  ];
+  for (const cfg of folders) {
+    if (!existsSync(cfg.dir)) continue;
+    for (const dirent of readdirSync(cfg.dir, { withFileTypes: true })) {
+      if (dirent.name.startsWith(".")) continue;
+      const isDir = dirent.isDirectory();
+      const slug = isDir ? dirent.name : dirent.name.replace(/\.[^.]+$/, "");
+      const skillPath = isDir ? join(cfg.dir, dirent.name, "SKILL.md") : join(cfg.dir, dirent.name);
+      if (skillPath.endsWith(".md") && existsSync(skillPath)) {
+        try {
+          const { meta, body } = parseFrontmatter(readFileSync(skillPath, "utf8"));
+          const title = (meta.display_name || meta.name || "").trim() || humanizeAutomationSlug(slug);
+          const description = (meta.description || "").trim().slice(0, 400) || null;
+          const schedule = (meta.schedule || meta.cron) ? formatCronSchedule(meta.schedule || meta.cron) : "Scheduled Task";
+          const workspace = (meta.workspace || meta.cwd) ? cleanAutomationWorkspacePath(meta.workspace || meta.cwd, home) : null;
+          const prompt = body || description || title;
+          pushUnique({
+            metadata: {
+              id: `${cfg.prefix}:${slug}`,
+              harness: cfg.harness,
+              harness_name: cfg.harnessName,
+              title,
+              description,
+              schedule,
+              workspace,
+              workspace_name: workspace ? basename(workspace) : null,
+              last_run_at: null,
+              last_status: null,
+              is_enabled: String(meta.enabled || "").toLowerCase() !== "false",
+              can_run: prompt.length > 0,
+            },
+            spec: { kind: "cli", tool: cfg.tool, prompt, workingDirectory: workspace },
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return results.sort((a, b) => {
+    if (a.metadata.harness !== b.metadata.harness) {
+      if (a.metadata.harness === "antigravity") return -1;
+      if (b.metadata.harness === "antigravity") return 1;
+      return a.metadata.harness_name.localeCompare(b.metadata.harness_name);
+    }
+    return a.metadata.title.localeCompare(b.metadata.title);
+  });
+}
+
+export function isHarnessAutomationRunCommand(rawText) {
+  return String(rawText || "").trimStart().toUpperCase().startsWith("[RUN_AUTOMATION");
+}
+
+export function parseHarnessAutomationRunCommand(rawText, { defaultCreatedAtMs = null } = {}) {
+  const trimmed = String(rawText || "").trim();
+  if (!isHarnessAutomationRunCommand(trimmed)) return null;
+  const closeIdx = trimmed.indexOf("]");
+  if (closeIdx === -1) return null;
+  const header = trimmed.slice("[RUN_AUTOMATION".length, closeIdx);
+  const attrs = {};
+  const attrRe = /([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s\]]+))/g;
+  for (const m of header.matchAll(attrRe)) {
+    attrs[m[1].toLowerCase()] = m[2] ?? m[3] ?? m[4] ?? "";
+  }
+  const automationId = String(attrs.id || "").trim();
+  if (!automationId) return null;
+  const rawTtl = attrs.ttl_sec ?? attrs.ttl_seconds;
+  const ttlNum = rawTtl !== undefined && String(rawTtl).trim() !== "" ? Number(rawTtl) : NaN;
+  const ttlSec = Number.isFinite(ttlNum) && ttlNum >= 1 && ttlNum <= 86_400 ? Math.floor(ttlNum) : 120;
+  const validDefault = typeof defaultCreatedAtMs === "number" && Number.isFinite(defaultCreatedAtMs) && defaultCreatedAtMs > 0 ? defaultCreatedAtMs : null;
+  let createdAtMs = validDefault;
+  if (attrs.created_at !== undefined) {
+    const cNum = String(attrs.created_at).trim() !== "" ? Number(attrs.created_at) : NaN;
+    createdAtMs = Number.isFinite(cNum) && cNum > 0 ? (validDefault !== null ? Math.min(cNum, validDefault) : cNum) : null;
+  }
+  return { automationId, ttlSec, createdAtMs };
+}
+
+export function isHarnessAutomationRunExpired(req, nowMs = Date.now()) {
+  if (!req || typeof req.createdAtMs !== "number" || !Number.isFinite(req.createdAtMs) || req.createdAtMs <= 0) return true;
+  return nowMs > req.createdAtMs + (req.ttlSec || 120) * 1000;
+}
+
 export function createBridgeController({
   plat = platform(),
   home = homedir(),
@@ -1985,6 +2926,9 @@ export function createBridgeController({
   runHeadlessTaskImpl = (opts) => runHeadlessVoiceTask({ ...opts, plat, home, sessionsPath }),
   execFlowScriptImpl = (action, allowlist, opts) => executeFlowScript(action, allowlist, { ...opts, plat }),
   sendIMessageImpl = (action, allowlist, opts) => sendIMessage(action, allowlist, { ...opts, plat }),
+  spawnImpl = spawn,
+  runUpdateComponentsImpl = (opts) => runUpdateComponents({ plat, home, spawnImpl, ...opts }),
+  sweepAllHarnessSessionsImpl = (opts) => sweepAllHarnessSessions({ home, plat, fetchImpl, ...opts }),
   sleepGuard = new SleepGuard({ plat }),
   logger = () => {},
 } = {}) {
@@ -1999,7 +2943,38 @@ export function createBridgeController({
   let currentPersona = null;
   let activeSocket = null;
   let stopped = false;
+  let lastSyncedAutomationsJson = "";
+  let lastAutomationsScanAt = 0;
+  const AUTOMATION_SCAN_INTERVAL_MS = 120_000;
   const clientId = randomUUID();
+
+  async function syncHarnessAutomations(cfg, force = false) {
+    const base = apiBaseFromMcpUrl(cfg.url);
+    if (!base) return;
+    const now = Date.now();
+    if (!force && lastAutomationsScanAt > 0 && now - lastAutomationsScanAt < AUTOMATION_SCAN_INTERVAL_MS) {
+      return;
+    }
+    lastAutomationsScanAt = now;
+    const discovered = discoverHarnessAutomations({ home });
+    const automations = discovered.map((d) => d.metadata);
+    const serialized = JSON.stringify(automations);
+    if (!force && serialized === lastSyncedAutomationsJson) return;
+    try {
+      const res = await fetchImpl(`${base}/v1/agent/harness-automations`, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${cfg.key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ automations }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) lastSyncedAutomationsJson = serialized;
+    } catch {
+      // Non-fatal
+    }
+  }
 
   function syncSleepGuard() {
     const shouldHold = keepAwake && (!keepAwakeOnlyWhileActive || activeLocalTools.length > 0 || phoneLive);
@@ -2042,6 +3017,45 @@ export function createBridgeController({
         }
       }
       const noteSession = typeof note.session === "string" ? note.session.trim() : "";
+
+      if (isHarnessAutomationRunCommand(text)) {
+        const req = parseHarnessAutomationRunCommand(text, {
+          defaultCreatedAtMs: typeof note.said_at === "number" ? note.said_at : null,
+        });
+        if (!req || isHarnessAutomationRunExpired(req, nowMs)) {
+          handled.push({ kind: "harness_automation", status: "skipped" });
+          continue;
+        }
+        const discovered = discoverHarnessAutomations({ home });
+        const target = discovered.find((d) => d.metadata.id === req.automationId);
+        if (!target) {
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: { spoken: "Couldn't find that automation on your computer anymore.", session: sessionName, tone: "heads_up" },
+            fetchImpl,
+          });
+          handled.push({ kind: "harness_automation", status: "not_found", id: req.automationId });
+          continue;
+        }
+        const taskPromise = dispatchHeadlessTask({
+          cfg,
+          prompt: target.spec.prompt,
+          targetSession: target.metadata.title,
+          toolHint: target.spec.tool || null,
+          forceNew: true,
+          workingDirectory: target.spec.workingDirectory || null,
+          personaHint,
+          projects,
+        }).finally(() => syncHarnessAutomations(cfg, true));
+        if (awaitHeadlessTasks) {
+          handled.push({ kind: "harness_automation", id: req.automationId, outcome: await taskPromise });
+        } else {
+          handled.push({ kind: "harness_automation", id: req.automationId, background: true });
+        }
+        continue;
+      }
 
       if (isFlowAction(text)) {
         const action = parseFlowAction(text, {
@@ -2102,12 +3116,18 @@ export function createBridgeController({
           }
         } else if (action.kind === "script") {
           const res = await execFlowScriptImpl(action, allowlist, { nowMs });
-          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: res.summary, session: sessionName }, fetchImpl });
+          const tellArgs = action.actionId
+            ? { spoken: res.summary, text: formatFlowActionResultText(action.actionId, res), level: "quiet", session: sessionName }
+            : { spoken: res.summary, session: sessionName };
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: tellArgs, fetchImpl });
           handled.push({ kind: "flow_action", actionKind: "script", ...res });
           logger(res.summary);
         } else if (action.kind === "imessage") {
           const res = await sendIMessageImpl(action, allowlist, { nowMs });
-          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken: res.summary, session: sessionName }, fetchImpl });
+          const tellArgs = action.actionId
+            ? { spoken: res.summary, text: formatFlowActionResultText(action.actionId, res), level: "quiet", session: sessionName }
+            : { spoken: res.summary, session: sessionName };
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: tellArgs, fetchImpl });
           handled.push({ kind: "flow_action", actionKind: "imessage", ...res });
           logger(res.summary);
         }
@@ -2145,15 +3165,46 @@ export function createBridgeController({
         await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
         handled.push({ kind: "status", spoken });
         logger(`Replied to status check: ${spoken}`);
+      } else if (isUpdateComponentsCommand(text)) {
+        logger("Updating Jynx hooks and CLI tools...");
+        const updateRes = await runUpdateComponentsImpl();
+        if (updateRes?.ok) {
+          let sweepRes = null;
+          try {
+            sweepRes = await sweepAllHarnessSessionsImpl({ force: true, preferHomeSync: true, bustImportCache: true });
+          } catch {
+            // Non-fatal; report update success.
+          }
+          const spoken = `Updated Jynx hooks and CLI tools on ${devicePhrase}.`;
+          await callMcpTool({ url: cfg.url, key: cfg.key, tool: "tell", args: { spoken, session: sessionName }, fetchImpl });
+          handled.push({ kind: "update_components", ok: true, sweep: sweepRes });
+          logger(spoken);
+        } else {
+          const detail = String(updateRes?.detail || "unknown error");
+          const spoken = `Jynx component update failed on ${devicePhrase}.`;
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: { spoken, text: `${spoken}\n\n${detail}`, session: sessionName },
+            fetchImpl,
+          });
+          handled.push({ kind: "update_components", ok: false, detail });
+          logger(`Component update failed: ${detail}`);
+        }
       } else if (isVoiceTask(text)) {
         const parsed = parseVoiceTask(text);
-        if (parsed.prompt) {
+        if (parsed.prompt || note.attachment || (Array.isArray(note.attachments) && note.attachments.length > 0)) {
+          const mat = await materializeBridgeNoteAttachments(cfg, note, { home, fetchImpl }).catch(() => ({ lines: [], dirs: [] }));
+          const attSuffix = mat.lines.length > 0 ? `\n\nAttached images/files from user (saved locally):\n${mat.lines.join("\n")}` : "";
           const taskPromise = dispatchHeadlessTask({
             cfg,
-            prompt: parsed.prompt,
+            prompt: `${parsed.prompt || "Please examine the attached files."}${attSuffix}`,
             targetSession: parsed.sessionName || noteSession || null,
             toolHint: parsed.toolHint,
             forceNew: parsed.forceNew,
+            persistSession: true,
+            addDirs: mat.dirs,
             personaHint,
             projects,
             controlMeta,
@@ -2204,13 +3255,17 @@ export function createBridgeController({
           logger(`Rejected unapproved launch request: ${text}`);
         } else {
           const parsed = parseVoiceTask(text);
-          if (parsed.prompt) {
+          if (parsed.prompt || note.attachment || (Array.isArray(note.attachments) && note.attachments.length > 0)) {
+            const mat = await materializeBridgeNoteAttachments(cfg, note, { home, fetchImpl }).catch(() => ({ lines: [], dirs: [] }));
+            const attSuffix = mat.lines.length > 0 ? `\n\nAttached images/files from user (saved locally):\n${mat.lines.join("\n")}` : "";
             const taskPromise = dispatchHeadlessTask({
               cfg,
-              prompt: parsed.prompt,
+              prompt: `${parsed.prompt || "Please examine the attached files."}${attSuffix}`,
               targetSession: noteSession || null,
               toolHint: null,
               forceNew: parsed.forceNew,
+              persistSession: true,
+              addDirs: mat.dirs,
               personaHint,
               projects,
               controlMeta,
@@ -2228,6 +3283,30 @@ export function createBridgeController({
       }
     }
     return handled;
+  }
+
+  async function processSessionCommands(cfg, commands) {
+    const ackedIds = applyLocalSessionCommands(commands, {
+      home,
+      sessionsPath: sessionsPath ?? join(home, ".jynx", "sessions.json"),
+      logger,
+    });
+    if (ackedIds.length === 0) return;
+    const base = apiBaseFromMcpUrl(cfg.url);
+    if (!base) return;
+    try {
+      await fetchImpl(`${base}/v1/agent/session-commands/ack`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ids: ackedIds }),
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch {
+      // Non-fatal.
+    }
   }
 
   async function pollOnce() {
@@ -2265,6 +3344,26 @@ export function createBridgeController({
     const pending = await fetchPendingQuestions({ url: cfg.url, key: cfg.key, fetchImpl });
     latestPending = pending;
     await checkStalledQuestions(cfg, pending);
+
+    const base = apiBaseFromMcpUrl(cfg.url);
+    if (base) {
+      try {
+        const cmdRes = await fetchImpl(`${base}/v1/agent/session-commands`, {
+          headers: { Authorization: `Bearer ${cfg.key}` },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (cmdRes.ok) {
+          const cmdBody = await cmdRes.json();
+          if (Array.isArray(cmdBody?.commands) && cmdBody.commands.length > 0) {
+            await processSessionCommands(cfg, cmdBody.commands);
+          }
+        }
+      } catch {
+        // Non-fatal.
+      }
+    }
+
+    await syncHarnessAutomations(cfg, false);
 
     const listenRes = await callMcpTool({
       url: cfg.url,
@@ -2433,6 +3532,10 @@ export function createBridgeController({
           if (frame.persona && typeof frame.persona === "object") currentPersona = frame.persona;
           queue = queue.then(async () => {
             await checkStalledQuestions(cfg, latestPending);
+            await syncHarnessAutomations(cfg, true);
+            if (Array.isArray(frame.session_commands) && frame.session_commands.length > 0) {
+              await processSessionCommands(cfg, frame.session_commands);
+            }
             if (Array.isArray(frame.notes) && frame.notes.length > 0) {
               await handleNotes(cfg, frame.notes, currentPersona, latestPending);
             }
@@ -2452,6 +3555,10 @@ export function createBridgeController({
           if (Array.isArray(frame.notes) && frame.notes.length > 0) {
             queue = queue.then(() => handleNotes(cfg, frame.notes, persona, latestPending));
           }
+        } else if (frame.type === "session_commands") {
+          if (Array.isArray(frame.commands) && frame.commands.length > 0) {
+            queue = queue.then(() => processSessionCommands(cfg, frame.commands));
+          }
         } else if (frame.type === "revoked") {
           try {
             socket.close(4001, String(frame.reason || "revoked"));
@@ -2467,10 +3574,12 @@ export function createBridgeController({
     });
   }
 
-  async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, workingDirectory = null, personaHint, projects, controlMeta = null }) {
+  async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, persistSession = true, addDirs = [], workingDirectory = null, personaHint, projects, controlMeta = null }) {
     const short = shortTaskLabel(prompt);
     const workDir = workingDirectory || controlMeta?.project?.path || projects[0]?.path || null;
-    const reportSession = targetSession && targetSession !== sessionName ? targetSession : sessionName;
+    const continuity = !forceNew && !targetSession ? readHeadlessContinuity(home) : null;
+    const resolvedSession = targetSession || continuity?.name || deriveCanonicalHeadlessTitle(prompt);
+    const reportSession = resolvedSession && resolvedSession !== sessionName ? resolvedSession : deriveCanonicalHeadlessTitle(prompt);
     logger(`Running voice task: ${short}`);
 
     await callMcpTool({
@@ -2484,9 +3593,11 @@ export function createBridgeController({
     const outcome = await runHeadlessTaskImpl({
       prompt,
       workingDirectory: workDir,
-      sessionName: targetSession,
+      sessionName: targetSession || resolvedSession,
       preferredTool: toolHint,
       forceNew,
+      persistSession,
+      addDirs,
       personaHint,
       controlMeta,
       approvedProjects: projects,
@@ -2617,14 +3728,7 @@ export async function runBridgeLoop(options = {}) {
     if (sweepInFlight || stopping) return;
     sweepInFlight = true;
     try {
-      const localSync = join(__dirname, "session-history-sync.mjs");
-      const homeSync = join(options.home ?? homedir(), ".jynx", "session-history-sync.mjs");
-      const syncPath = existsSync(localSync) ? localSync : existsSync(homeSync) ? homeSync : null;
-      if (!syncPath) return;
-      const mod = await import(pathToFileURL(syncPath).href);
-      if (typeof mod?.runHistorySyncSweep === "function") {
-        await mod.runHistorySyncSweep({ home: options.home ?? homedir(), plat });
-      }
+      await sweepAllHarnessSessions({ home: options.home ?? homedir(), plat });
     } catch {
       // Non-fatal.
     } finally {

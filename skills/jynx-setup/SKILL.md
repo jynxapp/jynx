@@ -37,7 +37,9 @@ Before modifying any config file, run `doctor` to inspect what is already instal
 npx -y getjynx doctor --ping
 ```
 
-**Important:** Pass `--preserve-existing` (or `--tools <only-unconfigured-tools>`) to `npx getjynx` so an agent that is already paired with its own bearer key is never overwritten unless the user explicitly asks to re-pair it.
+**Important:** Pass `--preserve-existing` (or `--tools <only-unconfigured-tools>`) to `npx getjynx` so an agent that is already paired with a working bearer key is never overwritten unless the user explicitly asks to re-pair it. However, if `doctor --ping` reports `401` or `phone_connected=false` (an orphaned key from an older/different iPhone inbox):
+- If the user gave you a fresh key, omit `--preserve-existing` so the stale key is replaced with the new key.
+- If the user did not give a key, warn them that their computer is still paired to a different/offline inbox and guide them to pair with their current iPhone via `npx -y getjynx pair` or **Agents -> Connect one agent manually**.
 
 ## Step 2: Connect Missing Agents via MCP
 
@@ -98,12 +100,13 @@ npx -y getjynx bridge
 
 Windows users can also run `irm https://getjynx.app/install-windows.ps1 | iex` in PowerShell (full guide at `https://getjynx.app/windows`).
 
-**Composable Automation Chains (`[FLOW_ACTION]`, Allowlist, APNs Wakes, `flow_managed` Webhooks & Deep Links):**
+**Composable Automations, Named Webhooks & Branching Flows (`[FLOW_ACTION]`, Allowlist, APNs Wakes & Deep Links):**
+- **Reusable Automations & Branching Flows:** Save web/price watchers (with structured numeric/text extraction), coding harness prompts, auto-discovered Mac jobs, voice briefings, Voice Gates, HomeKit scenes, and outbound HTTP targets once, then wire them into branching DAG Flows with inline or saved Connections (schedules, HealthKit heart rate/sleep/workouts, geofences, AirPods/CarPlay, weather, Timed Delays, Comparison & AI Logic Gates, Parallel Split/Join).
 - **`[FLOW_ACTION ... ttl_sec="N" created_at="ms"]`:** Structured cross-platform actions for `JynxMac` and `cli/bridge.mjs` (macOS, Windows, WSL2, Linux). TTL is enforced server-side and client-side so stale triggers never fire late. Supports `agent` (headless read-only `[VOICE_TASK]` or interactive `[AUTO_LAUNCH]`), `script` (argv-safe, allowlisted IDs only), and Darwin-only `imessage` (argv-safe `osascript`, allowlisted recipients only).
 - **Zero-trust allowlist (`~/.jynx/flow-allowlist.json`):** Maps `scripts` (by ID) and `imessage_recipients`. Unlisted targets are always rejected.
-- **Multi-slot APNs wakes (`watcher_wake`):** Stores the next 3 upcoming scheduled Flow timestamps so silent wakes self-heal automatically.
-- **Webhook dedupe (`flow_managed`):** Tag incoming webhook sources as `flow_managed` so Automation Chains handle them quietly without double-alerting.
-- **Shareable Flow deep links (`jynx://flow/import`):** Preview-before-save Flow sharing capped at 16 KB, stripped to disabled until reviewed, and URL-validated by `FlowSecurity.isSafePublicUrl`.
+- **Multi-slot APNs wakes (`watcher_wake`):** Expanded silent wake slots cover upcoming scheduled Flows plus mid-flow `Timed Delay` and `Wait for Webhook` deadlines so background runs resume reliably.
+- **Named Webhooks & `flow_managed` buffering:** Create multiple named inbound webhooks (plus reusable outbound HTTP targets). `flow_managed` webhooks buffer unacknowledged events in the Worker and replay via WebSocket + silent APNs so mid-flow `Wait for Webhook` branches (`On Webhook | On Timeout`) never miss an event or double-alert.
+- **Shareable Flow deep links (`jynx://flow/import`):** Sanitized `FlowBundle` sharing capped at 16 KB (strips webhook secrets, recreates entities/presets cleanly), disabled until reviewed, and URL-validated by `FlowSecurity.isSafePublicUrl`.
 
 ## Step 5: Add the Proactive "Talk Through Jynx When Live" Global Rule
 

@@ -28,6 +28,7 @@ import {
   pairWithCode,
   pairWithQr,
   parseArgs,
+  provisionWithSetupToken,
   patchClaudeHooks,
   patchCodexToml,
   patchCursorHooks,
@@ -1316,6 +1317,70 @@ test("registerVoiceSession agentNamed and buildVoicePrompt attachment context pr
     assert.ok(prompt.includes('Pass `session: "Fix Session Bug"`'));
     assert.ok(prompt.includes("/tmp/a/img1.png"));
     assert.ok(prompt.includes("/tmp/a/spec.pdf"));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("provisionWithSetupToken writes per-harness and companion key files and non-secret config.json", async () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-provision-"));
+  try {
+    mkdirSync(join(home, ".gemini", "config"), { recursive: true });
+    mkdirSync(join(home, ".claude"), { recursive: true });
+
+    let calledBody = null;
+    const fetchMock = async (url, init) => {
+      assert.ok(String(url).endsWith("/v1/pair/provision"));
+      calledBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ok: true,
+            mcp_url: "https://api.getjynx.app/mcp",
+            e2ee_public_key: "pub_e2ee_abc",
+            agents: {
+              antigravity: { id: "agt_1", name: "Antigravity", harness_id: "antigravity", key: "ac_agent_ag_key" },
+              claude: { id: "agt_2", name: "Claude Code", harness_id: "claude", key: "ac_agent_claude_key" },
+            },
+            companion: { id: "agt_3", name: "Mac", key: "ac_agent_mac_key" },
+            skipped: [],
+          };
+        },
+      };
+    };
+
+    const res = await provisionWithSetupToken({
+      token: "jynx_setup_0123456789abcdef_" + "a".repeat(64),
+      home,
+      plat: "darwin",
+      fetchImpl: fetchMock,
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(calledBody.harnesses.sort(), ["antigravity", "claude"]);
+    assert.equal(calledBody.companion, "mac");
+
+    // Non-secret config.json (no bearer key)
+    const sharedCfg = JSON.parse(readFileSync(join(home, ".jynx", "config.json"), "utf8"));
+    assert.equal(sharedCfg.url, "https://api.getjynx.app/mcp");
+    assert.equal(sharedCfg.e2eePublicKey, "pub_e2ee_abc");
+    assert.equal(sharedCfg.key, undefined);
+
+    // Separate per-principal 0600 key files
+    assert.equal(JSON.parse(readFileSync(join(home, ".jynx", "keys", "antigravity.json"), "utf8")).key, "ac_agent_ag_key");
+    assert.equal(JSON.parse(readFileSync(join(home, ".jynx", "keys", "claude.json"), "utf8")).key, "ac_agent_claude_key");
+    assert.equal(JSON.parse(readFileSync(join(home, ".jynx", "keys", "companion.json"), "utf8")).key, "ac_agent_mac_key");
+
+    // Re-running without --force preserves already-paired keys without making another provision call
+    const second = await provisionWithSetupToken({
+      token: "jynx_setup_0123456789abcdef_" + "b".repeat(64),
+      home,
+      plat: "darwin",
+      fetchImpl: async () => { throw new Error("should not call server when all keys exist"); },
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.alreadyConfigured, true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

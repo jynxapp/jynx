@@ -755,18 +755,18 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
 test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
   try {
-    assert.equal(CLI_VERSION, "1.9.2");
-    assert.equal(readCliVersion(), "1.9.2");
-    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "1.9.2");
+    assert.equal(CLI_VERSION, "2.1.0");
+    assert.equal(readCliVersion(), "2.1.0");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.1.0");
 
     const customPkg = join(tmp, "package.json");
-    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.0.1" }));
-    assert.equal(readCliVersion(customPkg), "2.0.1");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.1.0" }));
+    assert.equal(readCliVersion(customPkg), "2.1.0");
 
     // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
     assert.equal(detectInstalledHookVersion(tmp), null);
     const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
-    assert.equal(capsNoHook.cli_version, "1.9.2");
+    assert.equal(capsNoHook.cli_version, "2.1.0");
     assert.equal("hook_version" in capsNoHook, false);
 
     // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
@@ -793,7 +793,7 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
     assert.equal(res1.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 1);
-    assert.equal(capUploads[0].cli_version, "1.9.2");
+    assert.equal(capUploads[0].cli_version, "2.1.0");
     assert.equal(capUploads[0].hook_version, "0.6.0");
 
     // Unchanged versions skip PUT
@@ -1125,6 +1125,94 @@ test("syncHarnessHistory resolves multiple registered session titles using a sin
     assert.equal(res.ok, true);
     assert.equal(res.turnsUploaded, 2);
     assert.deepEqual(uploadedSessions.sort(), ["First Canonical", "Second Canonical"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("discoverLiveAntigravityModels caches live LS models to disk and reuses them when called without LS env vars", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-live-models-cache-"));
+  try {
+    const lsPayload = {
+      userStatus: {
+        cascadeModelConfigData: {
+          clientModelConfigs: [
+            { label: "Gemini Neon (Medium)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M533" } },
+            { label: "Claude Opus 5.5 (High)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M402" } },
+            { label: "Orchestrator (Neon)", modelOrAlias: { model: "MODEL_PLACEHOLDER_M537" } },
+          ],
+        },
+      },
+    };
+    const fetchMock = async () => ({ ok: true, status: 200, async json() { return lsPayload; } });
+
+    // 1. Inside sidecar (LS env vars set): fetches live models and caches them
+    const live = await discoverLiveAntigravityModels({
+      env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:54321", ANTIGRAVITY_CSRF_TOKEN: "tok" },
+      fetchImpl: fetchMock,
+      home: tmp,
+    });
+    assert.equal(live?.length, 3);
+
+    // 2. Outside sidecar (e.g. Jynx Mac sweeper / hook without LS env vars): reuses cached live models
+    const cached = await discoverLiveAntigravityModels({
+      env: {},
+      fetchImpl: async () => { throw new Error("should not call fetch without env"); },
+      home: tmp,
+    });
+    assert.equal(cached?.length, 3);
+    assert.deepEqual(cached.map((m) => m.rawId), [
+      "MODEL_PLACEHOLDER_M533",
+      "MODEL_PLACEHOLDER_M402",
+      "MODEL_PLACEHOLDER_M537",
+    ]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("JSON collectors skip read/parse when file stat matches cursor and sweeps throttle repeated capability scans", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sync-stat-skip-"));
+  try {
+    mkdirSync(join(tmp, ".jynx", "keys"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".jynx", "keys", "gemini.json"),
+      JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "agk_gemini_test" }),
+    );
+    const chatsDir = join(tmp, ".gemini", "tmp", "proj-a", "chats");
+    mkdirSync(chatsDir, { recursive: true });
+    const sessionPath = join(chatsDir, "session-stat-1.json");
+    const validPayload = JSON.stringify({
+      sessionId: "stat-1",
+      messages: [{ id: "m1", type: "user", content: "Hello Gemini stat test", timestamp: "2026-12-27T01:00:00Z" }],
+    });
+    writeFileSync(sessionPath, validPayload);
+
+    let capUploads = 0;
+    const fetchImpl = async (url) => {
+      if (String(url).endsWith("/v1/agent/capabilities")) capUploads += 1;
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    // 1. First sweep parses session JSON, uploads turns, and persists stat cursor + capability scan timestamp
+    const first = await runHistorySyncSweep({ home: tmp, harnesses: ["gemini"], fetchImpl });
+    assert.equal(first.ok, true);
+    assert.equal(first.results[0].turnsUploaded, 1);
+    assert.equal(capUploads, 1);
+
+    // 2. Replace file contents with invalid JSON of the EXACT same byte length and mtime/atime.
+    //    If statMatchesCursor short-circuits before readSingleJsonBounded, JSON.parse is never called!
+    const stBefore = statSync(sessionPath);
+    const badSameLen = "!".repeat(Buffer.byteLength(validPayload, "utf8"));
+    assert.equal(Buffer.byteLength(badSameLen, "utf8"), stBefore.size);
+    writeFileSync(sessionPath, badSameLen);
+    utimesSync(sessionPath, stBefore.atime, stBefore.mtime);
+
+    const second = await runHistorySyncSweep({ home: tmp, harnesses: ["gemini"], fetchImpl });
+    assert.equal(second.ok, true);
+    assert.equal(second.results[0].turnsUploaded, 0);
+    assert.equal(second.results[0].capabilitiesUpdated, false);
+    assert.equal(capUploads, 1);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

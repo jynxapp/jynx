@@ -37,7 +37,9 @@ import {
   atomicWriteJsonSync,
   harnessKeysPath,
   readHarnessKeys,
+  readPrincipalKey,
   writeHarnessKey,
+  writePrincipalKey,
 } from "./session-history-sync.mjs";
 import {
   addApprovedProject,
@@ -50,6 +52,7 @@ import {
   removeApprovedProject,
   runBridgeLoop,
 } from "./bridge.mjs";
+import { collectUsageAnalytics, formatUsageStatsReport } from "./usage-analytics.mjs";
 
 export { encodeQrMatrix, renderQrUnicode };
 
@@ -426,22 +429,33 @@ function claudeDesktopConfigPath(home) {
   return join(home, ".config", "Claude", "claude_desktop_config.json");
 }
 
-/** Upserts or removes a `[mcp_servers.jynx]` section (and optional notify hook) in Codex's config.toml cleanly. */
+/** Upserts or removes a `[mcp_servers.jynx]` section (and optional top-level notify hook) in Codex's config.toml cleanly. */
 export function patchCodexToml(existing, { url, key, hookPath = "", uninstall = false }) {
   const cleaned = existing
+    .replace(/\n?# BEGIN JYNX NOTIFY[\s\S]*?# END JYNX NOTIFY\n?/g, "\n")
     .replace(/\n?# BEGIN JYNX MCP[\s\S]*?# END JYNX MCP\n?/g, "\n")
     .replace(/\n?\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/g, "")
-    .trimEnd();
+    .trim();
   if (uninstall) return cleaned ? `${cleaned}\n` : "";
-  const lines = ["# BEGIN JYNX MCP"];
+
+  const mcpLines = ["# BEGIN JYNX MCP", "[mcp_servers.jynx]", `url = ${JSON.stringify(url)}`];
+  if (key) mcpLines.push(`http_headers = { Authorization = ${JSON.stringify(`Bearer ${key}`)} }`);
+  mcpLines.push("# END JYNX MCP");
+  const mcpBlock = mcpLines.join("\n");
+
+  // In TOML, `notify` is a top-level key and MUST appear before any `[table]` header.
+  let body = cleaned;
   if (key && hookPath) {
-    lines.push(`notify = ["node", ${JSON.stringify(hookPath)}, "Notification"]`);
+    const firstTableIdx = body.search(/^\s*\[/m);
+    const topSection = firstTableIdx === -1 ? body : body.slice(0, firstTableIdx);
+    const hasTopLevelNotify = /^\s*notify\s*=/m.test(topSection);
+    if (!hasTopLevelNotify) {
+      const notifyBlock = `# BEGIN JYNX NOTIFY\nnotify = ["node", ${JSON.stringify(hookPath)}, "Notification"]\n# END JYNX NOTIFY`;
+      body = body ? `${notifyBlock}\n\n${body}` : notifyBlock;
+    }
   }
-  lines.push("[mcp_servers.jynx]", `url = ${JSON.stringify(url)}`);
-  if (key) lines.push(`http_headers = { Authorization = ${JSON.stringify(`Bearer ${key}`)} }`);
-  lines.push("# END JYNX MCP");
-  const block = lines.join("\n");
-  return cleaned ? `${cleaned}\n\n${block}\n` : `${block}\n`;
+
+  return body ? `${body}\n\n${mcpBlock}\n` : `${mcpBlock}\n`;
 }
 
 /** Patches Cursor / Grok Build hooks.json idempotently (preserving all non-Jynx hooks). */
@@ -479,6 +493,7 @@ export function patchGeminiHooks(settings, hookPath, uninstall = false) {
     ["Notification", "Notification"],
     ["BeforeAgent", "UserPromptSubmit"],
     ["BeforeTool", "PreToolUse"],
+    ["AfterTool", "AfterTool"],
     ["AfterAgent", "Stop"],
   ]) {
     const existing = Array.isArray(hooks[geminiEvent]) ? hooks[geminiEvent].filter((e) => !isJynxEntry(e)) : [];
@@ -525,7 +540,18 @@ export function patchClaudeHooks(settings, hookPath, uninstall = false) {
     Array.isArray(entry?.hooks) &&
     entry.hooks.some((h) => String(h.command ?? "").includes("hook.mjs") && String(h.command ?? "").includes(".jynx"));
 
-  const events = ["SessionStart", "PermissionRequest", "PreToolUse", "UserPromptSubmit", "Stop", "PreCompact", "Notification", "SessionEnd"];
+  const events = [
+    "SessionStart",
+    "PermissionRequest",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+    "PreCompact",
+    "Notification",
+    "SessionEnd",
+  ];
   for (const event of events) {
     const existing = Array.isArray(hooks[event]) ? hooks[event].filter((e) => !isJynxEntry(e)) : [];
     if (!uninstall) {
@@ -534,7 +560,7 @@ export function patchClaudeHooks(settings, hookPath, uninstall = false) {
         existing.push({
           hooks: [
             { type: "command", command: cmd, timeout: 10 },
-            { type: "command", command: `node ${JSON.stringify(hookPath)} Listen`, timeout: 600 },
+            { type: "command", command: `node ${JSON.stringify(hookPath)} Listen`, timeout: 600, asyncRewake: true },
           ],
         });
       } else if (event === "PreToolUse") {
@@ -717,7 +743,8 @@ export function configureTool(
   const mcpHeader = key ? { Authorization: `Bearer ${key}` } : null;
   const sharedCfg = tryReadJson(join(home, ".jynx", "config.json")).data;
   const sharedKey = typeof sharedCfg?.key === "string" ? sharedCfg.key.trim() : "";
-  const isDistinctPerHarnessKey = Boolean(key && sharedKey && key !== sharedKey);
+  const hasPrincipalKeyFile = Boolean(readPrincipalKey(tool, home)?.key);
+  const isDistinctPerHarnessKey = Boolean(key && (hasPrincipalKeyFile || (sharedKey && key !== sharedKey)));
 
   if (!dryRun) {
     if (uninstall || !key || !isDistinctPerHarnessKey) {
@@ -918,6 +945,7 @@ export function parseArgs(argv) {
     keepAwake: true,
     keepAwakeOnlyWhileActive: true,
     pairCode: "",
+    pairToken: "",
     name: "",
     tools: null,
     url: DEFAULT_MCP_URL,
@@ -935,6 +963,8 @@ export function parseArgs(argv) {
     list: false,
     force: false,
     undoTarget: "",
+    days: 30,
+    refresh: false,
     json: false,
     help: false,
   };
@@ -942,6 +972,7 @@ export function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "doctor" || arg === "--doctor") opts.command = "doctor";
     else if (arg === "test" || arg === "hello") opts.command = "test";
+    else if (arg === "stats" || arg === "usage" || arg === "roi") opts.command = "stats";
     else if (arg === "bridge" || arg === "companion") opts.command = "bridge";
     else if (arg === "undo" || arg === "checkpoints") {
       opts.command = "undo";
@@ -960,10 +991,13 @@ export function parseArgs(argv) {
     else if (arg === "--ping") opts.ping = true;
     else if (arg === "--list" || arg === "--ls") opts.list = true;
     else if (arg === "--force" || arg === "-f") opts.force = true;
+    else if (arg === "--refresh" || arg === "--no-cache") opts.refresh = true;
     else if (arg === "--no-test") opts.noTest = true;
     else if (arg === "--no-keep-awake") opts.keepAwake = false;
     else if (arg === "--always-awake") opts.keepAwakeOnlyWhileActive = false;
     else if (arg === "--json") opts.json = true;
+    else if (arg.startsWith("--days=")) opts.days = Math.max(1, Math.min(365, Number(arg.slice(7)) || 30));
+    else if (arg === "--days" && argv[i + 1]) opts.days = Math.max(1, Math.min(365, Number(argv[++i]) || 30));
     else if (arg.startsWith("--tool=")) opts.bridgeTool = normalizeTool(arg.slice(7));
     else if (arg === "--tool" && argv[i + 1]) opts.bridgeTool = normalizeTool(argv[++i]);
     else if (arg.startsWith("--tools=")) opts.tools = arg.slice(8).split(",").filter(Boolean).map(normalizeTool);
@@ -974,6 +1008,8 @@ export function parseArgs(argv) {
     else if (arg === "--key" && argv[i + 1]) opts.key = argv[++i];
     else if (arg.startsWith("--code=")) opts.pairCode = arg.slice(7);
     else if (arg === "--code" && argv[i + 1]) opts.pairCode = argv[++i];
+    else if (arg.startsWith("--pair=")) opts.pairToken = arg.slice(7);
+    else if (arg === "--pair" && argv[i + 1]) opts.pairToken = argv[++i];
     else if (arg.startsWith("--name=")) opts.name = arg.slice(7);
     else if (arg === "--name" && argv[i + 1]) opts.name = argv[++i];
     else if (arg.startsWith("--timeout=")) opts.timeoutSeconds = Math.max(5, Number(arg.slice(10)) || 180);
@@ -1291,6 +1327,148 @@ export function formatDoctorReport(report) {
     for (const rec of report.recommendations) lines.push(`  * ${rec}`);
   }
   return lines.join("\n");
+}
+
+/** Writes non-secret shared metadata (`url` + `e2eePublicKey`) to `~/.jynx/config.json` (no bearer key). */
+export function writeSharedJynxConfig({ url = DEFAULT_MCP_URL, e2eePublicKey = "", home = homedir(), dryRun = false } = {}) {
+  const jynxDir = join(home, ".jynx");
+  const configPath = join(jynxDir, "config.json");
+  if (!dryRun) {
+    mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
+    const existing = tryReadJson(configPath).data ?? {};
+    const next = { url };
+    const pub = e2eePublicKey || (typeof existing?.e2eePublicKey === "string" ? existing.e2eePublicKey.trim() : "");
+    if (pub) next.e2eePublicKey = pub;
+    writeJsonSafe(configPath, next, 0o600);
+  }
+  return configPath;
+}
+
+/**
+ * Redeems a 10-minute single-use setup token (`jynx_setup_...`) to provision dedicated per-harness
+ * keys under `~/.jynx/keys/<harness>.json` plus `~/.jynx/keys/companion.json`, leaving `~/.jynx/config.json`
+ * strictly non-secret (`url` + `e2eePublicKey`).
+ */
+export async function provisionWithSetupToken({
+  token,
+  url = DEFAULT_MCP_URL,
+  tools = null,
+  home = homedir(),
+  plat = platform(),
+  force = false,
+  dryRun = false,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const cleanToken = String(token || "").trim();
+  if (!cleanToken) return { ok: false, error: "Missing setup token." };
+  const detected = tools?.length ? [...new Set(tools)] : detectTools(home);
+  const neededHarnesses = force ? detected : detected.filter((h) => !readPrincipalKey(h, home));
+  const needsCompanion = force || !readPrincipalKey("companion", home);
+  const companionKind = needsCompanion
+    ? plat === "darwin"
+      ? "mac"
+      : plat === "win32"
+        ? "windows"
+        : "linux"
+    : null;
+
+  if (neededHarnesses.length === 0 && !companionKind) {
+    return {
+      ok: true,
+      alreadyConfigured: true,
+      mcpUrl: url,
+      agents: {},
+      companion: null,
+      skipped: [],
+      configuredTools: [],
+    };
+  }
+
+  let origin;
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return { ok: false, error: `Invalid Jynx URL: ${url}` };
+  }
+
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      mcpUrl: `${origin}/mcp`,
+      requestedHarnesses: neededHarnesses,
+      requestedCompanion: companionKind,
+      agents: {},
+      companion: null,
+      skipped: [],
+      configuredTools: [],
+    };
+  }
+
+  let res;
+  try {
+    res = await fetchImpl(`${origin}/v1/pair/provision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        token: cleanToken,
+        harnesses: neededHarnesses,
+        companion: companionKind,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data?.ok) {
+    const msg =
+      res.status === 401
+        ? "Setup token is invalid, expired, or already used. Generate a fresh 1-command setup in the Jynx iOS app."
+        : data?.message || data?.error || `HTTP ${res.status}`;
+    return { ok: false, error: msg };
+  }
+
+  const mcpUrl = typeof data.mcp_url === "string" && data.mcp_url.trim() ? data.mcp_url.trim() : `${origin}/mcp`;
+  const e2eePublicKey = typeof data.e2ee_public_key === "string" ? data.e2ee_public_key.trim() : "";
+  writeSharedJynxConfig({ url: mcpUrl, e2eePublicKey, home, dryRun: false });
+  installSyncRuntime({ home, dryRun: false, uninstall: false });
+
+  const provisionedAgents = data.agents && typeof data.agents === "object" ? data.agents : {};
+  const configuredTools = [];
+  for (const [harness, info] of Object.entries(provisionedAgents)) {
+    if (!info?.key) continue;
+    writePrincipalKey(home, harness, { url: mcpUrl, key: info.key });
+    try {
+      const cfgRes = configureTool(harness, {
+        url: mcpUrl,
+        key: info.key,
+        home,
+        dryRun: false,
+        preserveExisting: false,
+        force: true,
+      });
+      configuredTools.push(cfgRes);
+    } catch (err) {
+      configuredTools.push({ tool: harness, action: "error", error: err?.message || String(err), files: [] });
+    }
+  }
+
+  const companion = data.companion && data.companion.key ? data.companion : null;
+  if (companion) {
+    writePrincipalKey(home, "companion", { url: mcpUrl, key: companion.key });
+  }
+
+  return {
+    ok: true,
+    mcpUrl,
+    e2eePublicKey,
+    agents: provisionedAgents,
+    companion,
+    skipped: Array.isArray(data.skipped) ? data.skipped : [],
+    configuredTools,
+  };
 }
 
 /** Writes ~/.jynx/config.json with strict 0600 permissions so Jynx Mac Companion & hooks pair cleanly. */
@@ -2049,6 +2227,7 @@ async function main() {
         `  npx getjynx pair [CODE] [--name <label>] [--tools <list>] [--preserve-existing] [--skill] [--with-rules] [--no-test]\n` +
         `  npx getjynx bridge [start|add <dir>|remove <name>|list|install|uninstall|status] [options]\n` +
         `  npx getjynx doctor [--ping] [--json]\n` +
+        `  npx getjynx stats [--days <N>] [--refresh] [--json]\n` +
         `  npx getjynx test [--message <text>] [--key <agent_key>] [--json]\n` +
         `  npx getjynx profile <list|save|use|delete> [name] [options]\n` +
         `  npx getjynx undo [session] [--list] [--dry-run] [--force] [--json]\n\n` +
@@ -2169,6 +2348,13 @@ async function main() {
     return;
   }
 
+  if (opts.command === "stats") {
+    const report = collectUsageAnalytics({ days: opts.days, refresh: opts.refresh });
+    if (opts.json) console.log(JSON.stringify(report, null, 2));
+    else console.log(formatUsageStatsReport(report));
+    return;
+  }
+
   if (opts.command === "undo") {
     if (opts.list) {
       const entries = listCheckpoints();
@@ -2236,6 +2422,62 @@ async function main() {
       return;
     }
     throw new Error(`Unknown profile action "${action}". Use: list, save <name>, use <name>, or delete <name>.`);
+  }
+
+  if (opts.pairToken) {
+    const prov = await provisionWithSetupToken({
+      token: opts.pairToken,
+      url: opts.url,
+      tools: opts.tools,
+      force: opts.force,
+      dryRun: opts.dryRun,
+    });
+    if (!prov.ok) {
+      if (opts.json) console.log(JSON.stringify(prov, null, 2));
+      else console.error(`  err Jynx setup failed: ${prov.error}`);
+      process.exitCode = 1;
+      return;
+    }
+    if (!opts.dryRun) {
+      if (prov.agents?.antigravity) {
+        restartAntigravityVoiceSidecar();
+      }
+      if (opts.skill) installSkill({ dryRun: false });
+      if (opts.rules) installVoiceRules({ dryRun: false });
+    }
+    if (opts.json) {
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            mcpUrl: prov.mcpUrl,
+            alreadyConfigured: Boolean(prov.alreadyConfigured),
+            provisionedHarnesses: Object.keys(prov.agents || {}),
+            companion: prov.companion ? prov.companion.name : null,
+            skipped: prov.skipped || [],
+            tools: prov.configuredTools || [],
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (prov.alreadyConfigured) {
+      console.log("All detected coding agents and companion are already paired with per-harness keys (pass --force to rotate).");
+      return;
+    }
+    console.log(`Jynx per-harness setup complete (${prov.mcpUrl})\n`);
+    for (const [h, info] of Object.entries(prov.agents || {})) {
+      console.log(`  ok  ${info.name} (${h}): dedicated key saved to ~/.jynx/keys/${h}.json`);
+    }
+    if (prov.companion) {
+      console.log(`  ok  ${prov.companion.name} Companion: dedicated key saved to ~/.jynx/keys/companion.json`);
+    }
+    for (const s of prov.skipped || []) {
+      console.log(`  skip ${s.name} (${s.harness}): skipped (${s.reason === "plan_limit" ? "unlock unlimited agents with Jynx Pro" : s.reason})`);
+    }
+    return;
   }
 
   if (opts.command === "pair") {
@@ -2359,12 +2601,28 @@ async function main() {
       const tag = opts.dryRun ? `[dry-run] would ${opts.uninstall ? "remove" : "configure"}` : sidecarRes.action;
       console.log(`  ok  antigravity-sidecar: ${tag} (${sidecarRes.files.join(", ")})`);
     }
+    if (!opts.uninstall) {
+      installSyncRuntime({ dryRun: opts.dryRun, uninstall: false });
+    }
     return;
   }
 
   if (opts.key && !opts.uninstall) {
-    const cfg = writeJynxConfig({ url: opts.url, key: opts.key, dryRun: opts.dryRun });
-    if (cfg) console.log(`  ok  jynx: ${opts.dryRun ? "[dry-run] would write" : "saved"} (${cfg})`);
+    const existingSharedCfg = (() => {
+      try {
+        const p = join(homedir(), ".jynx", "config.json");
+        if (!existsSync(p)) return null;
+        return JSON.parse(readFileSync(p, "utf8"));
+      } catch {
+        return null;
+      }
+    })();
+    const hasSharedKey = Boolean(existingSharedCfg?.key && String(existingSharedCfg.key).trim());
+    const shouldWriteShared = !hasSharedKey || (!opts.preserveExisting && (!opts.tools || opts.tools.length === 0));
+    if (shouldWriteShared) {
+      const cfg = writeJynxConfig({ url: opts.url, key: opts.key, dryRun: opts.dryRun });
+      if (cfg) console.log(`  ok  jynx: ${opts.dryRun ? "[dry-run] would write" : "saved"} (${cfg})`);
+    }
   }
 
   if (opts.uninstall && !opts.tools) {
@@ -2374,28 +2632,43 @@ async function main() {
   }
 
   const tools = opts.tools?.length ? [...new Set(opts.tools)] : detectTools();
+  let antigravitySidecarHandled = false;
   if (tools.length === 0) {
     console.log(`No supported coding agents auto-detected on this machine.`);
     console.log(`Pass --tools=${SUPPORTED_TOOLS.join(",")} to configure specific clients.`);
   } else {
     console.log(`Jynx setup (${opts.key ? "bearer key" : "OAuth 2.1"} -> ${opts.url})\n`);
     for (const tool of tools) {
-      const res = configureTool(tool, {
-        url: opts.url,
-        key: opts.key,
-        dryRun: opts.dryRun,
-        uninstall: opts.uninstall,
-        preserveExisting: opts.preserveExisting,
-        force: opts.force,
-      });
-      if (res.action === "skipped") {
-        console.log(`  skip ${res.tool}: already configured (${res.auth}, preserved)`);
-      } else {
-        const verb = res.action === "configured" ? "configure" : "remove";
-        const tag = opts.dryRun ? `[dry-run] would ${verb}` : res.action;
-        console.log(`  ok  ${res.tool}: ${tag} (${res.files.join(", ")})`);
+      try {
+        const res = configureTool(tool, {
+          url: opts.url,
+          key: opts.key,
+          dryRun: opts.dryRun,
+          uninstall: opts.uninstall,
+          preserveExisting: opts.preserveExisting,
+          force: opts.force,
+        });
+        if (tool === "antigravity" && res.action !== "skipped") {
+          antigravitySidecarHandled = true;
+        }
+        if (res.action === "skipped") {
+          console.log(`  skip ${res.tool}: already configured (${res.auth}, preserved)`);
+        } else {
+          const verb = res.action === "configured" ? "configure" : "remove";
+          const tag = opts.dryRun ? `[dry-run] would ${verb}` : res.action;
+          console.log(`  ok  ${res.tool}: ${tag} (${res.files.join(", ")})`);
+        }
+      } catch (err) {
+        console.error(`  warn ${tool}: failed to configure (${err?.message || err}); continuing with remaining tools.`);
       }
     }
+  }
+
+  if (opts.sidecar && !antigravitySidecarHandled) {
+    const sidecarRes = installAntigravitySidecar({ dryRun: opts.dryRun, uninstall: opts.uninstall });
+    const verb = opts.uninstall ? "remove" : "configure";
+    const tag = opts.dryRun ? `[dry-run] would ${verb}` : sidecarRes.action;
+    console.log(`  ok  antigravity-sidecar: ${tag} (${sidecarRes.files.join(", ")})`);
   }
 
   if (opts.skill) {

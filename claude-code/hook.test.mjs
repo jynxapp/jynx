@@ -1209,18 +1209,27 @@ test("evaluateSmartStatusUpdate throttles rapid bursts while letting phase miles
   const r3 = evaluateSmartStatusUpdate(r2.nextState, { doing: "Inspecting auth flow", phase: "explicit", priority: "high" }, t0 + 14_000);
   assert.equal(r3.send, false);
 
-  // Rapid burst of edits: first edit after phase transition (>=6s) sends, second edit 2s later is coalesced
-  const r4 = evaluateSmartStatusUpdate(r2.nextState, { doing: "Editing Auth.swift", phase: "edit", priority: "medium" }, t0 + 11_000);
+  // Generic tool activity does NOT clobber an explicit harness focus within 60s
+  const rClobber = evaluateSmartStatusUpdate(r2.nextState, { doing: "Editing Auth.swift", phase: "edit", priority: "medium" }, t0 + 11_000);
+  assert.equal(rClobber.send, false);
+
+  // A new explicit harness focus update mirrors immediately (even 1s later)
+  const rExplicitNext = evaluateSmartStatusUpdate(r2.nextState, { doing: "Fixing token refresh", phase: "explicit", priority: "high" }, t0 + 5_000);
+  assert.equal(rExplicitNext.send, true);
+  assert.equal(rExplicitNext.payload.doing, "Fixing token refresh");
+
+  // Rapid burst of edits after explicit window expires (>=60s): first edit sends, second edit 2s later is coalesced
+  const r4 = evaluateSmartStatusUpdate(rExplicitNext.nextState, { doing: "Editing Auth.swift", phase: "edit", priority: "medium" }, t0 + 66_000);
   assert.equal(r4.send, true);
-  const r5 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Editing Login.swift", phase: "edit", priority: "medium" }, t0 + 13_000);
+  const r5 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Editing Login.swift", phase: "edit", priority: "medium" }, t0 + 68_000);
   assert.equal(r5.send, false);
 
   // Moving from edit -> running tests (high priority phase transition) sends after >=3s
-  const r6 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Running tests", phase: "test", priority: "high" }, t0 + 15_000);
+  const r6 = evaluateSmartStatusUpdate(r4.nextState, { doing: "Running tests", phase: "test", priority: "high" }, t0 + 70_000);
   assert.equal(r6.send, true);
 
   // Quick read 5s after Running tests does NOT clobber Running tests
-  const r7 = evaluateSmartStatusUpdate(r6.nextState, { doing: "Exploring the codebase", phase: "explore", priority: "low" }, t0 + 20_000);
+  const r7 = evaluateSmartStatusUpdate(r6.nextState, { doing: "Exploring the codebase", phase: "explore", priority: "low" }, t0 + 75_000);
   assert.equal(r7.send, false);
 });
 
@@ -1360,7 +1369,7 @@ test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPr
 });
 
 test("HOOK_VERSION is exported as a valid semver string", () => {
-  assert.equal(HOOK_VERSION, "0.6.1");
+  assert.equal(HOOK_VERSION, "0.8.0");
   assert.match(HOOK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
@@ -1516,9 +1525,11 @@ test("buildWorkspaceWriteAskPayload and parseWorkspaceWriteDecision cover all 4 
     decision: "deny",
     customReason: "do not always allow",
   });
-  // Sensitive files never allow conversation/global persistence
+  // Sensitive files never allow conversation/global persistence, and option 2 ("second") means deny
   assert.deepEqual(parseWorkspaceWriteDecision("Always allow", { sensitive: true }), { decision: "allow_once" });
   assert.deepEqual(parseWorkspaceWriteDecision("Always in this chat", { sensitive: true }), { decision: "allow_once" });
+  assert.deepEqual(parseWorkspaceWriteDecision("second", { sensitive: true }), { decision: "deny", customReason: "" });
+  assert.deepEqual(parseWorkspaceWriteDecision("option 2 please", { sensitive: true }), { decision: "deny", customReason: "option 2 please" });
   assert.equal(workspaceWriteRuleFor("/Users/nick/Apps/jynx/.env"), null);
   assert.equal(parseWorkspaceWriteDecision("maybe later"), null);
 });
@@ -1713,6 +1724,68 @@ test("evaluateWatchdog resolves lazy session getter only on alert and PreToolUse
     assert.equal(res.status, 0);
     assert.equal(res.stdout, "");
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("UserPromptSubmit and Stop overlap git checkpointing and status/presence calls cleanly", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-async-turn-"));
+  const repoDir = join(tmp, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync("git", ["init"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "test@getjynx.app"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+  writeFileSync(join(repoDir, "app.txt"), "v1\n");
+  execFileSync("git", ["add", "app.txt"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir });
+  writeFileSync(join(repoDir, "app.txt"), "v2\n");
+
+  const calls = [];
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    const tool = body?.params?.name;
+    calls.push({ tool, args: body?.params?.arguments || {} });
+    const structuredContent =
+      tool === "presence" ? { phone_live: true, phone_connected: true, stopped: false } : { ok: true };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { structuredContent } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "ag_async_key" }));
+  const hookPath = join(import.meta.dirname, "hook.mjs");
+
+  try {
+    const rPrompt = await runHook(
+      hookPath,
+      "UserPromptSubmit",
+      { session_id: "sess-async-1", cwd: repoDir, prompt: "Implement async turn hook" },
+      cfgPath,
+      { JYNX_IGNORE_IDLE: "1" },
+    );
+    assert.equal(rPrompt.status, 0);
+    assert.ok(calls.some((c) => c.tool === "status" && c.args.resumed === true));
+    const ckptIndex = JSON.parse(readFileSync(join(tmp, "checkpoints", "index.json"), "utf8"));
+    assert.equal(ckptIndex.length, 1);
+    const ckpt = JSON.parse(readFileSync(join(tmp, "checkpoints", `${ckptIndex[0].key}.json`), "utf8"));
+    assert.ok(ckpt?.headSha);
+    assert.ok(ckpt?.stashSha);
+
+    const rStop = await runHook(
+      hookPath,
+      "Stop",
+      { session_id: "sess-async-1", cwd: repoDir, last_assistant_message: "Finished async turn hook." },
+      cfgPath,
+      { JYNX_IGNORE_IDLE: "1" },
+    );
+    assert.equal(rStop.status, 0);
+    assert.ok(calls.some((c) => c.tool === "status" && c.args.doing === ""));
+    assert.ok(calls.some((c) => c.tool === "tell"));
+  } finally {
+    srv.close();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

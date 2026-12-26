@@ -14,9 +14,9 @@
 // with no output, which leaves the decision to the usual dialog.
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createCipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, platform } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -24,7 +24,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 /** Semantic version of the Jynx hook script, read by local capability reporters. */
-export const HOOK_VERSION = "0.6.1";
+export const HOOK_VERSION = "0.8.0";
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -105,22 +105,60 @@ export function compactionNotice(project, trigger) {
   return `Heads up, Claude Code is ${mode} context on ${project}.`;
 }
 
-const USAGE_LIMIT_PATTERN =
-  /\b(usage limit|5[- ]hour limit|rate limit(?:ed)?|too many requests|http\s*429|status\s*429|quota exceeded|credit balance|spending limit|monthly limit|budget exceeded|hit your limit|limit reached|overloaded_error|insufficient_quota)\b/i;
+const RATE_LIMIT_PATTERN =
+  /\b(usage limit|usage_limit_reached|5[- ]hour (?:limit|cap)|weekly (?:limit|cap)|rate limit(?:ed)?|rate_limit_error|too many requests|http\s*429|status\s*429|error\s*429|quota exceeded|resource_exhausted|credit balance|spending limit|monthly limit|budget exceeded|hit your limit|limit reached|insufficient_quota)\b/i;
+
+const OVERLOADED_PATTERN =
+  /\b(overloaded_error|temporarily overloaded|provider is overloaded|http\s*529|status\s*529|error\s*529|http\s*503|status\s*503|service unavailable)\b/i;
+
+const AUTH_ERROR_PATTERN =
+  /\b(http\s*401|status\s*401|error\s*401|authentication_error|invalid_api_key|invalid api key|expired api key|oauth token expired|api key (?:is )?(?:invalid|revoked|expired))\b/i;
+
+const USAGE_LIMIT_PATTERN = new RegExp(
+  `${RATE_LIMIT_PATTERN.source}|${OVERLOADED_PATTERN.source}|${AUTH_ERROR_PATTERN.source}`,
+  "i",
+);
 
 /**
- * Detects API rate limits, 5-hour usage caps, or quota/budget exhaustion in an
- * assistant or notification message so Jynx alerts the user urgently in AirPods.
+ * Classifies a tool or API failure message into structured failover categories:
+ * `rate_limit` (429 / 5-hour or weekly cap / RESOURCE_EXHAUSTED / usage_limit_reached),
+ * `overloaded` (529 / 503), `auth_error` (401), or `other`.
+ */
+export function classifyFailure(message) {
+  const raw = String(message ?? "").trim();
+  if (!raw) return { category: "other", retryable: false, matched: false };
+  if (OVERLOADED_PATTERN.test(raw)) {
+    return { category: "overloaded", retryable: true, matched: true };
+  }
+  if (RATE_LIMIT_PATTERN.test(raw)) {
+    return { category: "rate_limit", retryable: true, matched: true };
+  }
+  if (AUTH_ERROR_PATTERN.test(raw)) {
+    return { category: "auth_error", retryable: false, matched: true };
+  }
+  return { category: "other", retryable: false, matched: false };
+}
+
+/**
+ * Detects API rate limits, 5-hour usage caps, quota exhaustion, provider overload,
+ * or authentication errors so Jynx alerts the user urgently in AirPods.
  */
 export function detectUsageAlert(message, project = "your project") {
   const raw = String(message ?? "").trim();
   if (!raw || !USAGE_LIMIT_PATTERN.test(raw)) return null;
-  const isOverloaded = /\boverloaded_error\b/i.test(raw);
-  const spoken = isOverloaded
-    ? `Heads up, the AI provider is overloaded on ${project}. You may want to retry or switch models.`
-    : `Heads up, Claude Code hit a usage or rate limit on ${project}. Check your plan or switch models.`;
+  const { category } = classifyFailure(raw);
+  if (category === "other") return null;
+  let spoken;
+  if (category === "overloaded") {
+    spoken = `Heads up, the AI provider is overloaded on ${project}. You may want to retry or switch models.`;
+  } else if (category === "auth_error") {
+    spoken = `Heads up, your coding agent hit an authentication error on ${project}. Check your API key or login.`;
+  } else {
+    spoken = `Heads up, Claude Code hit a usage or rate limit on ${project}. Check your plan or switch models.`;
+  }
   return {
     kind: "usage_limit",
+    category,
     level: "urgent",
     spoken: spoken.slice(0, 600),
     text: raw.slice(0, 3900),
@@ -698,11 +736,62 @@ export function idleSeconds() {
   }
 }
 
-/** The keyboard was touched in the last twenty seconds. */
-function atKeyboard() {
+/** Max age for cached desktop Auto-Away presence in ~/.jynx/presence-cache.json. */
+const DESK_PRESENCE_TTL_MS = 30_000;
+
+/**
+ * Reads fresh desktop Auto-Away state from ~/.jynx/presence-cache.json if updated within 30s.
+ * Returns `{ desk_state, idle_seconds, desk_updated_at }` or null when missing/stale.
+ */
+export function readDeskPresenceCache(now = Date.now()) {
+  try {
+    const p = presenceCachePath();
+    if (!existsSync(p) || lstatSync(p).isSymbolicLink()) return null;
+    const parsed = JSON.parse(readFileSync(p, "utf8"));
+    if (!parsed || typeof parsed !== "object") return null;
+    const deskState = typeof parsed.desk_state === "string" ? parsed.desk_state.trim().toLowerCase() : "";
+    if (!deskState) return null;
+    const rawUpdated = Number(parsed.desk_updated_at ?? 0);
+    if (!Number.isFinite(rawUpdated) || rawUpdated <= 0) return null;
+    const updatedMs = rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated;
+    if (now - updatedMs >= DESK_PRESENCE_TTL_MS || updatedMs - now > 10_000) return null;
+    return {
+      desk_state: deskState,
+      idle_seconds: typeof parsed.idle_seconds === "number" && Number.isFinite(parsed.idle_seconds) ? parsed.idle_seconds : null,
+      desk_updated_at: updatedMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The keyboard was touched recently. Checks ~/.jynx/presence-cache.json (`desk_state` /
+ * `desk_updated_at` if fresh <30s) before falling back to macOS `ioreg`.
+ */
+export function atKeyboard(now = Date.now(), idleSecondsImpl = idleSeconds) {
   if (process.env.JYNX_IGNORE_IDLE === "1") return false;
-  const idle = idleSeconds();
+  const cachedDesk = readDeskPresenceCache(now);
+  if (cachedDesk) {
+    if (cachedDesk.desk_state === "at_desk") return true;
+    if (cachedDesk.desk_state === "away" || cachedDesk.desk_state === "locked") return false;
+  }
+  const idle = idleSecondsImpl();
   return idle !== null && idle < 20;
+}
+
+/** Async non-blocking variant of `atKeyboard()` for concurrent Stop/hook execution. */
+async function atKeyboardAsync() {
+  if (process.env.JYNX_IGNORE_IDLE === "1") return false;
+  if (process.platform !== "darwin") return false;
+  try {
+    const { stdout } = await execFileAsync("ioreg", ["-c", "IOHIDSystem"], { encoding: "utf8", timeout: 1500 });
+    const match = stdout.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+    const idle = match ? Number(match[1]) / 1e9 : null;
+    return idle !== null && idle < 20;
+  } catch {
+    return false;
+  }
 }
 
 /** What a session shows as its status: the opening words of what it was asked. */
@@ -795,55 +884,237 @@ export function encryptBoundedForPhone(
   return encryptForPhone("", recipientPublicKeyBase64);
 }
 
-function loadAntigravityHarnessConfig(home = homedir()) {
-  const mcpPath = join(home, ".gemini", "config", "mcp_config.json");
+/**
+ * Decrypts a `JYNX_E2EE_V1:<base64-json>` envelope locally using the recipient's X25519 private key
+ * (raw 32-byte base64, PKCS8 PEM, or KeyObject). Returns plaintext on success, or null on failure.
+ */
+export function decryptFromPhone(sealed, recipientPrivateKey) {
+  const raw = String(sealed ?? "");
+  if (!raw.startsWith("JYNX_E2EE_V1:")) return raw;
+  if (!recipientPrivateKey) return null;
   try {
-    if (existsSync(mcpPath) && !lstatSync(mcpPath).isSymbolicLink()) {
-      const doc = JSON.parse(readFileSync(mcpPath, "utf8"));
-      const srv = doc?.mcpServers?.jynx;
-      const url = srv?.serverUrl || srv?.url;
-      const auth = srv?.headers?.Authorization || srv?.headers?.authorization || "";
-      const m = /^bearer\s+(.+)$/i.exec(String(auth).trim());
-      if (url && m) return { url: String(url).trim(), key: m[1].trim() };
-    }
-  } catch {
-    // Non-fatal: check harness-keys.json next.
-  }
-  const hkPath = join(home, ".jynx", "harness-keys.json");
-  try {
-    if (existsSync(hkPath) && !lstatSync(hkPath).isSymbolicLink()) {
-      const parsed = JSON.parse(readFileSync(hkPath, "utf8"));
-      const entry = parsed?.harnesses?.antigravity || parsed?.keys?.antigravity || parsed?.antigravity;
-      if (entry?.url && entry?.key) {
-        return { url: String(entry.url).trim(), key: String(entry.key).trim() };
+    let privateKeyObj = recipientPrivateKey;
+    if (typeof recipientPrivateKey === "string") {
+      const trimmed = recipientPrivateKey.trim();
+      if (!trimmed) return null;
+      if (trimmed.includes("BEGIN PRIVATE KEY")) {
+        privateKeyObj = createPrivateKey(trimmed);
+      } else {
+        const privRaw = Buffer.from(trimmed, "base64");
+        if (privRaw.length !== 32) return null;
+        // Standard PKCS8 DER prefix for a raw 32-byte X25519 private key (16 bytes).
+        const pkcs8Prefix = Buffer.from("302e020100300506032b656e04220420", "hex");
+        privateKeyObj = createPrivateKey({ key: Buffer.concat([pkcs8Prefix, privRaw]), format: "der", type: "pkcs8" });
       }
     }
+    const env = JSON.parse(Buffer.from(raw.slice("JYNX_E2EE_V1:".length), "base64").toString("utf8"));
+    if (!env || typeof env.epk !== "string" || typeof env.nonce !== "string" || typeof env.ct !== "string") return null;
+    const epkRaw = Buffer.from(env.epk, "base64");
+    const nonce = Buffer.from(env.nonce, "base64");
+    const ctAndTag = Buffer.from(env.ct, "base64");
+    if (epkRaw.length !== 32 || nonce.length !== 12 || ctAndTag.length < 16) return null;
+    const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
+    const ephPub = createPublicKey({ key: Buffer.concat([spkiPrefix, epkRaw]), format: "der", type: "spki" });
+    const shared = diffieHellman({ privateKey: privateKeyObj, publicKey: ephPub });
+    const symKey = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from("jynx-e2ee-v1", "utf8"), 32));
+    const decipher = createDecipheriv("aes-256-gcm", symKey, nonce);
+    decipher.setAuthTag(ctAndTag.subarray(ctAndTag.length - 16));
+    return Buffer.concat([decipher.update(ctAndTag.subarray(0, ctAndTag.length - 16)), decipher.final()]).toString("utf8");
   } catch {
-    // Non-fatal: fall back to ~/.jynx/config.json.
+    return null;
+  }
+}
+
+function readJsonSafeNoSymlink(filePath) {
+  try {
+    if (!existsSync(filePath) || lstatSync(filePath).isSymbolicLink()) return null;
+    const raw = readFileSync(filePath, "utf8").trim();
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadPrincipalKeyFile(principal, home = homedir()) {
+  if (!principal) return null;
+  const safe = String(principal).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  const keyPath = join(home, ".jynx", "keys", `${safe}.json`);
+  const parsed = readJsonSafeNoSymlink(keyPath);
+  if (parsed?.url && parsed?.key) {
+    return { url: String(parsed.url).trim(), key: String(parsed.key).trim() };
   }
   return null;
 }
 
-function config(harness = "") {
-  if (!process.env.JYNX_CONFIG && harness === "antigravity") {
-    const ag = loadAntigravityHarnessConfig();
-    if (ag) {
-      let e2eePublicKey = null;
-      try {
-        const base = JSON.parse(readFileSync(join(homedir(), ".jynx", "config.json"), "utf8"));
-        if (typeof base?.e2eePublicKey === "string" && base.e2eePublicKey.trim()) {
-          e2eePublicKey = base.e2eePublicKey.trim();
-        }
-      } catch {
-        // No shared config or E2EE key.
-      }
-      return { url: ag.url, key: ag.key, e2eePublicKey };
+function vsCodeUserDirForHook(home = homedir(), plat = platform()) {
+  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
+  if (plat === "win32") return join(process.env.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
+  return join(home, ".config", "Code", "User");
+}
+
+function extractBearerHeader(headers) {
+  if (!headers || typeof headers !== "object") return "";
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === "authorization" && typeof v === "string") {
+      const m = /^bearer\s+(.+)$/i.exec(v.trim());
+      if (m) return m[1].trim();
     }
   }
-  const path = process.env.JYNX_CONFIG ?? join(homedir(), ".jynx", "config.json");
-  const { url, key, e2eePublicKey } = JSON.parse(readFileSync(path, "utf8"));
-  if (!url || !key) throw new Error("config needs url and key");
-  return { url, key, e2eePublicKey: typeof e2eePublicKey === "string" && e2eePublicKey.trim() ? e2eePublicKey.trim() : null };
+  return "";
+}
+
+function readNativeHarnessConfigForHook(harness, home = homedir(), plat = platform()) {
+  const h = String(harness || "").trim().toLowerCase();
+  if (!h) return null;
+  if (h === "codex") {
+    const tomlPath = join(home, ".codex", "config.toml");
+    try {
+      if (!existsSync(tomlPath) || lstatSync(tomlPath).isSymbolicLink()) return null;
+      const raw = readFileSync(tomlPath, "utf8");
+      const blockMatch = raw.match(/\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/);
+      if (!blockMatch) return null;
+      const block = blockMatch[0];
+      const urlMatch = block.match(/^\s*url\s*=\s*"([^"]+)"/m);
+      const bearerMatch = block.match(/Authorization\s*=\s*"Bearer\s+([^"]+)"/i);
+      const url = urlMatch ? urlMatch[1].trim() : "";
+      const key = bearerMatch ? bearerMatch[1].trim() : "";
+      return url && key ? { url, key } : null;
+    } catch {
+      return null;
+    }
+  }
+  const descriptors = {
+    claude: { path: join(home, ".claude.json"), section: "mcpServers", urlKeys: ["url"] },
+    "grok-build": { path: join(home, ".cursor", "mcp.json"), section: "mcpServers", urlKeys: ["url"] },
+    windsurf: { path: join(home, ".codeium", "windsurf", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
+    vscode: { path: join(vsCodeUserDirForHook(home, plat), "mcp.json"), section: "servers", urlKeys: ["url"] },
+    cline: {
+      path: join(vsCodeUserDirForHook(home, plat), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
+      section: "mcpServers",
+      urlKeys: ["url"],
+    },
+    roo: {
+      path: join(vsCodeUserDirForHook(home, plat), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
+      section: "mcpServers",
+      urlKeys: ["url"],
+    },
+    gemini: { path: join(home, ".gemini", "settings.json"), section: "mcpServers", urlKeys: ["httpUrl", "url"] },
+    antigravity: { path: join(home, ".gemini", "config", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
+    opencode: { path: join(home, ".config", "opencode", "opencode.json"), section: "mcp", urlKeys: ["url"] },
+  };
+  const spec = descriptors[h];
+  if (!spec) return null;
+  const doc = readJsonSafeNoSymlink(spec.path);
+  const entry = doc?.[spec.section]?.jynx;
+  if (!entry || typeof entry !== "object") return null;
+  const url = spec.urlKeys.map((k) => entry[k]).find((v) => typeof v === "string" && v.trim())?.trim() || "";
+  const key = extractBearerHeader(entry.headers);
+  return url && key ? { url, key } : null;
+}
+
+function readHarnessKeyEntry(harness, jynxDir) {
+  const h = String(harness || "").trim().toLowerCase();
+  if (!h) return null;
+  const hkPath = join(jynxDir, "harness-keys.json");
+  const parsed = readJsonSafeNoSymlink(hkPath);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rawMap =
+    parsed.harnesses && typeof parsed.harnesses === "object" && !Array.isArray(parsed.harnesses)
+      ? parsed.harnesses
+      : parsed.keys && typeof parsed.keys === "object" && !Array.isArray(parsed.keys)
+        ? parsed.keys
+        : parsed;
+  const entry = rawMap[h];
+  if (entry && typeof entry === "object" && typeof entry.url === "string" && typeof entry.key === "string") {
+    const url = entry.url.trim();
+    const key = entry.key.trim();
+    if (url && key) return { url, key };
+  }
+  return null;
+}
+
+function normalizedOriginForHook(rawUrl) {
+  try {
+    const u = new URL(String(rawUrl || "").trim());
+    const host = u.hostname.toLowerCase().replace(/^api\./, "");
+    const port = u.port ? `:${u.port}` : "";
+    return `${u.protocol}//${host}${port}`;
+  } catch {
+    return null;
+  }
+}
+
+function readOptionalPrivateKey(baseCfg, jynxDir) {
+  if (typeof baseCfg?.e2eePrivateKey === "string" && baseCfg.e2eePrivateKey.trim()) {
+    return baseCfg.e2eePrivateKey.trim();
+  }
+  const keyFile = join(jynxDir, "e2ee-private-key");
+  try {
+    if (existsSync(keyFile) && !lstatSync(keyFile).isSymbolicLink()) {
+      const val = readFileSync(keyFile, "utf8").trim();
+      if (val) return val;
+    }
+  } catch {
+    // Non-fatal.
+  }
+  return null;
+}
+
+/**
+ * Resolves the Jynx connection for any harness, mirroring `session-history-sync.mjs:resolveHarnessConnection`:
+ * checks per-harness isolated key files (`~/.jynx/keys/<harness>.json`), native harness MCP configs,
+ * and legacy `~/.jynx/harness-keys.json` (when `JYNX_CONFIG` is not overridden), falling back to
+ * `~/.jynx/config.json`, while preserving E2EE key origin matching.
+ */
+export function resolveHookConfig(
+  harness = "",
+  { home = homedir(), plat = platform(), configPath = process.env.JYNX_CONFIG || "" } = {},
+) {
+  const jynxDir = configPath ? dirname(configPath) : join(home, ".jynx");
+  const basePath = configPath || join(home, ".jynx", "config.json");
+  const baseCfg = readJsonSafeNoSymlink(basePath);
+  const safeHarness = String(harness || "").trim().toLowerCase();
+
+  let resolved = null;
+  if (safeHarness) {
+    if (!configPath) {
+      const principalCfg = loadPrincipalKeyFile(safeHarness, home);
+      if (principalCfg) resolved = principalCfg;
+      if (!resolved) {
+        const nativeCfg = readNativeHarnessConfigForHook(safeHarness, home, plat);
+        if (nativeCfg) resolved = nativeCfg;
+      }
+    }
+    if (!resolved) {
+      const hk = readHarnessKeyEntry(safeHarness, jynxDir);
+      if (hk) resolved = hk;
+    }
+  }
+  if (!resolved) {
+    const raw = JSON.parse(readFileSync(basePath, "utf8"));
+    if (!raw?.url || !raw?.key) throw new Error("config needs url and key");
+    resolved = { url: String(raw.url).trim(), key: String(raw.key).trim() };
+  }
+
+  let e2eePublicKey = null;
+  if (typeof baseCfg?.e2eePublicKey === "string" && baseCfg.e2eePublicKey.trim()) {
+    const baseNorm = normalizedOriginForHook(baseCfg.url);
+    const resNorm = normalizedOriginForHook(resolved.url);
+    if (!baseNorm || !resNorm || baseNorm === resNorm) {
+      e2eePublicKey = baseCfg.e2eePublicKey.trim();
+    }
+  }
+  const e2eePrivateKey = readOptionalPrivateKey(baseCfg, jynxDir);
+  return {
+    url: resolved.url,
+    key: resolved.key,
+    e2eePublicKey,
+    ...(e2eePrivateKey ? { e2eePrivateKey } : {}),
+  };
+}
+
+export function config(harness = "") {
+  return resolveHookConfig(harness);
 }
 
 function stateDir() {
@@ -894,9 +1165,23 @@ async function call(name, args, timeoutMs = 35_000, sessionId = "", cfgOverride 
   if (!body.result || body.result.isError) throw new Error(`jynx ${name} failed`);
   const result = body.result.structuredContent ?? {};
   // The server hands over what you said with whichever call comes next. When
-  // that isn't the listener, keep it for the listener, or it would be lost.
+  // that isn't the listener, keep it for the listener (or mid-flight steering if priority === "steer"), or it would be lost.
   if (name !== "listen" && Array.isArray(result.user_said) && result.user_said.length && (sessionId || args?.session)) {
-    keepSaid(stateKey(sessionId, String(args?.session ?? "")), result.user_said.map((note) => String(note.text)));
+    keepSaid(
+      stateKey(sessionId, String(args?.session ?? "")),
+      result.user_said.map((note) => {
+        if (note && typeof note === "object" && note.priority === "steer") {
+          return {
+            ...(note.id ? { id: String(note.id) } : {}),
+            text: String(note.text ?? ""),
+            priority: "steer",
+            ...(note.session_id ? { session_id: String(note.session_id) } : {}),
+            ...(note.handoff_id ? { handoff_id: String(note.handoff_id) } : {}),
+          };
+        }
+        return String(note?.text ?? note ?? "");
+      }),
+    );
   }
   return result;
 }
@@ -905,13 +1190,58 @@ function saidPath(key) {
   return join(stateDir(), `said-${key}.json`);
 }
 
-function keepSaid(key, texts) {
+function readSaidEntriesRaw(key) {
   try {
+    const kept = JSON.parse(readFileSync(saidPath(key), "utf8"));
+    return Array.isArray(kept) ? kept : [];
+  } catch {
+    return [];
+  }
+}
+
+function keepSaid(key, items) {
+  try {
+    const existing = readSaidEntriesRaw(key);
     mkdirSync(stateDir(), { recursive: true });
-    writeFileSync(saidPath(key), JSON.stringify([...takeSaid(key), ...texts]), { mode: 0o600 });
+    writeFileSync(saidPath(key), JSON.stringify([...existing, ...items]), { mode: 0o600 });
   } catch {
     // Nowhere to keep it: nothing more to do.
   }
+}
+
+/** True when local `said-<hash>.json` holds any mid-flight steering (`priority: "steer"`) notes. */
+function hasLocalSteerSaid(key) {
+  return readSaidEntriesRaw(key).some((entry) => entry && typeof entry === "object" && entry.priority === "steer" && String(entry.text || "").trim());
+}
+
+/**
+ * Pops ONLY `priority: "steer"` items from local `said-<hash>.json`, leaving all
+ * `priority: "queue"` (and legacy string) items untouched until Stop -> Listen.
+ */
+function takeSteerSaid(key) {
+  const all = readSaidEntriesRaw(key);
+  if (all.length === 0) return [];
+  const steers = [];
+  const remaining = [];
+  for (const entry of all) {
+    if (entry && typeof entry === "object" && entry.priority === "steer" && String(entry.text || "").trim()) {
+      steers.push(entry);
+    } else {
+      remaining.push(entry);
+    }
+  }
+  if (steers.length > 0) {
+    try {
+      if (remaining.length > 0) {
+        writeFileSync(saidPath(key), JSON.stringify(remaining), { mode: 0o600 });
+      } else {
+        rmSync(saidPath(key), { force: true });
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+  return steers;
 }
 
 /** What was said to this session and kept, taking it. */
@@ -919,7 +1249,11 @@ function takeSaid(key) {
   try {
     const kept = JSON.parse(readFileSync(saidPath(key), "utf8"));
     rmSync(saidPath(key), { force: true });
-    return Array.isArray(kept) ? kept.map(String) : [];
+    return Array.isArray(kept)
+      ? kept
+          .map((entry) => (entry && typeof entry === "object" ? String(entry.text ?? "") : String(entry ?? "")))
+          .filter(Boolean)
+      : [];
   } catch {
     return [];
   }
@@ -969,34 +1303,45 @@ export function readPresenceCache(expectedUrl, now = Date.now()) {
   }
 }
 
-/** Persists the latest phone presence locally so short-lived hooks can skip redundant HTTP calls. */
+/** Persists the latest phone presence locally while preserving cached desktop Auto-Away fields. */
 export function writePresenceCache(url, phoneLive, phoneConnected = phoneLive, source = "hook", now = Date.now()) {
   if (!url) return;
   try {
+    const cacheFile = presenceCachePath();
+    let existing = null;
+    try {
+      if (existsSync(cacheFile) && !lstatSync(cacheFile).isSymbolicLink()) {
+        const parsed = JSON.parse(readFileSync(cacheFile, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+      }
+    } catch {
+      existing = null;
+    }
     mkdirSync(stateDir(), { recursive: true });
-    writeFileSync(
-      presenceCachePath(),
-      JSON.stringify({
-        url: String(url),
-        phone_live: phoneLive === true,
-        phone_connected: phoneConnected === true,
-        at: now,
-        source,
-      }),
-      { mode: 0o600 },
-    );
+    const next = {
+      ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
+      ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
+      ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
+      url: String(url),
+      phone_live: phoneLive === true,
+      phone_connected: phoneConnected === true,
+      at: now,
+      source,
+    };
+    writeFileSync(cacheFile, JSON.stringify(next), { mode: 0o600 });
   } catch {
     // Non-fatal.
   }
 }
 
 /** Builds the hibernatable `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
-export function buildAgentSocketUrl(mcpUrl, { session = "", allSessions = false, clientId = "" } = {}) {
+export function buildAgentSocketUrl(mcpUrl, { session = "", sessionId = "", allSessions = false, clientId = "" } = {}) {
   const url = new URL(mcpUrl);
   url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
   url.pathname = "/v1/agent/socket";
   url.search = "";
   if (session) url.searchParams.set("session", session);
+  if (sessionId) url.searchParams.set("session_id", sessionId);
   if (allSessions) url.searchParams.set("all_sessions", "1");
   if (clientId) url.searchParams.set("client", clientId);
   return url.toString();
@@ -1191,7 +1536,7 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
   });
 }
 
-function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes, onSessionClosed }) {
+function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineMs, onNotes, onSessionClosed }) {
   if (typeof globalThis.WebSocket !== "function") {
     return Promise.resolve({ supported: false, sawHello: false, code: 0 });
   }
@@ -1199,7 +1544,7 @@ function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes, onSe
   if (remaining <= 0) return Promise.resolve({ supported: true, sawHello: true, code: 1000 });
   let wsUrl;
   try {
-    wsUrl = buildAgentSocketUrl(cfg.url, { session, allSessions: false, clientId });
+    wsUrl = buildAgentSocketUrl(cfg.url, { session, sessionId, allSessions: false, clientId });
   } catch {
     return Promise.resolve({ supported: false, sawHello: false, code: 0 });
   }
@@ -1344,6 +1689,30 @@ function listenOverWebSocket(cfg, { session, clientId, deadlineMs, onNotes, onSe
   });
 }
 
+const PHONE_DRIVEN_SESSION_TTL_MS = 10 * 60_000;
+const PHONE_DRIVEN_GLOBAL_TTL_MS = 2 * 60_000;
+
+/** Returns true if this session (or a brand-new turn) was recently dispatched from the Jynx app. */
+export function isRecentlyPhoneDriven(sessionId = "", now = Date.now()) {
+  try {
+    const file = join(stateDir(), "phone-driven.json");
+    if (!existsSync(file)) return false;
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object") return false;
+    if (sessionId && parsed.sessions && typeof parsed.sessions[sessionId] === "number") {
+      const age = now - parsed.sessions[sessionId];
+      if (age >= 0 && age <= PHONE_DRIVEN_SESSION_TTL_MS) return true;
+    }
+    if (typeof parsed.last_dispatch_at === "number") {
+      const globalAge = now - parsed.last_dispatch_at;
+      if (globalAge >= 0 && globalAge <= PHONE_DRIVEN_GLOBAL_TTL_MS) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function isLive(cfgOverride = null) {
   const cfg = cfgOverride ?? config();
   const cached = readPresenceCache(cfg.url);
@@ -1351,6 +1720,15 @@ async function isLive(cfgOverride = null) {
   const pres = await call("presence", {}, 4_000, "", cfg);
   writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
   return pres.phone_live === true;
+}
+
+async function isConnected(cfgOverride = null) {
+  const cfg = cfgOverride ?? config();
+  const cached = readPresenceCache(cfg.url);
+  if (cached) return cached.phone_live === true || cached.phone_connected === true;
+  const pres = await call("presence", {}, 4_000, "", cfg);
+  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
+  return pres.phone_live === true || pres.phone_connected === true;
 }
 
 function writeOut(fd, text) {
@@ -1425,7 +1803,7 @@ function namePath(sessionId) {
  * name. When the name has changed since this session last spoke, the status
  * left under the old name is cleared, so it doesn't sit there as "working".
  */
-async function forgetOldName(event, session) {
+async function forgetOldName(event, session, harnessOrCfg = event?.harness) {
   const sessionId = String(event.session_id ?? "");
   if (!sessionId) return "";
   let before = null;
@@ -1437,7 +1815,18 @@ async function forgetOldName(event, session) {
   if (before === session) return "";
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(namePath(sessionId), session, { mode: 0o600 });
-  if (before) await call("status", { doing: "", session: before }, 4_000, sessionId).catch(() => {});
+  if (before) {
+    let cfg = harnessOrCfg && typeof harnessOrCfg === "object" ? harnessOrCfg : null;
+    if (!cfg) {
+      const h = typeof harnessOrCfg === "string" ? harnessOrCfg : event?.harness;
+      try {
+        cfg = config(h);
+      } catch {
+        cfg = null;
+      }
+    }
+    if (cfg) await call("status", { doing: "", session: before }, 4_000, sessionId, cfg).catch(() => {});
+  }
   return before || "";
 }
 
@@ -1622,6 +2011,9 @@ export function evaluateSmartStatusUpdate(prevState, candidate, now = Date.now()
     if (elapsed < 90_000) return { send: false, nextState: prev };
   } else if (candidate.phase === "explicit") {
     // Explicit harness status updates (update_focus, update_steps, TodoWrite, TaskUpdate) always mirror immediately.
+  } else if (prev.phase === "explicit" && elapsed < 60_000) {
+    // Keep the harness's explicit focus/step label visible instead of overwriting it with generic tool noise.
+    return { send: false, nextState: prev };
   } else if (candidate.priority === "high") {
     const minInterval = phaseChanged || stepChanged ? 3_000 : 6_000;
     if (elapsed < minInterval) return { send: false, nextState: prev };
@@ -1707,9 +2099,9 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   ) {
     harness = "grok-build";
   } else if (
-    ["BeforeTool", "BeforeAgent", "AfterAgent"].includes(rawEventName) ||
+    ["BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"].includes(rawEventName) ||
     source.prompt_response !== undefined ||
-    ["BeforeTool", "BeforeAgent", "AfterAgent"].includes(source.hook_event_name)
+    ["BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"].includes(source.hook_event_name)
   ) {
     harness = "gemini";
   }
@@ -1738,6 +2130,10 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     rawEventName === "beforeReadFile"
   ) {
     eventName = "PreToolUse";
+  } else if (rawEventName === "AfterTool" || rawEventName === "PostToolUse") {
+    eventName = "PostToolUse";
+  } else if (rawEventName === "PostToolUseFailure" || rawEventName === "StopFailure") {
+    eventName = rawEventName;
   } else if (rawEventName === "BeforeAgent" || rawEventName === "beforeSubmitPrompt") {
     eventName = "UserPromptSubmit";
   } else if (rawEventName === "AfterAgent" || rawEventName === "stop") {
@@ -1836,11 +2232,242 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   };
 }
 
+/** True when a mid-flight steering note asks to stop, abort, or immediately redirect the current tool call. */
+export function isStopOrRedirectSteer(text) {
+  const clean = String(text ?? "").trim();
+  if (!clean) return false;
+  return (
+    /^(?:stop|abort|cancel|halt|wait|hold on|don'?t do that|do not do that|never mind|scratch that|switch to|instead\b|\[STOP\])/i.test(clean) ||
+    /\b(?:stop (?:doing that|everything|now|right now|editing|running|that)|abort (?:this|that|now)|cancel (?:this|that|now)|do not (?:run|edit|touch|commit|push)|don'?t (?:run|edit|touch|commit|push))\b/i.test(
+      clean,
+    )
+  );
+}
+
+/**
+ * Formats mid-flight steering output for Claude Code (`PreToolUse` / `PostToolUse`),
+ * Gemini CLI (`BeforeTool` / `AfterTool`), Cursor / Grok Build, or Antigravity.
+ */
+export function formatSteerHookOutput({ harness = "claude", hookEventName = "PostToolUse", texts = [], isStopRedirect = false } = {}) {
+  const joined = (Array.isArray(texts) ? texts : [texts])
+    .map((t) => String(t ?? "").trim())
+    .filter(Boolean)
+    .join(" ");
+  if (!joined) return null;
+  const message = `Mid-flight steering from user via Jynx: ${joined}`;
+  const isPreTool = hookEventName === "PreToolUse" || hookEventName === "BeforeTool";
+
+  if (harness === "gemini") {
+    const geminiEvent = isPreTool ? "BeforeTool" : "AfterTool";
+    if (isPreTool && isStopRedirect) {
+      return {
+        decision: "deny",
+        reason: `${message} Stop the pending tool call and follow this redirect immediately.`,
+        hookSpecificOutput: {
+          hookEventName: geminiEvent,
+          additionalContext: message,
+        },
+        systemMessage: message,
+      };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName: geminiEvent,
+        additionalContext: message,
+      },
+      systemMessage: message,
+    };
+  }
+
+  if (harness === "grok-build") {
+    if (isPreTool && isStopRedirect) {
+      return {
+        permission: "deny",
+        userMessage: message,
+        agentMessage: `${message} Stop the pending tool call and follow this redirect immediately.`,
+      };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName,
+        additionalContext: message,
+      },
+      systemMessage: message,
+    };
+  }
+
+  if (harness === "antigravity") {
+    if (isPreTool && isStopRedirect) {
+      return {
+        decision: "deny",
+        reason: `${message} Stop the pending tool call and follow this redirect immediately.`,
+        systemMessage: message,
+      };
+    }
+    return {
+      hookSpecificOutput: {
+        hookEventName,
+        additionalContext: message,
+      },
+      systemMessage: message,
+    };
+  }
+
+  // Claude Code (default)
+  if (isPreTool && isStopRedirect) {
+    return {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: `${message} Stop the pending tool call and follow this redirect immediately.`,
+      },
+      systemMessage: message,
+    };
+  }
+  return {
+    hookSpecificOutput: {
+      hookEventName: isPreTool ? "PreToolUse" : "PostToolUse",
+      additionalContext: message,
+    },
+    systemMessage: message,
+  };
+}
+
+/** Fetches pending mid-flight steering notes (`priority=steer&peek=1`) via the fast hook REST endpoint. */
+export async function fetchPendingSteerNotes(cfg, { session = "", sessionId = "", fetchImpl = globalThis.fetch } = {}) {
+  if (!cfg?.url || !cfg?.key || typeof fetchImpl !== "function") return [];
+  let origin;
+  try {
+    origin = new URL(cfg.url).origin;
+  } catch {
+    return [];
+  }
+  const params = new URLSearchParams();
+  if (session) params.set("session", String(session));
+  if (sessionId) params.set("session_id", String(sessionId));
+  params.set("priority", "steer");
+  params.set("peek", "1");
+  try {
+    const res = await fetchImpl(`${origin}/v1/agent/notes?${params.toString()}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${cfg.key}` },
+      signal: AbortSignal.timeout(2_500),
+    });
+    if (!res.ok) return [];
+    const body = await res.json();
+    const rawList = Array.isArray(body?.notes)
+      ? body.notes
+      : Array.isArray(body?.user_said)
+        ? body.user_said
+        : Array.isArray(body)
+          ? body
+          : [];
+    // Strictly keep only steering notes; leave priority: "queue" notes untouched until Stop -> Listen.
+    return rawList.filter((n) => n && typeof n === "object" && n.priority !== "queue");
+  } catch {
+    return [];
+  }
+}
+
+/** Acknowledges delivered steering note IDs via `POST /v1/agent/notes/ack`. */
+export async function ackSteerNotes(cfg, ids, { session = "", sessionId = "", fetchImpl = globalThis.fetch } = {}) {
+  const cleanIds = (Array.isArray(ids) ? ids : []).map((x) => String(x || "").trim()).filter(Boolean);
+  if (cleanIds.length === 0 || !cfg?.url || !cfg?.key || typeof fetchImpl !== "function") return false;
+  let origin;
+  try {
+    origin = new URL(cfg.url).origin;
+  } catch {
+    return false;
+  }
+  try {
+    const res = await fetchImpl(`${origin}/v1/agent/notes/ack`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cfg.key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ids: cleanIds,
+        ...(session ? { session: String(session) } : {}),
+        ...(sessionId ? { session_id: String(sessionId) } : {}),
+      }),
+      signal: AbortSignal.timeout(2_500),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fetches/pops pending mid-flight steering notes (remote REST + local `said-<hash>.json`),
+ * decrypts any `JYNX_E2EE_V1:` payloads locally, emits the harness hook output, and immediately acks.
+ * Returns `{ delivered: boolean, isStopRedirect: boolean, ackedIds: string[] }`.
+ */
+async function deliverSteeringNotes(
+  event,
+  { cfg, session, sessionId, hookEventName, pendingSteerCount = 0, fetchImpl = globalThis.fetch } = {},
+) {
+  const key = stateKey(sessionId, session);
+  const localSteers = takeSteerSaid(key);
+  const remoteSteers =
+    pendingSteerCount > 0 || localSteers.length > 0
+      ? await fetchPendingSteerNotes(cfg, { session, sessionId, fetchImpl })
+      : [];
+
+  const seenIds = new Set();
+  const combined = [];
+  for (const item of [...localSteers, ...remoteSteers]) {
+    if (!item || typeof item !== "object") continue;
+    if (item.priority === "queue") continue;
+    const id = item.id ? String(item.id) : "";
+    if (id && seenIds.has(id)) continue;
+    if (id) seenIds.add(id);
+    combined.push(item);
+  }
+  if (combined.length === 0) return { delivered: false, isStopRedirect: false, ackedIds: [] };
+
+  const texts = [];
+  const seenTexts = new Set();
+  const ackIds = [];
+  for (const note of combined) {
+    const rawText = String(note.text ?? "").trim();
+    if (!rawText) continue;
+    let plain = rawText;
+    if (rawText.startsWith("JYNX_E2EE_V1:")) {
+      const decrypted = decryptFromPhone(rawText, cfg?.e2eePrivateKey);
+      if (decrypted === null || !decrypted.trim()) continue;
+      plain = decrypted.trim();
+    }
+    if (note.id) ackIds.push(String(note.id));
+    if (!seenTexts.has(plain)) {
+      seenTexts.add(plain);
+      texts.push(plain);
+    }
+  }
+
+  if (texts.length === 0) return { delivered: false, isStopRedirect: false, ackedIds: [] };
+  const isStopRedirect = texts.some((t) => isStopOrRedirectSteer(t));
+  const output = formatSteerHookOutput({
+    harness: event.harness || "claude",
+    hookEventName,
+    texts,
+    isStopRedirect,
+  });
+  if (!output) return { delivered: false, isStopRedirect: false, ackedIds: [] };
+
+  writeOut(1, JSON.stringify(output));
+  if (ackIds.length > 0) {
+    await ackSteerNotes(cfg, ackIds, { session, sessionId, fetchImpl });
+  }
+  return { delivered: true, isStopRedirect, ackedIds: ackIds };
+}
+
 /**
  * Runs before every tool. If you said "Jynx, stop" to this session, the tool
- * is refused and Claude Code is told to stop. Also tracks rolling tool calls
- * for stuck retry loops / high-burn turns and pushes a throttled live status
- * update every 25s so Jynx knows what this session is doing mid-turn.
+ * is refused and Claude Code is told to stop. Also delivers any mid-flight
+ * steering (`priority: "steer"`), tracks rolling tool calls for stuck retry
+ * loops / high-burn turns, and pushes throttled live status updates.
  */
 async function guard(event, getSession = () => sessionName(event)) {
   if (isInteractiveQuestionTool(event.tool_name)) return;
@@ -1855,6 +2482,7 @@ async function guard(event, getSession = () => sessionName(event)) {
   let stopped = null;
   let phoneLive = false;
   let phoneConnected = false;
+  let pendingSteerCount = 0;
   let statusAt = 0;
   let statusState = null;
   let watchdog = null;
@@ -1873,6 +2501,7 @@ async function guard(event, getSession = () => sessionName(event)) {
         : null;
     watchdog = cached.watchdog ?? null;
     cachedAt = Number(cached.at ?? 0);
+    pendingSteerCount = Number(cached.pendingSteerCount ?? 0);
     const prevStopped = cached.stopped === true;
     const prevLive = localPresence && localPresence.at > cachedAt ? localPresence.phone_live : cached.phoneLive === true;
     const prevConnected =
@@ -1894,6 +2523,7 @@ async function guard(event, getSession = () => sessionName(event)) {
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
       phoneConnected = pres.phone_connected === true || phoneLive;
+      pendingSteerCount = Number(pres.pending_steer_count ?? 0);
       writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-guard");
     } catch {
       stopped = false;
@@ -1902,7 +2532,7 @@ async function guard(event, getSession = () => sessionName(event)) {
     }
     cachedAt = Date.now();
   }
-  const saveGuardState = (nextWatchdog, nextStatusState = statusState) => {
+  const saveGuardState = (nextWatchdog, nextStatusState = statusState, nextSteerCount = pendingSteerCount) => {
     try {
       const nextAt = Number(nextStatusState?.at ?? statusAt ?? 0);
       const serialized = JSON.stringify({
@@ -1910,6 +2540,7 @@ async function guard(event, getSession = () => sessionName(event)) {
         stopped,
         phoneLive,
         phoneConnected,
+        pendingSteerCount: nextSteerCount,
         statusAt: nextAt,
         statusState: nextStatusState,
         watchdog: nextWatchdog,
@@ -1947,11 +2578,31 @@ async function guard(event, getSession = () => sessionName(event)) {
           ...(typeof decision.payload.progress === "number" ? { progress: decision.payload.progress } : {}),
           ...(decision.payload.step ? { step: decision.payload.step } : {}),
         };
-        await call("status", statusArgs, 2_000, sessionId, cfg).catch(() => {});
+        const statusRes = await call("status", statusArgs, 2_000, sessionId, cfg).catch(() => null);
+        if (statusRes && Number(statusRes.pending_steer_count || 0) > 0) {
+          pendingSteerCount = Number(statusRes.pending_steer_count);
+        }
         nextStatusState = decision.nextState;
       }
     }
-    saveGuardState(nextState, nextStatusState);
+    const steerKey = stateKey(sessionId, pendingSteerCount > 0 ? getSession() : "");
+    const hasLocalSteer = hasLocalSteerSaid(steerKey) || (sessionId ? hasLocalSteerSaid(stateKey(sessionId, "")) : false);
+    if (pendingSteerCount > 0 || hasLocalSteer) {
+      const sessionLabel = getSession();
+      const steerRes = await deliverSteeringNotes(event, {
+        cfg,
+        session: sessionLabel,
+        sessionId,
+        hookEventName: "PreToolUse",
+        pendingSteerCount,
+      });
+      if (steerRes.delivered) {
+        pendingSteerCount = 0;
+        saveGuardState(nextState, nextStatusState, 0);
+        return;
+      }
+    }
+    saveGuardState(nextState, nextStatusState, pendingSteerCount);
     if (event.harness === "antigravity" && event.tool_name === "Edit") {
       const targetPath = String(event.tool_input?.file_path ?? "");
       const allowedRoots = [
@@ -1974,6 +2625,133 @@ async function guard(event, getSession = () => sessionName(event)) {
   }
   saveGuardState(watchdog);
   writeOut(1, JSON.stringify(formatPreToolDeny(event.harness)));
+}
+
+/**
+ * Runs after a tool completes (`PostToolUse` on Claude Code, `AfterTool` on Gemini CLI).
+ * Checks for pending mid-flight steering (`priority: "steer"`) and injects it into the active
+ * turn without disturbing `priority: "queue"` notes waiting for Stop -> Listen.
+ */
+async function postToolUse(event, getSession = () => sessionName(event)) {
+  const sessionId = String(event.session_id ?? "");
+  let cfg = null;
+  try {
+    cfg = config(event.harness);
+  } catch {
+    return;
+  }
+  const session = getSession();
+  const key = stateKey(sessionId, session);
+  const localSteer = hasLocalSteerSaid(key);
+  let pendingSteerCount = 0;
+  let guardCached = null;
+  const now = Date.now();
+  const localPresence = readPresenceCache(cfg.url, now);
+
+  if (sessionId) {
+    try {
+      guardCached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
+      pendingSteerCount = Number(guardCached?.pendingSteerCount ?? 0);
+    } catch {
+      guardCached = null;
+    }
+  }
+
+  if (pendingSteerCount === 0 && !localSteer) {
+    // Fast offline path: skip network when presence cache explicitly shows phone disconnected and no local steers.
+    if (localPresence && !localPresence.phone_live && !localPresence.phone_connected) {
+      return;
+    }
+    const guardAge = guardCached?.at ? now - Number(guardCached.at) : Infinity;
+    if (!guardCached || guardAge >= 3_000) {
+      try {
+        const pres = await call("presence", { session }, 2_500, sessionId, cfg);
+        pendingSteerCount = Number(pres.pending_steer_count ?? 0);
+        writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true || pres.phone_live === true, "hook-post-tool");
+        if (sessionId && guardCached && typeof guardCached === "object") {
+          guardCached.at = Date.now();
+          guardCached.phoneLive = pres.phone_live === true;
+          guardCached.phoneConnected = pres.phone_connected === true || pres.phone_live === true;
+          guardCached.pendingSteerCount = pendingSteerCount;
+          mkdirSync(stateDir(), { recursive: true });
+          writeFileSync(guardPath(sessionId), JSON.stringify(guardCached), { mode: 0o600 });
+        }
+      } catch {
+        return;
+      }
+    }
+  }
+
+  if (pendingSteerCount > 0 || localSteer) {
+    const res = await deliverSteeringNotes(event, {
+      cfg,
+      session,
+      sessionId,
+      hookEventName: event.harness === "gemini" ? "AfterTool" : "PostToolUse",
+      pendingSteerCount,
+    });
+    if (res.delivered && sessionId && guardCached && typeof guardCached === "object") {
+      try {
+        guardCached.pendingSteerCount = 0;
+        writeFileSync(guardPath(sessionId), JSON.stringify(guardCached), { mode: 0o600 });
+      } catch {
+        // Non-fatal.
+      }
+    }
+  }
+}
+
+/**
+ * Handles `PostToolUseFailure` and `StopFailure`: classifies API/quota/overload/auth errors
+ * and alerts the user urgently in AirPods when away from the keyboard, while also checking
+ * for any pending steering notes.
+ */
+async function handleToolFailure(event, session, sessionId, project, harnessLabel) {
+  let cfg = null;
+  try {
+    cfg = config(event.harness);
+  } catch {
+    return;
+  }
+  const rawError = String(event.error ?? event.tool_error ?? event.message ?? event.stderr ?? "").trim();
+  const usageAlert = detectUsageAlert(rawError, project);
+  if (usageAlert && !atKeyboard()) {
+    try {
+      if (await isLive(cfg)) {
+        const spoken =
+          usageAlert.category === "rate_limit"
+            ? `Heads up, ${harnessLabel} hit a rate or usage limit on ${project}. You can switch models or hand this session over in Jynx.`
+            : usageAlert.spoken;
+        await call(
+          "tell",
+          {
+            spoken: spoken.slice(0, 600),
+            text: redactSecrets(rawError).slice(0, 3900),
+            tone: "blocked",
+            level: "urgent",
+            needs_user: true,
+            event_category: "failure",
+            session,
+          },
+          5_000,
+          sessionId,
+          cfg,
+        ).catch(() => {});
+      }
+    } catch {
+      // Non-fatal.
+    }
+  }
+  // Surface any pending steering notes even after a tool error.
+  if (hasLocalSteerSaid(stateKey(sessionId, session))) {
+    await deliverSteeringNotes(event, {
+      cfg,
+      session,
+      sessionId,
+      hookEventName: "PostToolUse",
+      pendingSteerCount: 0,
+    }).catch(() => {});
+  }
 }
 
 /** Resolves the git repo root (or parent folder) used for "Always allow" out-of-workspace write grants. */
@@ -2135,8 +2913,13 @@ export function parseWorkspaceWriteDecision(answer, { sensitive = false } = {}) 
   }
   const hasPhrase = (text, list) => list.some((p) => text.includes(` ${p} `));
 
-  if (hasPhrase(cleaned, REFUSALS) || /^option\s*(?:4|four)$/.test(raw.toLowerCase()) || (!sensitive && raw === "4") || (sensitive && (raw === "2" || /^option\s*(?:2|two)$/.test(raw.toLowerCase())))) {
-    const plain = /^(no|nope|nah|deny|block|skip|cancel|stop|4|2|option\s*(?:2|4|two|four))[.!]?$/i.test(raw);
+  if (
+    hasPhrase(cleaned, REFUSALS) ||
+    /^option\s*(?:4|four)$/.test(raw.toLowerCase()) ||
+    (!sensitive && raw === "4") ||
+    (sensitive && (raw === "2" || hasPhrase(cleaned, ["option 2", "option two", "second"])))
+  ) {
+    const plain = /^(no|nope|nah|deny|block|skip|cancel|stop|4|2|option\s*(?:2|4|two|four)|second)[.!]?$/i.test(raw);
     return { decision: "deny", customReason: plain ? "" : raw };
   }
 
@@ -2215,14 +2998,15 @@ async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, se
     return;
   }
 
-  if (atKeyboard()) {
+  const phoneDriven = isRecentlyPhoneDriven(sessionId);
+  if (atKeyboard() && !phoneDriven) {
     fallbackForceAsk();
     return;
   }
 
   const sensitive = SENSITIVE_PATH.test(targetPath);
   const scopeRoot = resolveWorkspaceWriteScope(targetPath);
-  const rule = workspaceWriteRuleFor(targetPath);
+  const rule = !sensitive && scopeRoot ? `EditPath:${scopeRoot}` : null;
   const clientId = `agwrite-${stateKey(sessionId, session)}`;
   const ws = await openAgentSocket(cfg, { session, clientId });
   let result = null;
@@ -2398,6 +3182,86 @@ export function captureTurnCheckpoint({ sessionId = "", session = "", cwd = "", 
     } catch {
       untrackedFiles = [];
     }
+    const entry = {
+      version: 1,
+      key,
+      sessionId: String(sessionId || ""),
+      session: String(session || ""),
+      repoRoot,
+      cwd: String(cwd),
+      headSha,
+      stashSha,
+      untrackedFiles,
+      ...(promptHash ? { promptHash } : {}),
+      createdAt: now,
+    };
+    const dir = checkpointDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(checkpointPath(key), `${JSON.stringify(entry, null, 2)}\n`, { mode: 0o600 });
+
+    const indexPath = join(dir, "index.json");
+    let index = [];
+    try {
+      const parsed = JSON.parse(readFileSync(indexPath, "utf8"));
+      if (Array.isArray(parsed)) index = parsed;
+    } catch {
+      // Fresh index.
+    }
+    const summary = {
+      key,
+      sessionId: entry.sessionId,
+      session: entry.session,
+      repoRoot,
+      headSha,
+      hasStashSnapshot: Boolean(stashSha),
+      createdAt: now,
+    };
+    const nextIndex = [summary, ...index.filter((item) => item && item.key !== key)].slice(0, 20);
+    writeFileSync(indexPath, `${JSON.stringify(nextIndex, null, 2)}\n`, { mode: 0o600 });
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+/** Non-blocking parallel variant of `captureTurnCheckpoint` used by `UserPromptSubmit`. */
+async function captureTurnCheckpointAsync({ sessionId = "", session = "", cwd = "", prompt = "", preserveSamePrompt = false, now = Date.now() } = {}) {
+  if (!cwd || (!sessionId && !session)) return null;
+  try {
+    const key = stateKey(sessionId, session);
+    const promptHash = prompt ? createHash("sha256").update(String(prompt)).digest("hex").slice(0, 16) : "";
+    if (preserveSamePrompt && promptHash) {
+      const existing = loadTurnCheckpoint(key);
+      if (existing && existing.promptHash === promptHash) return existing;
+    }
+    let repoRoot = "";
+    let headSha = "";
+    try {
+      const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--show-toplevel", "HEAD"], {
+        encoding: "utf8",
+        timeout: 700,
+      });
+      const lines = stdout.trim().split(/\r?\n/);
+      repoRoot = lines[0]?.trim() || "";
+      headSha = lines[1]?.trim() || "";
+    } catch {
+      const { stdout } = await execFileAsync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
+        encoding: "utf8",
+        timeout: 700,
+      });
+      repoRoot = stdout.trim();
+    }
+    if (!repoRoot) return null;
+    const [stashRes, untrackedRes] = await Promise.all([
+      execFileAsync("git", ["-C", repoRoot, "stash", "create"], { encoding: "utf8", timeout: 900 }).catch(() => ({ stdout: "" })),
+      execFileAsync("git", ["-C", repoRoot, "ls-files", "--others", "--exclude-standard"], {
+        encoding: "utf8",
+        timeout: 700,
+      }).catch(() => ({ stdout: "" })),
+    ]);
+    const stashSha = String(stashRes?.stdout || "").trim();
+    const rawUntracked = String(untrackedRes?.stdout || "").trim();
+    const untrackedFiles = rawUntracked ? rawUntracked.split(/\r?\n/).filter(Boolean).slice(0, 500) : [];
     const entry = {
       version: 1,
       key,
@@ -2862,21 +3726,23 @@ function formatSavedAttachmentsNote(saved) {
 async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
   const questions = extractInteractiveQuestions(event.tool_name, event.tool_input);
   if (questions.length === 0) return;
-  if (atKeyboard()) return;
+  const sessionId = String(event.session_id ?? "");
+  const phoneDriven = isRecentlyPhoneDriven(sessionId);
+  if (atKeyboard() && !phoneDriven) return;
   const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
-  if (cachedPresence && !cachedPresence.phone_live) return;
+  const acceptConnected = phoneDriven;
+  if (cachedPresence && !(acceptConnected ? (cachedPresence.phone_live || cachedPresence.phone_connected) : cachedPresence.phone_live)) return;
 
-  const sessionId = String(event.session_id ?? "");
   const session = sessionName(event);
   const clientId = `askq-${stateKey(sessionId, session)}`;
   const ws = await openAgentSocket(cfg, { session, clientId });
   const answers = [];
   try {
     if (ws) {
-      if (!ws.isLive()) return;
+      if (!(acceptConnected ? ws.isConnected() : ws.isLive())) return;
     } else {
-      if (!(await isLive(cfg))) return;
+      if (!(acceptConnected ? await isConnected(cfg) : await isLive(cfg))) return;
     }
     for (let i = 0; i < questions.length; i += 1) {
       const q = questions[i];
@@ -2888,7 +3754,7 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
         expiresIn: ANSWER_SECONDS,
         waitSeconds: ws ? 0 : 25,
       });
-      const result = await waitForAskResult({ cfg, ws, session, sessionId, payload, deadline });
+      const result = await waitForAskResult({ cfg, ws, session, sessionId, payload, deadline, acceptConnected });
       if (!result) return;
       if (result.status === "pending") {
         await call("cancel", { id: result.id }, 4_000, sessionId, cfg).catch(() => {});
@@ -2934,11 +3800,13 @@ async function permissionRequest(event) {
     const allowed = new Set([...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()]);
     if (allowed.has(rule)) return decide("allow");
   }
-  // You are at the keyboard: the usual dialog is in front of you.
-  if (atKeyboard()) return;
+  // You are at the keyboard: the usual dialog is in front of you, unless this turn was driven from Jynx.
+  const phoneDriven = isRecentlyPhoneDriven(sessionId);
+  if (atKeyboard() && !phoneDriven) return;
   const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
-  if (cachedPresence && !cachedPresence.phone_live) return;
+  const acceptConnected = phoneDriven;
+  if (cachedPresence && !(acceptConnected ? (cachedPresence.phone_live || cachedPresence.phone_connected) : cachedPresence.phone_live)) return;
 
   const session = sessionName(event);
   const clientId = `perm-${stateKey(sessionId, session)}`;
@@ -2946,9 +3814,9 @@ async function permissionRequest(event) {
   let result;
   try {
     if (ws) {
-      if (!ws.isLive()) return;
+      if (!(acceptConnected ? ws.isConnected() : ws.isLive())) return;
     } else {
-      if (!(await isLive(cfg))) return;
+      if (!(acceptConnected ? await isConnected(cfg) : await isLive(cfg))) return;
     }
     const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
     const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
@@ -2971,8 +3839,9 @@ async function permissionRequest(event) {
       cfg,
     );
 
-    if (ws && result.status === "pending" && result.phone_live !== false) {
-      const outcome = await ws.waitForAnswer(result.id, deadline);
+    const stillReachable = (r) => (acceptConnected ? r.phone_live !== false || r.phone_connected !== false : r.phone_live !== false);
+    if (ws && result.status === "pending" && stillReachable(result)) {
+      const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected });
       if (outcome.kind === "answer") {
         result = outcome.message;
       } else if (outcome.kind === "removed") {
@@ -3028,7 +3897,7 @@ async function permissionRequest(event) {
  * something to this session, it wakes Claude Code with your words: Claude
  * Code reads what this prints and treats exit code 2 as "there is more to do".
  */
-async function listen(session, sessionId) {
+async function listen(session, sessionId, harness = "") {
   const key = stateKey(sessionId, session);
   stopPreviousListener(key);
   try {
@@ -3056,7 +3925,7 @@ async function listen(session, sessionId) {
     process.exit(2);
   };
   const deadline = Date.now() + LISTEN_SECONDS * 1000;
-  const cfg = config();
+  const cfg = config(harness);
   let httpFallbackPolls = 0;
   try {
     while (Date.now() < deadline) {
@@ -3068,10 +3937,21 @@ async function listen(session, sessionId) {
         let sessionClosedByApp = false;
         const wsOutcome = await listenOverWebSocket(cfg, {
           session,
+          sessionId,
           clientId: `listen-${key}`,
           deadlineMs: deadline,
           onNotes: async (notes) => {
-            const said = notes.map((note) => String(note.text)).join(" ").trim();
+            const said = notes
+              .map((note) => {
+                const raw = String(note.text ?? "");
+                if (raw.startsWith("JYNX_E2EE_V1:")) {
+                  const dec = decryptFromPhone(raw, cfg.e2eePrivateKey);
+                  return dec !== null ? dec : raw;
+                }
+                return raw;
+              })
+              .join(" ")
+              .trim();
             const saved = await materializeAttachmentsForHooks(notes, cfg);
             if (said || saved.length > 0) wakeClaude(said || "[User sent attachments]", saved);
           },
@@ -3092,9 +3972,19 @@ async function listen(session, sessionId) {
 
       const left = Math.max(1, Math.min(25, Math.floor((deadline - Date.now()) / 1000)));
       if (left <= 0) break;
-      const heard = await call("listen", { wait_seconds: left, session }, (left + 10) * 1000, sessionId, cfg);
+      const listenArgs = { wait_seconds: left, session, ...(sessionId ? { session_id: sessionId } : {}) };
+      const heard = await call("listen", listenArgs, (left + 10) * 1000, sessionId, cfg);
       if (heard.status === "said") {
-        const said = heard.user_said.map((note) => String(note.text)).join(" ");
+        const said = heard.user_said
+          .map((note) => {
+            const raw = String(note.text ?? "");
+            if (raw.startsWith("JYNX_E2EE_V1:")) {
+              const dec = decryptFromPhone(raw, cfg.e2eePrivateKey);
+              return dec !== null ? dec : raw;
+            }
+            return raw;
+          })
+          .join(" ");
         const saved = await materializeAttachmentsForHooks(heard.user_said, cfg);
         wakeClaude(said, saved);
       }
@@ -3361,10 +4251,13 @@ async function main() {
   if (name === "PreToolUse") {
     return guard(event, getSession);
   }
+  if (name === "PostToolUse") {
+    return postToolUse(event, getSession);
+  }
   const session = getSession();
   let previousSession = "";
   if (["UserPromptSubmit", "Stop", "SessionEnd"].includes(name)) {
-    previousSession = await forgetOldName(event, session);
+    previousSession = await forgetOldName(event, session, harness);
   }
   switch (name) {
     case "SessionStart":
@@ -3375,19 +4268,30 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      await call("presence", { session }, 3_000, sessionId).catch(() => {});
+      await call("presence", { session }, 3_000, sessionId, config(harness)).catch(() => {});
       return;
     case "PermissionRequest":
       return permissionRequest(event);
     case "AskQuestion":
       return askQuestionHook(event);
+    case "PostToolUseFailure":
+    case "StopFailure":
+      return handleToolFailure(event, session, sessionId, project, harnessLabel);
     case "UserPromptSubmit":
       // A notice from the app itself (a finished task, a hook's feedback) is
       // not something you asked for: it neither names the work nor ends a stop.
       if (/^\s*(\[SYSTEM NOTIFICATION|<task-notification|<system-reminder)/i.test(String(event.prompt ?? ""))) return;
       // Stop any background listener from the previous turn and clear any cached stop.
       stopPreviousListener(stateKey(sessionId, session));
-      if (sessionId) rmSync(guardPath(sessionId), { force: true });
+      let prevGuard = null;
+      if (sessionId) {
+        try {
+          prevGuard = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
+        } catch {
+          prevGuard = null;
+        }
+        rmSync(guardPath(sessionId), { force: true });
+      }
       recordLocalSession(sessionId, session, event.cwd, harness, { allowRecreate: true, prompt: event.prompt });
       spawnHistorySync({
         harness,
@@ -3397,14 +4301,23 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      captureTurnCheckpoint({
+      const checkpointPromise = captureTurnCheckpointAsync({
         sessionId,
         session,
         cwd: event.cwd,
         prompt: event.prompt,
         preserveSamePrompt: harness === "antigravity",
       });
+      const promptKey = String(event.prompt ?? "").trim().slice(0, 200);
+      const sameAntigravityTurn =
+        harness === "antigravity" &&
+        Boolean(promptKey) &&
+        prevGuard?.promptKey === promptKey &&
+        Boolean(prevGuard?.statusState?.text);
       const initialDoing = workingOn(event.prompt);
+      const nextStatusState = sameAntigravityTurn
+        ? prevGuard.statusState
+        : { text: initialDoing, phase: "start", priority: "medium", at: Date.now() };
       if (sessionId) {
         try {
           mkdirSync(stateDir(), { recursive: true });
@@ -3416,9 +4329,11 @@ async function main() {
               stopped: false,
               phoneLive: false,
               phoneConnected: false,
-              statusAt: nowTs,
-              statusState: { text: initialDoing, phase: "start", priority: "medium", at: nowTs },
-              watchdog: null,
+              pendingSteerCount: sameAntigravityTurn ? (prevGuard?.pendingSteerCount ?? 0) : 0,
+              promptKey,
+              statusAt: sameAntigravityTurn ? (prevGuard.statusAt ?? nowTs) : nowTs,
+              statusState: nextStatusState,
+              watchdog: sameAntigravityTurn ? (prevGuard.watchdog ?? null) : null,
             }),
             { mode: 0o600 },
           );
@@ -3426,10 +4341,15 @@ async function main() {
           // Ignore cache write errors.
         }
       }
-      await call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId, config(harness));
+      await Promise.all([
+        checkpointPromise,
+        sameAntigravityTurn
+          ? Promise.resolve()
+          : call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId, config(harness)),
+      ]);
       return;
     case "Listen":
-      return listen(session, sessionId);
+      return listen(session, sessionId, harness);
     case "SessionEnd":
       // The window was closed: it is no longer working on anything.
       stopPreviousListener(stateKey(sessionId, session));
@@ -3438,7 +4358,7 @@ async function main() {
         rmSync(namePath(sessionId), { force: true });
         rmSync(saidPath(stateKey(sessionId, session)), { force: true });
       }
-      await call("status", { doing: "", session }, 4_000, sessionId);
+      await call("status", { doing: "", session }, 4_000, sessionId, config(harness));
       return;
     case "Stop": {
       recordLocalSession(sessionId, session, event.cwd, harness, { prompt: event.prompt });
@@ -3450,11 +4370,15 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      const cfg = config();
-      await call("status", { doing: "", session }, 4_000, sessionId, cfg).catch(() => {});
+      const cfg = config(harness);
+      const statusPromise = call("status", { doing: "", session }, 4_000, sessionId, cfg).catch(() => {});
       // You are at the keyboard, reading it on screen.
-      if (atKeyboard()) return;
-      if (!(await isLive(cfg))) return;
+      if (await atKeyboardAsync()) {
+        await statusPromise;
+        return;
+      }
+      const [, live] = await Promise.all([statusPromise, isLive(cfg)]);
+      if (!live) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
       const usageAlert = detectUsageAlert(event.last_assistant_message, project);
       const { context, stats, digest } = await gitDiffContext(event.cwd);
@@ -3466,7 +4390,7 @@ async function main() {
         {
           ...stopFields,
           text: textWithDigest.slice(0, 4000),
-          ...(usageAlert ? { level: usageAlert.level, needs_user: true } : {}),
+          ...(usageAlert ? { level: usageAlert.level, needs_user: true, event_category: "failure" } : {}),
           ...(context ? { context } : {}),
           session,
         },
@@ -3478,7 +4402,7 @@ async function main() {
     }
     case "PreCompact": {
       if (atKeyboard()) return;
-      const cfg = config();
+      const cfg = config(harness);
       if (!(await isLive(cfg))) return;
       await call(
         "tell",
@@ -3500,7 +4424,7 @@ async function main() {
       const knownPrompt = ["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type);
       if (!usageAlert && !knownPrompt) return;
       if (atKeyboard()) return;
-      const cfg = config();
+      const cfg = config(harness);
       if (!(await isLive(cfg))) return;
       const rawMsg = redactSecrets(String(event.message ?? "").trim());
       const spokenPrompt = rawMsg ? scrubForSpeech(rawMsg).slice(0, 260) : "";
@@ -3513,7 +4437,7 @@ async function main() {
           spoken: (usageAlert ? usageAlert.spoken : fallbackSpoken).slice(0, 600),
           text: rawMsg.slice(0, 3900) || undefined,
           tone: "blocked",
-          ...(usageAlert ? { level: usageAlert.level } : {}),
+          ...(usageAlert ? { level: usageAlert.level, event_category: "failure" } : {}),
           needs_user: true,
           session,
         },

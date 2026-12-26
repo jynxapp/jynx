@@ -1206,7 +1206,7 @@ test("remote [UPDATE_COMPONENTS] safely spawns npx without shell and re-runs swe
     assert.equal(controllerSpawnCalls[0].opts.shell, false);
     assert.equal(capPayloads.length, 1);
     assert.equal(capPayloads[0].hook_version, "0.7.0");
-    assert.equal(capPayloads[0].cli_version, "1.9.2");
+    assert.equal(capPayloads[0].cli_version, "2.1.0");
     assert.ok(tells.some((t) => t.spoken.includes("Updated Jynx hooks and CLI tools")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });

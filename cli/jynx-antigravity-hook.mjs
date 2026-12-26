@@ -321,6 +321,17 @@ export function upsertSessionRegistry({ tool, id, name, cwd = "", alias = "", ag
 }
 
 function loadAntigravityJynxConn(home = homedir()) {
+  const keyFile = join(home, ".jynx", "keys", "antigravity.json");
+  try {
+    if (existsSync(keyFile) && !lstatSync(keyFile).isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(keyFile, "utf8"));
+      if (parsed?.url && parsed?.key) {
+        return { url: String(parsed.url).trim(), key: String(parsed.key).trim() };
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
   const mcpPath = join(home, ".gemini", "config", "mcp_config.json");
   try {
     if (existsSync(mcpPath)) {
@@ -411,7 +422,7 @@ export async function fetchLiveAntigravityConversations(env = process.env) {
 }
 
 /** Replaces all antigravity:* entries in ~/.jynx/sessions.json with the live unarchived list and syncs to Jynx server. */
-export async function syncLiveAntigravitySessions({ home = homedir(), env = process.env } = {}) {
+export async function syncLiveAntigravitySessions({ home = homedir(), env = process.env, stoppedConversationId = "" } = {}) {
   const live = await fetchLiveAntigravityConversations(env);
   if (!live) return false;
 
@@ -452,11 +463,12 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
       const syncName = entry?.name || conv.name;
       if (seen.has(syncName)) continue;
       seen.add(syncName);
+      const forceIdle = Boolean(stoppedConversationId && conv.id === stoppedConversationId);
       payload.push({
         name: syncName,
         external_id: conv.id,
         seen_at: conv.updatedAt,
-        ...(conv.running ? {} : { status: null }),
+        ...(conv.running && !forceIdle ? {} : { status: null }),
       });
     }
     try {
@@ -474,6 +486,28 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
     }
   }
   return true;
+}
+
+async function clearSessionStatus(conn, sessionName) {
+  if (!conn || !sessionName) return;
+  try {
+    await fetch(conn.url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${conn.key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "status", arguments: { doing: "", session: sessionName } },
+      }),
+      signal: AbortSignal.timeout(2500),
+    });
+  } catch {
+    // Never slow down or fail Antigravity hook execution.
+  }
 }
 
 async function pingPresence(conn, sessionName) {
@@ -551,8 +585,15 @@ async function main() {
     return;
   }
 
+  const isStopHook = event?.hookEventName === "Stop" || (!isToolHook && event?.hookEventName !== "SessionStart");
+
   // First try full live unarchived sync via ConversationService (removes archived chats immediately!).
-  const syncedLive = await syncLiveAntigravitySessions({ home });
+  // On Stop, force status: null for the stopping conversation even if ListConversations still
+  // reports RUN_STATE_RUNNING while this hook is executing.
+  const syncedLive = await syncLiveAntigravitySessions({
+    home,
+    stoppedConversationId: isStopHook ? convId : "",
+  });
   if (!convId) {
     spawnHistorySync({ home });
     return;
@@ -577,9 +618,13 @@ async function main() {
 
   // Never register raw user-prompt fragments ("Review this PR and fix anything") as sessions on
   // the Jynx server when live sync is unavailable; wait for an explicit title or agent-chosen session name.
-  if (!syncedLive && shouldPingPresenceName(event, prevEntry)) {
+  if (!syncedLive) {
     const conn = loadAntigravityJynxConn(home);
-    await pingPresence(conn, name);
+    if (isStopHook && name) {
+      await clearSessionStatus(conn, name);
+    } else if (shouldPingPresenceName(event, prevEntry)) {
+      await pingPresence(conn, name);
+    }
   }
 }
 

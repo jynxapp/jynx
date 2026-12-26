@@ -87,6 +87,8 @@ export function defaultDevicePhrase(plat = platform()) {
 }
 
 export function defaultConfigPath(home = homedir()) {
+  const companionPath = join(home, ".jynx", "keys", "companion.json");
+  if (existsSync(companionPath)) return companionPath;
   return join(home, ".jynx", "config.json");
 }
 
@@ -669,7 +671,7 @@ export class SleepGuard {
             { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
           );
         } else if (this.plat === "darwin") {
-          child = this.spawnImpl("/usr/bin/caffeinate", ["-i", "-d"], { stdio: "ignore" });
+          child = this.spawnImpl("/usr/bin/caffeinate", ["-i"], { stdio: "ignore" });
         } else {
           child = this.spawnImpl(
             "systemd-inhibit",
@@ -717,9 +719,12 @@ export function encodePowerShellCommand(script) {
   return Buffer.from(String(script), "utf16le").toString("base64");
 }
 
-const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/@\[\]-]{1,80}$/;
 const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const CONTROL_PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** Strict whitelist of allowed keys inside `control_meta` (mirrors server/src/index.ts). */
+export const CONTROL_META_KEYS = new Set(["model", "effort", "mode_values", "project_id", "plugin", "command"]);
 
 /** Strictly validates `control_meta.effort` (`^[a-zA-Z0-9._-]{1,32}$`, rejecting leading `-` and `..`). */
 export function isValidEffortToken(value) {
@@ -777,12 +782,18 @@ export function validateControlMeta(rawMeta, { approvedProjects = [], capabiliti
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
     return { ok: false, reason: "invalid_control_meta" };
   }
+  for (const key of Object.keys(meta)) {
+    if (key === "project" && meta.project_id) continue;
+    if (!CONTROL_META_KEYS.has(key)) {
+      return { ok: false, reason: "unknown_control_meta_key" };
+    }
+  }
 
   const out = {};
   for (const field of ["model", "plugin", "command"]) {
     if (meta[field] !== undefined && meta[field] !== null && meta[field] !== "") {
       const val = String(meta[field]).trim();
-      if (val.startsWith("-") || !CONTROL_TOKEN_RE.test(val)) {
+      if (val.startsWith("-") || val.includes("..") || !CONTROL_TOKEN_RE.test(val)) {
         return { ok: false, reason: `invalid_${field}` };
       }
       if (field === "model" && Array.isArray(capabilities?.models)) {
@@ -909,8 +920,8 @@ export function buildLaunchCommand(request, plat = platform()) {
           : `Set-Location -LiteralPath ${dir}; codex ${modelFlag}${codexEffortFlag}`.trimEnd();
       case "antigravity":
         return prompt
-          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy -- ${p} } else { antigravity . }`
-          : `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy . } else { antigravity . }`;
+          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy ${modelFlag}-- ${p} } else { antigravity . }`
+          : `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy ${modelFlag}. } else { antigravity . }`;
       case "grok-build":
         return prompt
           ? `Set-Location -LiteralPath ${dir}; if (Get-Command agent -ErrorAction SilentlyContinue) { agent ${modelFlag}-- ${p} } elseif (Get-Command cursor-agent -ErrorAction SilentlyContinue) { cursor-agent -- ${p} } else { cursor . }`
@@ -955,8 +966,8 @@ export function buildLaunchCommand(request, plat = platform()) {
         : `cd ${dir} && codex ${modelFlag}${codexEffortFlag}`.trimEnd();
     case "antigravity":
       return prompt
-        ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy -- ${p} || ${agyFallback})`
-        : `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy . || ${agyFallback})`;
+        ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy ${modelFlag}-- ${p} || ${agyFallback})`
+        : `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy ${modelFlag}. || ${agyFallback})`;
     case "grok-build":
       return prompt
         ? `cd ${dir} && (command -v agent >/dev/null 2>&1 && agent ${modelFlag}-- ${p} || (command -v cursor-agent >/dev/null 2>&1 && cursor-agent -- ${p} || cursor .))`
@@ -1991,7 +2002,9 @@ export function buildHeadlessArguments({
     throw new Error(`Unsafe control_meta: ${validatedMeta.reason}`);
   }
   const meta = validatedMeta.value;
-  const effectivePrompt = meta?.command ? `/${meta.command} ${prompt}` : prompt;
+  // Security parity with MacBridge: never prepend slash commands in headless runs
+  // because custom/plugin command frontmatter (`allowed-tools`) could widen the read-only sandbox.
+  const effectivePrompt = prompt;
   const safeModel = meta?.model || null;
   const safeEffort = resolveValidatedEffort(meta);
 
@@ -2212,6 +2225,7 @@ export async function runHeadlessVoiceTask({
   prompt,
   workingDirectory = null,
   sessionName = null,
+  sessionId = null,
   preferredTool = null,
   forceNew = false,
   persistSession = false,
@@ -2227,30 +2241,36 @@ export async function runHeadlessVoiceTask({
   companionName = `Jynx ${defaultCompanionLabel(plat)}`,
   sessionsPath,
   onStatus = null,
+  onChildSpawned = null,
+  signal = null,
   spawnImpl = spawn,
   existsSyncImpl = existsSync,
 } = {}) {
   let resumeSession = null;
-  if (!forceNew && sessionName) {
+  const effectiveApprovedPaths = Array.isArray(approvedProjectPaths)
+    ? approvedProjectPaths
+    : (approvedProjects.length > 0 ? approvedProjects.map((p) => p.path) : null);
+  const acceptCandidate = (candidate) => {
+    if (!candidate) return null;
+    if (Array.isArray(effectiveApprovedPaths)) {
+      return isPathInsideApprovedRoots(candidate.cwd, effectiveApprovedPaths) ? candidate : null;
+    }
+    return candidate;
+  };
+  if (!forceNew && sessionId) {
+    const regSessions = loadLocalSessionsRegistry(sessionsPath);
+    const byId = Object.values(regSessions).find((s) => s && String(s.id || "") === String(sessionId));
+    resumeSession = acceptCandidate(byId);
+  }
+  if (!forceNew && !resumeSession && sessionName) {
     const candidate =
       findRegisteredSession(sessionName, { preferredTool, sessionsPath }) ||
       findRegisteredSession(sessionName, { sessionsPath });
-    if (candidate) {
-      const effectiveApprovedPaths = Array.isArray(approvedProjectPaths)
-        ? approvedProjectPaths
-        : (approvedProjects.length > 0 ? approvedProjects.map((p) => p.path) : null);
-      if (Array.isArray(effectiveApprovedPaths)) {
-        if (isPathInsideApprovedRoots(candidate.cwd, effectiveApprovedPaths)) {
-          resumeSession = candidate;
-        }
-      } else {
-        resumeSession = candidate;
-      }
-    }
-  } else if (!forceNew && !sessionName && persistSession) {
+    resumeSession = acceptCandidate(candidate);
+  } else if (!forceNew && !resumeSession && !sessionName && persistSession) {
     const cont = readHeadlessContinuity(home);
     if (cont?.id) {
-      resumeSession = cont;
+      resumeSession = acceptCandidate(cont);
     }
   }
   const targetTool = (resumeSession && getAgentTool(resumeSession.tool)?.id) || preferredTool;
@@ -2301,6 +2321,7 @@ export async function runHeadlessVoiceTask({
     const cwd = effectiveDir && existsSyncImpl(effectiveDir) ? effectiveDir : undefined;
     const env = { ...process.env, JYNX_HEADLESS_CHILD: "1" };
     let timedOut = false;
+    let cancelled = false;
     const outChunks = [];
     const errChunks = [];
     let settled = false;
@@ -2309,10 +2330,18 @@ export async function runHeadlessVoiceTask({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal && onAbort) {
+        try {
+          signal.removeEventListener("abort", onAbort);
+        } catch {
+          // ignore
+        }
+      }
       resolveOutcome(result);
     };
 
     let child;
+    let onAbort = null;
     try {
       child = spawnImpl(spec.command, spec.args, {
         cwd,
@@ -2323,6 +2352,30 @@ export async function runHeadlessVoiceTask({
     } catch (err) {
       finish({ status: "failed", tool: found.tool, detail: err?.message || String(err) });
       return;
+    }
+
+    if (typeof onChildSpawned === "function") {
+      try {
+        onChildSpawned(child);
+      } catch {
+        // ignore
+      }
+    }
+
+    onAbort = () => {
+      cancelled = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
     }
 
     const timer = setTimeout(() => {
@@ -2359,6 +2412,10 @@ export async function runHeadlessVoiceTask({
       finish({ status: "failed", tool: found.tool, detail: err?.message || String(err) });
     });
     child.on("close", (code) => {
+      if (cancelled) {
+        finish({ status: "cancelled", tool: found.tool });
+        return;
+      }
       if (timedOut) {
         finish({ status: "timedOut", tool: found.tool });
         return;
@@ -2373,8 +2430,8 @@ export async function runHeadlessVoiceTask({
           full: outStr.slice(0, 3800),
         });
       } else {
-        const detail = errStr ? errStr.slice(0, 240) : `exit code ${code ?? -1}`;
-        finish({ status: "failed", tool: found.tool, detail });
+        const detail = errStr ? errStr.slice(0, 240) : outStr ? outStr.slice(0, 240) : `exit code ${code ?? -1}`;
+        finish({ status: "failed", tool: found.tool, detail, full: outStr.slice(0, 1200), exitCode: code ?? -1 });
       }
     });
   });
@@ -2462,7 +2519,7 @@ export async function fetchPendingQuestions({ url, key, fetchImpl = globalThis.f
  */
 export function stageBridgeRuntime({ home = homedir(), sourceDir = __dirname, dryRun = false } = {}) {
   const runtimeDir = join(home, ".jynx", "bridge");
-  const files = ["jynx-setup.mjs", "bridge.mjs", "qr.mjs", "session-history-sync.mjs", "package.json"];
+  const files = ["jynx-setup.mjs", "bridge.mjs", "qr.mjs", "session-history-sync.mjs", "usage-analytics.mjs", "package.json"];
   const destEntry = join(runtimeDir, "jynx-setup.mjs");
   if (!dryRun) {
     mkdirSync(runtimeDir, { recursive: true });
@@ -2908,6 +2965,614 @@ export function isHarnessAutomationRunExpired(req, nowMs = Date.now()) {
   return nowMs > req.createdAtMs + (req.ttlSec || 120) * 1000;
 }
 
+/**
+ * Reads system keyboard/mouse idle time in seconds across Windows (Win32 `GetLastInputInfo`),
+ * Linux (`xprintidle` or `org.gnome.Mutter.IdleMonitor`), and macOS (`ioreg`).
+ * Gracefully returns `null` when unavailable (e.g. headless server or restricted environment).
+ */
+export function readSystemIdleSeconds({ plat = platform(), execFileSyncImpl = execFileSync } = {}) {
+  try {
+    if (plat === "darwin") {
+      const out = String(execFileSyncImpl("ioreg", ["-c", "IOHIDSystem"], { encoding: "utf8", timeout: 1500 }) || "");
+      const m = out.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+      return m ? Math.max(0, Number(m[1]) / 1e9) : null;
+    }
+    if (plat === "win32") {
+      const psScript = [
+        "$sig = '[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; } " +
+          "[DllImport(\"user32.dll\")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);'",
+        "$u = Add-Type -MemberDefinition $sig -Name 'JynxIdle' -Namespace 'Win32' -PassThru",
+        "$lii = New-Object Win32.JynxIdle+LASTINPUTINFO",
+        "$lii.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($lii)",
+        "if ($u::GetLastInputInfo([ref]$lii)) { $ms = ([uint32][Environment]::TickCount - $lii.dwTime); [Console]::WriteLine([math]::Round($ms / 1000.0, 2)) }",
+      ].join("; ");
+      const out = String(
+        execFileSyncImpl(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellCommand(psScript)],
+          { encoding: "utf8", timeout: 2500, windowsHide: true },
+        ) || "",
+      ).trim();
+      const val = Number.parseFloat(out);
+      return Number.isFinite(val) && val >= 0 ? val : null;
+    }
+    // Linux: try xprintidle first, then GNOME Mutter IdleMonitor via gdbus.
+    try {
+      const out = String(execFileSyncImpl("xprintidle", [], { encoding: "utf8", timeout: 1500 }) || "").trim();
+      const ms = Number.parseFloat(out);
+      if (Number.isFinite(ms) && ms >= 0) return ms / 1000;
+    } catch {
+      // Try GNOME Mutter IdleMonitor next.
+    }
+    try {
+      const out = String(
+        execFileSyncImpl(
+          "gdbus",
+          [
+            "call",
+            "--session",
+            "--dest",
+            "org.gnome.Mutter.IdleMonitor",
+            "--object-path",
+            "/org/gnome/Mutter/IdleMonitor/Core",
+            "--method",
+            "org.gnome.Mutter.IdleMonitor.GetIdletime",
+          ],
+          { encoding: "utf8", timeout: 1500 },
+        ) || "",
+      ).trim();
+      const m = out.match(/(?:uint64|int64)\s+(\d+)/i) || out.match(/\(\s*(\d+)\s*,?\s*\)/);
+      if (m) {
+        const ms = Number.parseFloat(m[1]);
+        if (Number.isFinite(ms) && ms >= 0) return ms / 1000;
+      }
+    } catch {
+      // Neither X11 xprintidle nor GNOME Mutter available.
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Pure unit-testable Auto-Away presence state machine matching MacApp's `DeskPresenceTracker`.
+ * Transitions to away after `awayThresholdSeconds` (default 120s) and requires 2 consecutive
+ * `< 5s` active samples to return at desk so accidental mouse bumps never cancel Away mode.
+ */
+export function createDeskPresenceState({
+  awayThresholdSeconds = 120,
+  autoAwayEnabled = true,
+  plat = platform(),
+} = {}) {
+  const source = plat === "win32" ? "windows" : plat === "darwin" ? "mac" : "linux";
+  let deskActive = null;
+  let awaySince = null;
+  let consecutiveActiveSamples = 0;
+  let lastSentAt = 0;
+
+  return {
+    sample(idleSeconds, now = Date.now()) {
+      if (typeof idleSeconds !== "number" || !Number.isFinite(idleSeconds) || idleSeconds < 0) {
+        return { available: false, changed: false, shouldSend: false, state: null, wsFrame: null };
+      }
+      const roundedIdle = Math.floor(idleSeconds);
+      const prevActive = deskActive;
+
+      if (deskActive === null) {
+        if (autoAwayEnabled && idleSeconds >= awayThresholdSeconds) {
+          deskActive = false;
+          awaySince = now - Math.floor(idleSeconds * 1000);
+          consecutiveActiveSamples = 0;
+        } else {
+          deskActive = true;
+          awaySince = null;
+          consecutiveActiveSamples = idleSeconds < 5 ? 2 : 0;
+        }
+      } else if (deskActive === true) {
+        if (autoAwayEnabled && idleSeconds >= awayThresholdSeconds) {
+          deskActive = false;
+          awaySince = now;
+          consecutiveActiveSamples = 0;
+        }
+      } else {
+        // Currently away: require 2 consecutive < 5s samples to return to desk.
+        if (idleSeconds < 5) {
+          consecutiveActiveSamples += 1;
+          if (consecutiveActiveSamples >= 2) {
+            deskActive = true;
+            awaySince = null;
+          }
+        } else {
+          consecutiveActiveSamples = 0;
+        }
+      }
+
+      const changed = prevActive !== deskActive;
+      const shouldSend = changed || now - lastSentAt >= 45_000;
+      if (shouldSend) lastSentAt = now;
+      const deskState = deskActive ? "at_desk" : "away";
+      const wsFrame = {
+        type: "desk_presence",
+        desk_active: deskActive === true,
+        ...(awaySince ? { away_since: awaySince } : {}),
+        auto_away_enabled: autoAwayEnabled === true,
+        idle_seconds: roundedIdle,
+        source,
+      };
+      return {
+        available: true,
+        changed,
+        shouldSend,
+        state: {
+          desk_active: deskActive === true,
+          desk_state: deskState,
+          away_since: awaySince,
+          idle_seconds: roundedIdle,
+          desk_updated_at: now,
+          source,
+        },
+        wsFrame,
+      };
+    },
+    current() {
+      return { desk_active: deskActive, away_since: awaySince };
+    },
+  };
+}
+
+/** True when an incoming note is an explicit `[STOP]` / `[CANCEL]` cancellation command. */
+export function isStopCommand(rawText) {
+  return /^\s*\[(STOP|CANCEL)\](?:\s|$)/i.test(String(rawText || ""));
+}
+
+/**
+ * Per-session FIFO queue (`Map<sessionKey, Array<Task>>`) serializing headless `--resume` runs
+ * for the same session with 2s burst coalescing and `[STOP]` cancellation (`SIGTERM` via AbortController),
+ * while keeping distinct sessions completely parallel.
+ */
+export function createSessionTaskQueue({
+  coalesceWindowMs = 2000,
+  onQueued = null,
+  nowFn = () => Date.now(),
+} = {}) {
+  const queues = new Map();
+  const active = new Map();
+
+  async function drain(sessionKey) {
+    const queue = queues.get(sessionKey);
+    if (!queue || queue.length === 0) {
+      queues.delete(sessionKey);
+      return;
+    }
+    if (active.has(sessionKey)) return;
+
+    const entry = queue.shift();
+    if (queue.length === 0) queues.delete(sessionKey);
+
+    const controller = new AbortController();
+    const record = { entry, controller, child: null };
+    active.set(sessionKey, record);
+
+    let result;
+    try {
+      result = await entry.run({
+        prompt: entry.prompt,
+        addDirs: entry.addDirs,
+        signal: controller.signal,
+        onChildSpawned: (child) => {
+          record.child = child;
+          if (controller.signal.aborted) {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // ignore
+            }
+          }
+        },
+      });
+    } catch (err) {
+      result = { status: "failed", tool: entry.toolHint || "claude", detail: err?.message || String(err) };
+    } finally {
+      if (active.get(sessionKey) === record) active.delete(sessionKey);
+    }
+
+    if (controller.signal.aborted) {
+      result = { status: "cancelled", tool: result?.tool || entry.toolHint || "claude" };
+    }
+    for (const resolveFn of entry.resolvers) {
+      resolveFn(result);
+    }
+
+    if (queues.has(sessionKey)) {
+      void drain(sessionKey);
+    }
+  }
+
+  return {
+    enqueue(sessionKey, taskSpec, runFn) {
+      const key = String(sessionKey || "__default__");
+      const now = nowFn();
+      const canCoalesce = taskSpec?.coalesce !== false && !taskSpec?.forceNew && !taskSpec?.handoffId;
+
+      if (active.has(key)) {
+        const list = queues.get(key) || [];
+        const tail = list[list.length - 1];
+        if (
+          canCoalesce &&
+          tail &&
+          tail.canCoalesce &&
+          tail.toolHint === (taskSpec?.toolHint || null) &&
+          now - tail.enqueuedAt <= coalesceWindowMs
+        ) {
+          return new Promise((resolve) => {
+            tail.prompt = `${tail.prompt}\n\n${String(taskSpec?.prompt || "").trim()}`.trim();
+            if (Array.isArray(taskSpec?.addDirs) && taskSpec.addDirs.length > 0) {
+              tail.addDirs = [...new Set([...tail.addDirs, ...taskSpec.addDirs])];
+            }
+            tail.enqueuedAt = now;
+            tail.resolvers.push(resolve);
+          });
+        }
+
+        return new Promise((resolve) => {
+          const entry = {
+            prompt: String(taskSpec?.prompt || ""),
+            addDirs: Array.isArray(taskSpec?.addDirs) ? [...taskSpec.addDirs] : [],
+            toolHint: taskSpec?.toolHint || null,
+            canCoalesce,
+            enqueuedAt: now,
+            run: runFn,
+            resolvers: [resolve],
+          };
+          list.push(entry);
+          queues.set(key, list);
+          if (typeof onQueued === "function") {
+            Promise.resolve(onQueued(key, list.length, taskSpec)).catch(() => {});
+          }
+        });
+      }
+
+      return new Promise((resolve) => {
+        const entry = {
+          prompt: String(taskSpec?.prompt || ""),
+          addDirs: Array.isArray(taskSpec?.addDirs) ? [...taskSpec.addDirs] : [],
+          toolHint: taskSpec?.toolHint || null,
+          canCoalesce,
+          enqueuedAt: now,
+          run: runFn,
+          resolvers: [resolve],
+        };
+        queues.set(key, [entry]);
+        void drain(key);
+      });
+    },
+
+    cancel(sessionKey) {
+      const key = String(sessionKey || "__default__");
+      let cancelledQueued = 0;
+      const pending = queues.get(key);
+      if (pending && pending.length > 0) {
+        queues.delete(key);
+        for (const item of pending) {
+          cancelledQueued += item.resolvers.length;
+          for (const resolveFn of item.resolvers) {
+            resolveFn({ status: "cancelled" });
+          }
+        }
+      }
+      const running = active.get(key);
+      let cancelledRunning = false;
+      if (running) {
+        cancelledRunning = true;
+        running.controller.abort();
+        if (running.child) {
+          try {
+            running.child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return { cancelled: cancelledRunning || cancelledQueued > 0, cancelledRunning, cancelledQueued };
+    },
+
+    cancelAll() {
+      const allKeys = new Set([...queues.keys(), ...active.keys()]);
+      for (const k of allKeys) {
+        this.cancel(k);
+      }
+    },
+
+    pendingCount(sessionKey) {
+      return queues.get(String(sessionKey || "__default__"))?.length || 0;
+    },
+
+    isRunning(sessionKey) {
+      return active.has(String(sessionKey || "__default__"));
+    },
+  };
+}
+
+const HEADLESS_RATE_LIMIT_RE =
+  /\b(429|rate limit(?:ed)?|rate_limit_error|too many requests|5[- ]hour (?:limit|cap)|weekly (?:limit|cap)|usage limit|usage_limit_reached|quota exceeded|resource_exhausted|insufficient_quota|credit balance|spending limit|hit your limit|limit reached)\b/i;
+const HEADLESS_OVERLOADED_RE =
+  /\b(529|503|overloaded_error|overloaded|service unavailable|temporarily unavailable|capacity)\b/i;
+const HEADLESS_AUTH_RE =
+  /\b(401|403|authentication_error|invalid_api_key|invalid api key|unauthorized|not logged in|oauth token expired)\b/i;
+
+/**
+ * Classifies headless CLI failures into structured failover buckets:
+ * `rate_limit` (429 / quota / caps), `overloaded` (529 / 503), `auth_error` (401 / 403), or `other`.
+ * Never marks `auth_error` or normal coding failures as failover-eligible.
+ */
+export function classifyHeadlessFailure(detail = "", stdout = "", exitCode = null) {
+  const combined = `${String(detail || "")}\n${String(stdout || "")}`.trim();
+  if (!combined) return { category: "other", failoverEligible: false, exitCode };
+  if (HEADLESS_AUTH_RE.test(combined)) {
+    return { category: "auth_error", failoverEligible: false, exitCode };
+  }
+  if (HEADLESS_OVERLOADED_RE.test(combined)) {
+    return { category: "overloaded", failoverEligible: true, exitCode };
+  }
+  if (HEADLESS_RATE_LIMIT_RE.test(combined)) {
+    return { category: "rate_limit", failoverEligible: true, exitCode };
+  }
+  return { category: "other", failoverEligible: false, exitCode };
+}
+
+export const BACKUP_MODEL_CHAINS = {
+  claude: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
+  codex: ["gpt-5", "gpt-5-mini"],
+  gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
+  opencode: ["claude-sonnet-4-6", "gpt-5-mini"],
+  "grok-build": ["grok-4", "grok-3-mini"],
+};
+
+export const CROSS_HARNESS_FAILOVER_ORDER = ["claude", "codex", "gemini", "opencode", "grok-build"];
+
+/** Picks the next untried Tier 1 backup `--model` within the same harness (preserving `--resume`). */
+export function nextBackupModelForTool(tool, currentModel = null, triedModels = new Set()) {
+  const chain = BACKUP_MODEL_CHAINS[String(tool || "").toLowerCase()];
+  if (!Array.isArray(chain) || chain.length === 0) return null;
+  const tried = new Set([...triedModels].map((m) => String(m || "").toLowerCase()));
+  const cur = String(currentModel || "").trim().toLowerCase();
+  if (cur) tried.add(cur);
+
+  // If the current model matches an entry (by exact name or alias like "opus"/"sonnet"/"pro"), step down to the next tier.
+  let startIdx = cur ? 0 : Math.min(1, chain.length - 1);
+  if (cur) {
+    const idx = chain.findIndex((m) => {
+      const ml = m.toLowerCase();
+      return ml === cur || ml.includes(cur) || cur.includes(ml);
+    });
+    if (idx !== -1) startIdx = idx + 1;
+  }
+
+  for (let i = startIdx; i < chain.length; i++) {
+    const candidate = chain[i];
+    if (!tried.has(candidate.toLowerCase())) return candidate;
+  }
+  return null;
+}
+
+const BRIDGE_SECRET_PATTERNS = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "[REDACTED:PRIVATE_KEY]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
+  [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
+  [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b/g, "[REDACTED:JYNX_TOKEN]"],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
+  [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
+  [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
+  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^:\s/@]+):([^@\s/]+)@/gi, "$1:[REDACTED:PASSWORD]@"],
+];
+
+/** Redacts credentials and tokens before handing context across harnesses. */
+export function redactBridgeSecrets(raw) {
+  let out = String(raw ?? "");
+  for (const [re, rep] of BRIDGE_SECRET_PATTERNS) {
+    out = out.replace(re, rep);
+  }
+  return out;
+}
+
+/** Builds a secret-redacted Tier 2 / phone-handoff prompt with recent turns and optional `git diff --stat`. */
+export function buildSanitizedHandoffPrompt({
+  originalPrompt = "",
+  fromTool = "",
+  failureCategory = "rate_limit",
+  recentTurns = [],
+  summary = "",
+  gitDiffStat = "",
+} = {}) {
+  const fromName = fromTool ? agentDisplayName(fromTool) : "the previous coding agent";
+  const reasonPhrase = failureCategory === "overloaded" ? "provider overload" : "rate or usage limit";
+  const parts = [
+    `Handoff context: ${fromName} hit a ${reasonPhrase}, so you are continuing this session seamlessly.`,
+  ];
+  const cleanSummary = redactBridgeSecrets(String(summary || "").trim()).slice(0, 1200);
+  if (cleanSummary) {
+    parts.push("", `Session summary:\n${cleanSummary}`);
+  }
+  const turns = Array.isArray(recentTurns) ? recentTurns.slice(-8) : [];
+  if (turns.length > 0) {
+    const turnLines = [];
+    for (const t of turns) {
+      const role = String(t?.role || "turn");
+      const text = redactBridgeSecrets(String(t?.text ?? t?.content ?? "").trim()).slice(0, 450);
+      if (text) turnLines.push(`[${role}]: ${text}`);
+    }
+    if (turnLines.length > 0) {
+      parts.push("", "Recent conversation turns:", ...turnLines);
+    }
+  }
+  const cleanStat = redactBridgeSecrets(String(gitDiffStat || "").trim()).slice(0, 1200);
+  if (cleanStat) {
+    parts.push("", "Current git diff --stat:", cleanStat);
+  }
+  const cleanPrompt = redactBridgeSecrets(String(originalPrompt || "").trim());
+  if (cleanPrompt) {
+    parts.push("", `User request:\n${cleanPrompt}`);
+  }
+  return parts.join("\n").slice(0, 6000);
+}
+
+function readGitDiffStatQuiet(cwd, execFileSyncImpl = execFileSync) {
+  if (!cwd) return "";
+  try {
+    return String(execFileSyncImpl("git", ["-C", cwd, "diff", "--stat"], { encoding: "utf8", timeout: 1000 }) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Fetches a single-use phone-authorized failover handoff via `GET /v1/agent/handoffs/:id`. */
+export async function fetchAgentHandoff({ url, key, handoffId, fetchImpl = globalThis.fetch } = {}) {
+  const base = apiBaseFromMcpUrl(url);
+  const id = String(handoffId || "").trim();
+  if (!base || !key || !id || typeof fetchImpl !== "function") return null;
+  try {
+    const res = await fetchImpl(`${base}/v1/agent/handoffs/${encodeURIComponent(id)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Executes a headless task with automatic 2-tier failover on `429`/`529`/quota errors:
+ *   - Tier 1: retry same harness with backup `--model` preserving `--resume <sid>`
+ *   - Tier 2: cross-harness failover to next available binary with sanitized handoff summary + `jynx.tell`
+ */
+export async function runHeadlessWithFailover({
+  taskOpts,
+  runHeadlessTaskImpl,
+  findBackupBinaryImpl = null,
+  onStatus = null,
+  onTell = null,
+  execFileSyncImpl = execFileSync,
+  enableFailover = true,
+} = {}) {
+  const primary = await runHeadlessTaskImpl(taskOpts);
+  if (taskOpts?.signal?.aborted || primary?.status === "cancelled") {
+    return { status: "cancelled", tool: primary?.tool || taskOpts?.preferredTool || "claude" };
+  }
+  if (!enableFailover || !primary || primary.status !== "failed") {
+    return primary;
+  }
+  const cls = classifyHeadlessFailure(primary.detail, primary.full, primary.exitCode);
+  if (!cls.failoverEligible) {
+    return primary;
+  }
+
+  const primaryTool = primary.tool || taskOpts.preferredTool || "claude";
+  const reasonPhrase = cls.category === "overloaded" ? "provider overload" : "rate limit";
+
+  // Tier 1: Same-harness backup --model preserving --resume continuity
+  const backupModel = nextBackupModelForTool(primaryTool, taskOpts.controlMeta?.model || null);
+  let lastFailure = primary;
+  if (backupModel) {
+    if (typeof onStatus === "function") {
+      await Promise.resolve(onStatus(`Switching to ${backupModel}`)).catch(() => {});
+    }
+    const tier1Meta = { ...(taskOpts.controlMeta || {}), model: backupModel };
+    const tier1Outcome = await runHeadlessTaskImpl({
+      ...taskOpts,
+      preferredTool: primaryTool,
+      controlMeta: tier1Meta,
+    });
+    if (tier1Outcome && tier1Outcome.status === "completed") {
+      return {
+        ...tier1Outcome,
+        failedOver: {
+          tier: 1,
+          fromTool: primaryTool,
+          toTool: primaryTool,
+          toModel: backupModel,
+          category: cls.category,
+        },
+      };
+    }
+    if (tier1Outcome && tier1Outcome.status !== "failed") {
+      return tier1Outcome;
+    }
+    if (tier1Outcome) {
+      const t1Cls = classifyHeadlessFailure(tier1Outcome.detail, tier1Outcome.full, tier1Outcome.exitCode);
+      lastFailure = tier1Outcome;
+      if (!t1Cls.failoverEligible) return tier1Outcome;
+    }
+  }
+
+  // Tier 2: Cross-harness failover with sanitized handoff summary + jynx.tell announcement
+  let backupHarness = null;
+  for (const candidateTool of CROSS_HARNESS_FAILOVER_ORDER) {
+    if (candidateTool === primaryTool) continue;
+    const found =
+      typeof findBackupBinaryImpl === "function"
+        ? findBackupBinaryImpl(candidateTool)
+        : findHeadlessBinary({ preferredTool: candidateTool });
+    if (found && found.tool === candidateTool) {
+      backupHarness = found;
+      break;
+    }
+  }
+  if (!backupHarness) {
+    return lastFailure;
+  }
+
+  const fromDisplay = agentDisplayName(primaryTool);
+  const toDisplay = agentDisplayName(backupHarness.tool);
+  if (typeof onTell === "function") {
+    await Promise.resolve(
+      onTell({
+        spoken: `${fromDisplay} hit a ${reasonPhrase}, so I am handing this off to ${toDisplay}.`,
+        text: `Cross-harness failover (${cls.category}): ${primaryTool} -> ${backupHarness.tool}.`,
+        tone: "heads_up",
+      }),
+    ).catch(() => {});
+  }
+  if (typeof onStatus === "function") {
+    await Promise.resolve(onStatus(`Handing off to ${toDisplay}`)).catch(() => {});
+  }
+
+  const diffStat = readGitDiffStatQuiet(taskOpts.workingDirectory, execFileSyncImpl);
+  const handoffPrompt = buildSanitizedHandoffPrompt({
+    originalPrompt: taskOpts.prompt,
+    fromTool: primaryTool,
+    failureCategory: cls.category,
+    gitDiffStat: diffStat,
+  });
+  const strippedMeta = taskOpts.controlMeta
+    ? Object.fromEntries(Object.entries(taskOpts.controlMeta).filter(([k]) => k !== "model"))
+    : null;
+  const tier2Outcome = await runHeadlessTaskImpl({
+    ...taskOpts,
+    prompt: handoffPrompt,
+    preferredTool: backupHarness.tool,
+    forceNew: true,
+    controlMeta: strippedMeta && Object.keys(strippedMeta).length > 0 ? strippedMeta : null,
+  });
+  if (tier2Outcome && tier2Outcome.status === "completed") {
+    return {
+      ...tier2Outcome,
+      failedOver: {
+        tier: 2,
+        fromTool: primaryTool,
+        toTool: backupHarness.tool,
+        toModel: null,
+        category: cls.category,
+      },
+    };
+  }
+  return tier2Outcome || lastFailure;
+}
+
 export function createBridgeController({
   plat = platform(),
   home = homedir(),
@@ -2916,6 +3581,10 @@ export function createBridgeController({
   keepAwakeOnlyWhileActive = true,
   waitSeconds = 15,
   awaitHeadlessTasks = true,
+  enableFailover = true,
+  coalesceWindowMs = 2000,
+  autoAwayEnabled = true,
+  awayThresholdSeconds = 120,
   configPath = defaultConfigPath(home),
   projectsPath,
   allowlistPath,
@@ -2924,6 +3593,8 @@ export function createBridgeController({
   detectActiveToolsImpl = () => detectActiveTools({ plat }),
   launchInTerminalImpl = (req) => launchInTerminal(req, { plat }),
   runHeadlessTaskImpl = (opts) => runHeadlessVoiceTask({ ...opts, plat, home, sessionsPath }),
+  findBackupBinaryImpl = (tool) => findHeadlessBinary({ preferredTool: tool, plat, home }),
+  readIdleSecondsImpl = () => readSystemIdleSeconds({ plat }),
   execFlowScriptImpl = (action, allowlist, opts) => executeFlowScript(action, allowlist, { ...opts, plat }),
   sendIMessageImpl = (action, allowlist, opts) => sendIMessage(action, allowlist, { ...opts, plat }),
   spawnImpl = spawn,
@@ -2936,6 +3607,20 @@ export function createBridgeController({
   const seenNoteIds = new Set();
   const devicePhrase = defaultDevicePhrase(plat);
   const companionName = `Jynx ${sessionName}`;
+  const sessionQueue = createSessionTaskQueue({
+    coalesceWindowMs,
+    onQueued: async (_key, count, spec) => {
+      if (!spec?.cfg || !spec?.reportSession) return;
+      await callMcpTool({
+        url: spec.cfg.url,
+        key: spec.cfg.key,
+        tool: "status",
+        args: { doing: `Queued (${count} waiting)`, session: spec.reportSession },
+        fetchImpl,
+      }).catch(() => {});
+    },
+  });
+  const deskPresence = createDeskPresenceState({ awayThresholdSeconds, autoAwayEnabled, plat });
 
   let phoneLive = false;
   let activeLocalTools = [];
@@ -3017,6 +3702,89 @@ export function createBridgeController({
         }
       }
       const noteSession = typeof note.session === "string" ? note.session.trim() : "";
+      const noteSessionId = typeof note.session_id === "string" ? note.session_id.trim() : "";
+      const notePriority = note.priority === "steer" ? "steer" : "queue";
+      const noteHandoffId = typeof note.handoff_id === "string" ? note.handoff_id.trim() : "";
+
+      if (isStopCommand(text)) {
+        const stopKey = noteSessionId || noteSession || readHeadlessContinuity(home)?.id || sessionName;
+        const cancelRes = sessionQueue.cancel(stopKey);
+        await callMcpTool({
+          url: cfg.url,
+          key: cfg.key,
+          tool: "status",
+          args: { doing: "", session: noteSession || sessionName },
+          fetchImpl,
+        }).catch(() => {});
+        await callMcpTool({
+          url: cfg.url,
+          key: cfg.key,
+          tool: "tell",
+          args: {
+            spoken: cancelRes.cancelled ? "Stopped the running task." : "No active task was running for that session.",
+            session: noteSession || sessionName,
+          },
+          fetchImpl,
+        }).catch(() => {});
+        handled.push({ kind: "stop", sessionKey: stopKey, ...cancelRes });
+        continue;
+      }
+
+      if (noteHandoffId) {
+        const handoff = await fetchAgentHandoff({ url: cfg.url, key: cfg.key, handoffId: noteHandoffId, fetchImpl });
+        if (!handoff) {
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: {
+              spoken: "That session handoff expired or could not be found.",
+              session: noteSession || sessionName,
+              tone: "heads_up",
+            },
+            fetchImpl,
+          }).catch(() => {});
+          handled.push({ kind: "handoff", handoffId: noteHandoffId, status: "not_found" });
+          continue;
+        }
+        const payload = handoff.payload && typeof handoff.payload === "object" ? handoff.payload : handoff;
+        const turns = Array.isArray(payload.turns) ? payload.turns : [];
+        const handoffPrompt = buildSanitizedHandoffPrompt({
+          originalPrompt: text || payload.prompt || "Continue from the previous session.",
+          fromTool: payload.source_tool || handoff.source_agent_id || "",
+          failureCategory: payload.reason || "rate_limit",
+          recentTurns: turns,
+          summary: payload.summary || "",
+        });
+        const targetSess = handoff.target_session || noteSession || handoff.source_session || null;
+        const toolHint = payload.target_tool || toolFromSpoken(text) || null;
+        const workDir =
+          payload.cwd && isPathInsideApprovedRoots(payload.cwd, projects.map((p) => p.path))
+            ? payload.cwd
+            : projects[0]?.path || null;
+        const taskPromise = dispatchHeadlessTask({
+          cfg,
+          prompt: handoffPrompt,
+          targetSession: targetSess,
+          sessionId: noteSessionId || null,
+          handoffId: noteHandoffId,
+          toolHint,
+          forceNew: true,
+          persistSession: true,
+          workingDirectory: workDir,
+          personaHint,
+          projects,
+        }).catch((err) => {
+          logger(`Handoff headless task error: ${err?.message || err}`);
+          return { status: "failed", tool: toolHint || "claude", detail: String(err?.message || err) };
+        });
+        if (awaitHeadlessTasks) {
+          handled.push({ kind: "handoff", handoffId: noteHandoffId, outcome: await taskPromise });
+        } else {
+          handled.push({ kind: "handoff", handoffId: noteHandoffId, background: true });
+        }
+        continue;
+      }
 
       if (isHarnessAutomationRunCommand(text)) {
         const req = parseHarnessAutomationRunCommand(text, {
@@ -3201,6 +3969,8 @@ export function createBridgeController({
             cfg,
             prompt: `${parsed.prompt || "Please examine the attached files."}${attSuffix}`,
             targetSession: parsed.sessionName || noteSession || null,
+            sessionId: noteSessionId || null,
+            priority: notePriority,
             toolHint: parsed.toolHint,
             forceNew: parsed.forceNew,
             persistSession: true,
@@ -3231,6 +4001,23 @@ export function createBridgeController({
           const ok = launchInTerminalImpl(effectiveReq);
           const toolDisplay = agentDisplayName(effectiveReq.tool);
           if (ok) {
+            try {
+              const markerPath = join(home, ".jynx", "phone-driven.json");
+              mkdirSync(dirname(markerPath), { recursive: true });
+              const raw = existsSync(markerPath) ? JSON.parse(readFileSync(markerPath, "utf8")) : { sessions: {} };
+              const sessions = raw && typeof raw.sessions === "object" && raw.sessions ? { ...raw.sessions } : {};
+              const ts = Date.now();
+              const cutoff = ts - 6 * 60 * 60 * 1000;
+              for (const [k, v] of Object.entries(sessions)) {
+                if (typeof v !== "number" || v < cutoff) delete sessions[k];
+              }
+              if (effectiveReq.project?.name) sessions[`project:${String(effectiveReq.project.name).toLowerCase()}`] = ts;
+              if (effectiveReq.project?.path) sessions[`cwd:${effectiveReq.project.path}`] = ts;
+              sessions["__last_phone_launch__"] = ts;
+              writeFileSync(markerPath, JSON.stringify({ updated_at: ts, sessions }, null, 2));
+            } catch {
+              // Best-effort marker only.
+            }
             await callMcpTool({
               url: cfg.url,
               key: cfg.key,
@@ -3262,6 +4049,8 @@ export function createBridgeController({
               cfg,
               prompt: `${parsed.prompt || "Please examine the attached files."}${attSuffix}`,
               targetSession: noteSession || null,
+              sessionId: noteSessionId || null,
+              priority: notePriority,
               toolHint: null,
               forceNew: parsed.forceNew,
               persistSession: true,
@@ -3424,13 +4213,35 @@ export function createBridgeController({
       let lastPresenceWrite = 0;
       let queue = Promise.resolve();
 
-      const writePresenceCache = () => {
+      const writePresenceCache = (deskUpdate = null) => {
         try {
           const dir = dirname(configPath);
+          const cacheFile = join(dir, "presence-cache.json");
+          let existing = null;
+          try {
+            if (existsSync(cacheFile) && !lstatSync(cacheFile).isSymbolicLink()) {
+              const parsed = JSON.parse(readFileSync(cacheFile, "utf8"));
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+            }
+          } catch {
+            existing = null;
+          }
           mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const nextDesk = deskUpdate
+            ? {
+                desk_state: deskUpdate.desk_state,
+                idle_seconds: deskUpdate.idle_seconds,
+                desk_updated_at: deskUpdate.desk_updated_at,
+              }
+            : {
+                ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
+                ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
+                ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
+              };
           writeFileSync(
-            join(dir, "presence-cache.json"),
+            cacheFile,
             JSON.stringify({
+              ...nextDesk,
               url: String(cfg.url || ""),
               phone_live: phoneLive === true,
               phone_connected: phoneConnected === true,
@@ -3444,6 +4255,31 @@ export function createBridgeController({
           // Non-fatal.
         }
       };
+
+      const sampleAndReportDeskPresence = () => {
+        if (typeof readIdleSecondsImpl !== "function") return;
+        let idle;
+        try {
+          idle = readIdleSecondsImpl();
+        } catch {
+          idle = null;
+        }
+        const sampled = deskPresence.sample(idle, Date.now());
+        if (!sampled.available || !sampled.state) return;
+        writePresenceCache(sampled.state);
+        if (sampled.shouldSend && socket.readyState === 1) {
+          try {
+            socket.send(JSON.stringify(sampled.wsFrame));
+          } catch {
+            // Ignore send error.
+          }
+        }
+      };
+
+      const deskTimer = setInterval(() => {
+        if (!stopped && sawHello) sampleAndReportDeskPresence();
+      }, 15_000);
+      deskTimer.unref?.();
 
       const localTimer = setInterval(() => {
         activeLocalTools = detectActiveToolsImpl();
@@ -3480,6 +4316,7 @@ export function createBridgeController({
       const finish = (code, reason) => {
         if (settled) return;
         settled = true;
+        clearInterval(deskTimer);
         clearInterval(localTimer);
         clearInterval(pingTimer);
         if (activeSocket === socket) activeSocket = null;
@@ -3526,6 +4363,7 @@ export function createBridgeController({
           phoneLive = frame.phone_live === true;
           phoneConnected = frame.phone_connected === true;
           writePresenceCache();
+          sampleAndReportDeskPresence();
           activeLocalTools = detectActiveToolsImpl();
           syncSleepGuard();
           latestPending = parsePendingQuestions(frame);
@@ -3574,108 +4412,172 @@ export function createBridgeController({
     });
   }
 
-  async function dispatchHeadlessTask({ cfg, prompt, targetSession, toolHint, forceNew, persistSession = true, addDirs = [], workingDirectory = null, personaHint, projects, controlMeta = null }) {
-    const short = shortTaskLabel(prompt);
+  async function dispatchHeadlessTask({
+    cfg,
+    prompt,
+    targetSession,
+    sessionId = null,
+    priority = "queue",
+    handoffId = null,
+    toolHint,
+    forceNew,
+    persistSession = true,
+    addDirs = [],
+    workingDirectory = null,
+    personaHint,
+    projects,
+    controlMeta = null,
+  }) {
     const workDir = workingDirectory || controlMeta?.project?.path || projects[0]?.path || null;
     const continuity = !forceNew && !targetSession ? readHeadlessContinuity(home) : null;
     const resolvedSession = targetSession || continuity?.name || deriveCanonicalHeadlessTitle(prompt);
     const reportSession = resolvedSession && resolvedSession !== sessionName ? resolvedSession : deriveCanonicalHeadlessTitle(prompt);
-    logger(`Running voice task: ${short}`);
+    const queueKey = sessionId || targetSession || (forceNew ? `new:${randomUUID()}` : continuity?.id || reportSession);
 
-    await callMcpTool({
-      url: cfg.url,
-      key: cfg.key,
-      tool: "status",
-      args: { doing: `working on ${short}`, session: reportSession },
-      fetchImpl,
-    });
+    return sessionQueue.enqueue(
+      queueKey,
+      {
+        cfg,
+        reportSession,
+        prompt,
+        addDirs,
+        toolHint,
+        forceNew,
+        handoffId,
+        priority,
+      },
+      async ({ prompt: effectivePrompt, addDirs: effectiveDirs, signal, onChildSpawned }) => {
+        const short = shortTaskLabel(effectivePrompt);
+        logger(`Running voice task: ${short}`);
 
-    const outcome = await runHeadlessTaskImpl({
-      prompt,
-      workingDirectory: workDir,
-      sessionName: targetSession || resolvedSession,
-      preferredTool: toolHint,
-      forceNew,
-      persistSession,
-      addDirs,
-      personaHint,
-      controlMeta,
-      approvedProjects: projects,
-      approvedProjectPaths: projects.map((p) => p.path),
-      companionName,
-      timeoutSeconds: 90,
-      onStatus: (doing) =>
-        callMcpTool({
+        await callMcpTool({
           url: cfg.url,
           key: cfg.key,
           tool: "status",
-          args: { doing, session: reportSession },
+          args: { doing: `working on ${short}`, session: reportSession },
           fetchImpl,
-        }),
-    });
+        });
 
-    await callMcpTool({
-      url: cfg.url,
-      key: cfg.key,
-      tool: "status",
-      args: { doing: "", session: reportSession },
-      fetchImpl,
-    });
+        const outcome = await runHeadlessWithFailover({
+          enableFailover,
+          findBackupBinaryImpl,
+          runHeadlessTaskImpl,
+          onStatus: (doing) =>
+            callMcpTool({
+              url: cfg.url,
+              key: cfg.key,
+              tool: "status",
+              args: { doing, session: reportSession },
+              fetchImpl,
+            }),
+          onTell: (tellArgs) =>
+            callMcpTool({
+              url: cfg.url,
+              key: cfg.key,
+              tool: "tell",
+              args: { ...tellArgs, session: reportSession },
+              fetchImpl,
+            }),
+          taskOpts: {
+            prompt: effectivePrompt,
+            workingDirectory: workDir,
+            sessionName: targetSession || resolvedSession,
+            sessionId: sessionId || null,
+            preferredTool: toolHint,
+            forceNew,
+            persistSession,
+            addDirs: effectiveDirs,
+            personaHint,
+            controlMeta,
+            approvedProjects: projects,
+            approvedProjectPaths: projects.map((p) => p.path),
+            companionName,
+            timeoutSeconds: 90,
+            signal,
+            onChildSpawned,
+            onStatus: (doing) =>
+              callMcpTool({
+                url: cfg.url,
+                key: cfg.key,
+                tool: "status",
+                args: { doing, session: reportSession },
+                fetchImpl,
+              }),
+          },
+        });
 
-    if (outcome.status === "completed") {
-      logger(`Answered via ${agentDisplayName(outcome.tool)}: ${short}`);
-      await callMcpTool({
-        url: cfg.url,
-        key: cfg.key,
-        tool: "tell",
-        args: { spoken: outcome.spoken, text: outcome.full, session: reportSession },
-        fetchImpl,
-      });
-    } else if (outcome.status === "noAgentInstalled") {
-      logger("No local CLI coding agent installed for headless task.");
-      await callMcpTool({
-        url: cfg.url,
-        key: cfg.key,
-        tool: "tell",
-        args: {
-          spoken: `I received your request on ${devicePhrase}, but no local coding CLI like Claude Code or Codex is installed to run it headlessly.`,
-          session: reportSession,
-        },
-        fetchImpl,
-      });
-    } else if (outcome.status === "timedOut") {
-      const toolDisplay = agentDisplayName(outcome.tool);
-      logger(`Timed out (${toolDisplay}): ${short}`);
-      await callMcpTool({
-        url: cfg.url,
-        key: cfg.key,
-        tool: "tell",
-        args: {
-          spoken: `${toolDisplay} on ${devicePhrase} took too long on that request and timed out.`,
-          session: reportSession,
-        },
-        fetchImpl,
-      });
-    } else {
-      const toolDisplay = agentDisplayName(outcome.tool);
-      logger(`Failed (${toolDisplay}): ${outcome.detail || "unknown error"}`);
-      await callMcpTool({
-        url: cfg.url,
-        key: cfg.key,
-        tool: "tell",
-        args: {
-          spoken: `${toolDisplay} on ${devicePhrase} ran into an error trying to handle that request.`,
-          text: `Error running ${toolDisplay} for "${prompt}": ${outcome.detail || "unknown error"}`,
-          session: reportSession,
-        },
-        fetchImpl,
-      });
-    }
-    return outcome;
+        await callMcpTool({
+          url: cfg.url,
+          key: cfg.key,
+          tool: "status",
+          args: { doing: "", session: reportSession },
+          fetchImpl,
+        });
+
+        if (outcome.status === "completed") {
+          const failoverNote = outcome.failedOver
+            ? outcome.failedOver.tier === 1
+              ? ` (switched to ${outcome.failedOver.toModel} after ${outcome.failedOver.category.replace("_", " ")})`
+              : ` (handed off to ${agentDisplayName(outcome.failedOver.toTool)})`
+            : "";
+          logger(`Answered via ${agentDisplayName(outcome.tool)}${failoverNote}: ${short}`);
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: { spoken: outcome.spoken, text: outcome.full, session: reportSession },
+            fetchImpl,
+          });
+        } else if (outcome.status === "cancelled") {
+          logger(`Cancelled voice task: ${short}`);
+        } else if (outcome.status === "noAgentInstalled") {
+          logger("No local CLI coding agent installed for headless task.");
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: {
+              spoken: `I received your request on ${devicePhrase}, but no local coding CLI like Claude Code or Codex is installed to run it headlessly.`,
+              session: reportSession,
+            },
+            fetchImpl,
+          });
+        } else if (outcome.status === "timedOut") {
+          const toolDisplay = agentDisplayName(outcome.tool);
+          logger(`Timed out (${toolDisplay}): ${short}`);
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: {
+              spoken: `${toolDisplay} on ${devicePhrase} took too long on that request and timed out.`,
+              session: reportSession,
+            },
+            fetchImpl,
+          });
+        } else {
+          const toolDisplay = agentDisplayName(outcome.tool);
+          logger(`Failed (${toolDisplay}): ${outcome.detail || "unknown error"}`);
+          await callMcpTool({
+            url: cfg.url,
+            key: cfg.key,
+            tool: "tell",
+            args: {
+              spoken: `${toolDisplay} on ${devicePhrase} ran into an error trying to handle that request.`,
+              text: `Error running ${toolDisplay} for "${effectivePrompt}": ${outcome.detail || "unknown error"}`,
+              session: reportSession,
+            },
+            fetchImpl,
+          });
+        }
+        return outcome;
+      },
+    );
   }
 
   function stop() {
     stopped = true;
+    sessionQueue.cancelAll();
     if (activeSocket) {
       try {
         activeSocket.close(1000, "stopping");
@@ -3687,7 +4589,7 @@ export function createBridgeController({
     sleepGuard.setActive(false);
   }
 
-  return { pollOnce, runWebSocketOnce, stop, sleepGuard };
+  return { pollOnce, runWebSocketOnce, stop, sleepGuard, sessionQueue };
 }
 
 export async function runBridgeLoop(options = {}) {

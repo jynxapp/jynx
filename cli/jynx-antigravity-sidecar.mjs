@@ -40,10 +40,21 @@ function normalizeName(s) {
     .trim();
 }
 
-/** Reads Antigravity's Jynx MCP connection strictly from Antigravity's own config or harness-keys.json (never ~/.jynx/config.json). */
+/** Reads Antigravity's Jynx MCP connection strictly from ~/.jynx/keys/antigravity.json or Antigravity's own config (never companion/config.json). */
 export function loadConnection(home = homedir()) {
   if (process.env.JYNX_URL && process.env.JYNX_KEY) {
     return { url: process.env.JYNX_URL.trim(), key: process.env.JYNX_KEY.trim() };
+  }
+  const keyFile = join(home, ".jynx", "keys", "antigravity.json");
+  try {
+    if (existsSync(keyFile) && !lstatSync(keyFile).isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(keyFile, "utf8"));
+      if (parsed?.url && parsed?.key) {
+        return { url: String(parsed.url).trim(), key: String(parsed.key).trim() };
+      }
+    }
+  } catch {
+    // Ignore corrupt key file; check native MCP config next.
   }
   const mcpPath = join(home, ".gemini", "config", "mcp_config.json");
   try {
@@ -236,11 +247,11 @@ function friendlyLiveSessionName(raw) {
     const before = s;
     s = s
       .replace(/^voice\s*:\s*/i, "")
-      .replace(/^(?:pr|pull request|issue)\s*#?\d+\s*[:\-–—]?\s*/i, "")
-      .replace(/^#\d+\s*[:\-–—]?\s*/i, "")
-      .replace(/^[A-Z]{2,8}-\d+\s*[:\-–—]?\s*/, "")
-      .replace(/^\([^)]{1,30}\)\s*[:\-–—]?\s*/, "")
-      .replace(/^\[[^\]]{1,30}\]\s*[:\-–—]?\s*/, "")
+      .replace(/^(?:pr|pull request|issue)\s*#?\d+\s*[:\-\u2013\u2014]?\s*/i, "")
+      .replace(/^#\d+\s*[:\-\u2013\u2014]?\s*/i, "")
+      .replace(/^[A-Z]{2,8}-\d+\s*[:\-\u2013\u2014]?\s*/, "")
+      .replace(/^\([^)]{1,30}\)\s*[:\-\u2013\u2014]?\s*/, "")
+      .replace(/^\[[^\]]{1,30}\]\s*[:\-\u2013\u2014]?\s*/, "")
       .replace(/^(?:feat|fix|chore|refactor|docs|test|ci|build|perf|style|revert)(?:\([^)]+\))?\s*[:/]\s*/i, "")
       .replace(/^[a-z0-9_-]+(?:\s*,\s*[a-z0-9_-]+){0,3}\s*:\s*/i, "")
       .trim();
@@ -257,7 +268,7 @@ function friendlyLiveSessionName(raw) {
       words.pop();
     }
   }
-  let clean = words.join(" ").replace(/[:,\-–—]+$/, "").trim();
+  let clean = words.join(" ").replace(/[:,\-\u2013\u2014]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
   clean = clean[0].toUpperCase() + clean.slice(1);
   if (clean.length <= 40) return clean;
@@ -395,6 +406,7 @@ export async function resolveActiveProjectTarget(
 export async function createAntigravityConversation({
   prompt,
   title = "",
+  model = "",
   projectId = "",
   environmentId = "",
   env = process.env,
@@ -411,6 +423,7 @@ export async function createAntigravityConversation({
     if (environmentId) body.environmentId = String(environmentId);
   }
   if (title) body.title = String(title);
+  if (model) body.model = String(model);
 
   try {
     const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/CreateConversation`, {
@@ -520,14 +533,14 @@ export async function deleteAntigravityConversation(convId, { env = process.env,
 
 function removeAntigravitySessionEntry(convId, home = homedir()) {
   if (!convId) return;
-  const regPath = join(home, ".jynx", "sessions.json");
   try {
-    if (!existsSync(regPath)) return;
-    const doc = JSON.parse(readFileSync(regPath, "utf8"));
-    if (doc?.sessions && typeof doc.sessions === "object" && doc.sessions[`antigravity:${convId}`]) {
-      delete doc.sessions[`antigravity:${convId}`];
-      writeFileSync(regPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
-    }
+    updateSessionsRegistryLocked(home, (doc) => {
+      if (doc?.sessions && typeof doc.sessions === "object" && doc.sessions[`antigravity:${convId}`]) {
+        delete doc.sessions[`antigravity:${convId}`];
+        return true;
+      }
+      return false;
+    });
   } catch {
     // Non-fatal.
   }
@@ -931,7 +944,7 @@ export function shortStatus(rawText) {
 }
 
 /** Wraps the user's spoken words into a crisp prompt that guarantees a spoken Jynx reply back to AirPods. */
-export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, attachmentLines = []) {
+export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, attachmentLines = [], { priority = "queue", handoffContext = "" } = {}) {
   const cleaned = String(rawText || "").replace(/^\[NEW_SESSION\]\s*/i, "").trim();
   const effectiveLabel = !isPlaceholderSessionName(sessionLabel) ? String(sessionLabel).trim() : "";
   const sessionHint = effectiveLabel
@@ -955,9 +968,15 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, att
     Array.isArray(attachmentLines) && attachmentLines.length > 0
       ? ["", "Attached images/files from user (saved locally, inspect via read_file):", ...attachmentLines]
       : [];
+  const header =
+    priority === "steer"
+      ? "Mid-flight steering from the user via Jynx AirPods (apply immediately):"
+      : "Live voice request from the user via Jynx AirPods:";
+  const handoffSection = handoffContext ? ["", "Session handoff context:", handoffContext] : [];
   return [
-    "Live voice request from the user via Jynx AirPods:",
+    header,
     `"${cleaned}"`,
+    ...handoffSection,
     ...attachmentSection,
     "",
     "Instructions:",
@@ -980,7 +999,9 @@ export function deriveCanonicalSessionTitle(rawText) {
   cleaned = cleaned
     .replace(/^(?:hey|hi|hello)\s+(?:jynx|antigravity)[,!\s]+/i, "")
     .replace(/^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?/i, "")
+    .replace(/^(?:start|open|create)\s+a\s+(?:new|fresh)\s+(?:session|chat|thread|conversation)(?:\s+(?:and|to|for|about))?\s+/i, "")
     .replace(/^(?:help\s+me\s+|i\s+want\s+you\s+to\s+)/i, "")
+    .replace(/[,.;:!?]+$/g, "")
     .trim();
   const title = friendlyLiveSessionName(cleaned || "Antigravity Chat");
   return isPlaceholderSessionName(title) ? "Voice Request" : title;
@@ -1115,9 +1136,37 @@ function saveLastState(state) {
   }
 }
 
-const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+/** Records a recent phone-driven session so harness hooks forward permissions to Jynx. */
+export function markSessionPhoneDriven(sessionId = "", { home = homedir(), now = Date.now() } = {}) {
+  try {
+    const dir = join(home, ".jynx");
+    const file = join(dir, "phone-driven.json");
+    let data = { last_dispatch_at: now, sessions: {} };
+    if (existsSync(file) && !lstatSync(file).isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        data.sessions = parsed.sessions && typeof parsed.sessions === "object" ? { ...parsed.sessions } : {};
+      }
+    }
+    // Prune entries older than 30 minutes to keep the file tiny.
+    const cutoff = now - 30 * 60_000;
+    for (const [k, ts] of Object.entries(data.sessions)) {
+      if (typeof ts !== "number" || ts < cutoff) delete data.sessions[k];
+    }
+    if (sessionId) data.sessions[String(sessionId)] = now;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
+const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/@\[\]-]{1,80}$/;
 const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
 const PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+/** Strict whitelist of allowed keys inside `control_meta` (mirrors server/src/index.ts). */
+export const CONTROL_META_KEYS = new Set(["model", "effort", "mode_values", "project_id", "plugin", "command"]);
 
 /** Strictly validates `control_meta.effort` (`^[a-zA-Z0-9._-]{1,32}$`, rejecting leading `-` and `..`). */
 export function isValidSidecarEffort(value) {
@@ -1164,18 +1213,26 @@ const UNSAFE_REMOTE_MODE_KEYS = new Set([
 ]);
 
 function loadApprovedProjectsForSidecar(home = homedir()) {
+  const seen = new Set();
+  const merged = [];
   for (const file of [join(home, ".jynx", "bridge-projects.json"), join(home, ".jynx", "mac-projects.json")]) {
     try {
       if (!existsSync(file) || lstatSync(file).isSymbolicLink()) continue;
       const parsed = JSON.parse(readFileSync(file, "utf8"));
       if (Array.isArray(parsed)) {
-        return parsed.filter((p) => p && typeof p.name === "string" && typeof p.path === "string");
+        for (const p of parsed) {
+          if (!p || typeof p.name !== "string" || typeof p.path !== "string") continue;
+          const key = `${p.name.toLowerCase()}::${p.path}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(p);
+        }
       }
     } catch {
       // Ignore corrupt file.
     }
   }
-  return [];
+  return merged;
 }
 
 /** Validates Phase 2 control_meta strictly against allowlist regexes and user-approved projects. */
@@ -1193,11 +1250,17 @@ export function validateSidecarControlMeta(rawMeta, { home = homedir() } = {}) {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
     return { ok: false, reason: "invalid_control_meta" };
   }
+  for (const key of Object.keys(meta)) {
+    if (key === "project" && meta.project_id) continue;
+    if (!CONTROL_META_KEYS.has(key)) {
+      return { ok: false, reason: "unknown_control_meta_key" };
+    }
+  }
   const out = {};
   for (const field of ["model", "plugin", "command"]) {
     if (meta[field] !== undefined && meta[field] !== null && meta[field] !== "") {
       const v = String(meta[field]).trim();
-      if (v.startsWith("-") || !CONTROL_TOKEN_RE.test(v)) {
+      if (v.startsWith("-") || v.includes("..") || !CONTROL_TOKEN_RE.test(v)) {
         return { ok: false, reason: `invalid_${field}` };
       }
       out[field] = v;
@@ -1343,10 +1406,307 @@ export async function materializeSidecarNoteAttachments(note, conn, { home = hom
   return lines;
 }
 
-async function dispatchToAntigravity(rawText, targetSession, lastState, persona = null, conn = null, controlMeta = null, attachmentLines = []) {
+/**
+ * Queries the local Antigravity Language Server (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`)
+ * for available models and live `quotaInfo.remainingFraction` values.
+ */
+export async function fetchAntigravityModelQuotas({ env = process.env, fetchImpl = fetch } = {}) {
+  const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!addr || !csrf || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(addr) || typeof fetchImpl !== "function") {
+    return null;
+  }
+  const headers = {
+    "Content-Type": "application/json",
+    "Connect-Protocol-Version": "1",
+    "x-antigravity-csrf-token": csrf,
+  };
+  for (const method of [
+    "exa.language_server_pb.LanguageServerService/GetUserStatus",
+    "exa.language_server_pb.LanguageServerService/GetCommandModelConfigs",
+  ]) {
+    try {
+      const res = await fetchImpl(`http://${addr}/${method}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({}),
+        signal: AbortSignal.timeout(2_500),
+      });
+      if (!res.ok) {
+        if (res.status !== 404 && res.status !== 405 && res.status !== 501) return null;
+        continue;
+      }
+      const data = await res.json();
+      const list =
+        data?.userStatus?.cascadeModelConfigData?.clientModelConfigs ??
+        data?.cascadeModelConfigData?.clientModelConfigs ??
+        data?.clientModelConfigs ??
+        data?.models;
+      if (!Array.isArray(list)) return null;
+      const defaultId = String(
+        data?.userStatus?.cascadeModelConfigData?.defaultOverrideModelConfig?.modelOrAlias?.model ||
+          data?.defaultModel ||
+          "",
+      ).trim();
+      const models = [];
+      for (const cfg of list) {
+        if (!cfg || typeof cfg !== "object") continue;
+        const rawId = String(
+          cfg?.modelOrAlias?.model ||
+            cfg?.modelOrAlias?.alias ||
+            cfg?.modelId ||
+            cfg?.id ||
+            cfg?.model ||
+            "",
+        ).trim();
+        if (!rawId) continue;
+        const rawFrac =
+          cfg?.quotaInfo?.remainingFraction ??
+          cfg?.quotaRemaining ??
+          cfg?.quota_remaining ??
+          cfg?.remainingFraction;
+        const remainingFraction = typeof rawFrac === "number" && Number.isFinite(rawFrac) ? rawFrac : null;
+        models.push({
+          id: rawId,
+          label: String(cfg.label || cfg.displayName || rawId).trim(),
+          remainingFraction,
+          isDefault: Boolean(cfg.isDefault || cfg.is_default || (defaultId && rawId === defaultId)),
+        });
+      }
+      return models.length > 0 ? models : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isSafeBackupModelId(id) {
+  const s = String(id || "").trim();
+  return Boolean(s) && !s.startsWith("-") && !s.includes("..") && CONTROL_TOKEN_RE.test(s);
+}
+
+/**
+ * Checks whether the active/requested Antigravity model has reached 0% quota (`remainingFraction <= 0`)
+ * and selects the healthiest available backup model.
+ */
+export function selectPreemptiveBackupModel({ requestedModel = null, models = [], preferredBackups = [] } = {}) {
+  const list = Array.isArray(models) ? models.filter((m) => m && typeof m.id === "string" && m.id.trim()) : [];
+  if (list.length === 0) return { switched: false, activeModel: requestedModel || null };
+
+  const reqNorm = requestedModel ? String(requestedModel).trim().toLowerCase() : "";
+  const active =
+    (reqNorm
+      ? list.find((m) => m.id.toLowerCase() === reqNorm || m.label.toLowerCase() === reqNorm) ||
+        list.find((m) => m.id.toLowerCase().startsWith(reqNorm) || reqNorm.startsWith(m.id.toLowerCase()))
+      : null) ||
+    list.find((m) => m.isDefault) ||
+    list[0];
+
+  if (!active || typeof active.remainingFraction !== "number" || active.remainingFraction > 0) {
+    return { switched: false, activeModel: active?.id || requestedModel || null };
+  }
+
+  const healthyCandidates = list.filter(
+    (m) =>
+      m.id !== active.id &&
+      isSafeBackupModelId(m.id) &&
+      (m.remainingFraction === null || m.remainingFraction > 0),
+  );
+  if (healthyCandidates.length === 0) {
+    return { switched: false, exhausted: true, activeModel: active.id };
+  }
+
+  const prefList = (Array.isArray(preferredBackups) ? preferredBackups : [])
+    .map((p) => String(p || "").trim().toLowerCase())
+    .filter(Boolean);
+  let backup = null;
+  for (const pref of prefList) {
+    const hit = healthyCandidates.find((m) => m.id.toLowerCase() === pref || m.label.toLowerCase() === pref);
+    if (hit) {
+      backup = hit;
+      break;
+    }
+  }
+  if (!backup) {
+    healthyCandidates.sort((a, b) => {
+      const fa = typeof a.remainingFraction === "number" ? a.remainingFraction : 0.5;
+      const fb = typeof b.remainingFraction === "number" ? b.remainingFraction : 0.5;
+      return fb - fa;
+    });
+    backup = healthyCandidates[0];
+  }
+
+  return {
+    switched: true,
+    fromModel: active.id,
+    fromLabel: active.label || active.id,
+    toModel: backup.id,
+    toLabel: backup.label || backup.id,
+    remainingFraction: active.remainingFraction,
+    backupRemainingFraction: backup.remainingFraction,
+  };
+}
+
+function loadPreferredBackupModels(home = homedir()) {
+  const fromEnv = String(process.env.JYNX_BACKUP_MODELS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (fromEnv.length > 0) return fromEnv;
+  try {
+    const cfgPath = join(home, ".jynx", "config.json");
+    if (existsSync(cfgPath) && !lstatSync(cfgPath).isSymbolicLink()) {
+      const doc = JSON.parse(readFileSync(cfgPath, "utf8"));
+      if (Array.isArray(doc?.backupModels)) {
+        return doc.backupModels.map((s) => String(s || "").trim()).filter(Boolean);
+      }
+    }
+  } catch {
+    // Ignore.
+  }
+  return [];
+}
+
+function friendlySpokenModelLabel(raw) {
+  return String(raw || "your model")
+    .replace(/^MODEL_PLACEHOLDER_/i, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Evaluates live Antigravity quota before dispatch; if active model is at 0%, switches
+ * `--model=<backup>` and announces the switch via `jynx.tell`.
+ */
+export async function applyPreemptiveQuotaFailover(
+  dispatchCtx,
+  {
+    conn = null,
+    sessionLabel = "Antigravity",
+    env = process.env,
+    home = homedir(),
+    fetchImpl = fetch,
+    callJynxImpl = callJynx,
+    preferredBackups = null,
+  } = {},
+) {
+  const models = await fetchAntigravityModelQuotas({ env, fetchImpl });
+  if (!models || models.length === 0) {
+    return { dispatchCtx, quotaSwitch: null };
+  }
+  const decision = selectPreemptiveBackupModel({
+    requestedModel: dispatchCtx?.modelArg || dispatchCtx?.model || null,
+    models,
+    preferredBackups: preferredBackups ?? loadPreferredBackupModels(home),
+  });
+  if (!decision.switched) {
+    return { dispatchCtx, quotaSwitch: null };
+  }
+  const nextCtx = {
+    ...(dispatchCtx || {}),
+    model: decision.toModel,
+    modelArg: decision.toModel,
+  };
+  log(`Model quota for ${decision.fromLabel} (${decision.fromModel}) reached 0%; pre-emptively switching to ${decision.toLabel} (${decision.toModel}).`);
+  if (conn && typeof callJynxImpl === "function") {
+    const fromSpoken = friendlySpokenModelLabel(decision.fromLabel);
+    const toSpoken = friendlySpokenModelLabel(decision.toLabel);
+    callJynxImpl(
+      conn,
+      "tell",
+      {
+        spoken: `Heads up, ${fromSpoken} hit zero percent quota, so I switched to ${toSpoken} for this turn.`,
+        text: `Pre-emptive quota switch: ${decision.fromModel} (0%) -> ${decision.toModel}.`,
+        tone: "heads_up",
+        expect_reply: false,
+        session: sessionLabel || "Antigravity",
+      },
+      6_000,
+    ).catch(() => {});
+  }
+  return { dispatchCtx: nextCtx, quotaSwitch: decision };
+}
+
+/** Fetches a single-use phone-authorized failover handoff payload via `GET /v1/agent/handoffs/:id`. */
+export async function fetchSidecarHandoff(conn, handoffId, { fetchImpl = fetch } = {}) {
+  const id = String(handoffId || "").trim();
+  if (!id || !conn?.url || !conn?.key || typeof fetchImpl !== "function") return null;
+  try {
+    const origin = new URL(conn.url).origin;
+    const res = await fetchImpl(`${origin}/v1/agent/handoffs/${encodeURIComponent(id)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${conn.key}` },
+      signal: AbortSignal.timeout(6_000),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Per-conversation FIFO queue (`Map<convKey, Promise>`) so slow turns in Conversation A
+ * never block steering or follow-up messages targeting Conversation B.
+ */
+export function createConversationQueue() {
+  const queues = new Map();
+  return {
+    enqueue(convKey, taskFn) {
+      const key = String(convKey || "__default__");
+      const prev = queues.get(key) || Promise.resolve();
+      const next = prev.catch(() => {}).then(() => taskFn());
+      queues.set(key, next);
+      next.finally(() => {
+        if (queues.get(key) === next) queues.delete(key);
+      });
+      return next;
+    },
+    drainAll() {
+      return Promise.allSettled([...queues.values()]);
+    },
+    size() {
+      return queues.size;
+    },
+    has(convKey) {
+      return queues.has(String(convKey || "__default__"));
+    },
+  };
+}
+
+/** Resolves the per-conversation FIFO queue key strictly from top-level Note fields (`session_id`, `session`, `text`). */
+export function resolveNoteQueueKey(note, lastState = null, home = homedir()) {
+  const topSessionId = typeof note?.session_id === "string" ? note.session_id.trim() : "";
+  if (topSessionId) return `id:${topSessionId}`;
+  const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
+  if (targetSession && !isPlaceholderSessionName(targetSession)) {
+    const reg = findRegisteredSession(targetSession, home);
+    if (reg?.id) return `id:${reg.id}`;
+    return `session:${normalizeName(targetSession)}`;
+  }
+  const text = String(note?.text || "").trim();
+  if (wantsNewSession(text)) {
+    return `new:${String(note?.id || randomUUID())}`;
+  }
+  if (lastState?.convId) return `id:${lastState.convId}`;
+  return "__default__";
+}
+
+async function dispatchToAntigravity(
+  rawText,
+  targetSession,
+  lastState,
+  persona = null,
+  conn = null,
+  controlMeta = null,
+  attachmentLines = [],
+  { explicitSessionId = "", priority = "queue", handoffContext = "" } = {},
+) {
   const forceNew = wantsNewSession(rawText);
   const cleanSessionName = targetSession && !isPlaceholderSessionName(targetSession) ? targetSession : "";
-  const dispatchCtx = resolveAntigravityDispatchContext(controlMeta);
+  const baseDispatchCtx = resolveAntigravityDispatchContext(controlMeta);
 
   // Query Antigravity's live unarchived conversation list when available so archived chats
   // can never be woken by stale aliases or an old continuity target.
@@ -1357,7 +1717,13 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
   let sessionLabel = cleanSessionName;
 
   if (!forceNew) {
-    if (cleanSessionName) {
+    if (explicitSessionId && (!allowedIds || allowedIds.has(explicitSessionId))) {
+      targetConvId = explicitSessionId;
+      const latestReg = findRegisteredSessionById(explicitSessionId);
+      if (latestReg?.name && !isPlaceholderSessionName(latestReg.name)) {
+        sessionLabel = latestReg.name;
+      }
+    } else if (cleanSessionName) {
       const reg =
         findRegisteredSession(cleanSessionName, homedir(), { allowedIds }) ||
         findConversationByTranscriptSession(cleanSessionName, homedir(), { allowedIds });
@@ -1390,9 +1756,18 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
     }
   }
 
+  const { dispatchCtx } = await applyPreemptiveQuotaFailover(baseDispatchCtx, {
+    conn,
+    sessionLabel: sessionLabel || cleanSessionName || "Antigravity",
+  });
+
   if (targetConvId) {
     const promptPrefix = controlMeta?.command ? `/${controlMeta.command} ` : "";
-    const prompt = buildVoicePrompt(`${promptPrefix}${rawText}`, sessionLabel, persona, attachmentLines);
+    const prompt = buildVoicePrompt(`${promptPrefix}${rawText}`, sessionLabel, persona, attachmentLines, {
+      priority,
+      handoffContext,
+    });
+    markSessionPhoneDriven(targetConvId);
     try {
       const { stdout, stderr } = await execFileAsync(
         "agentapi",
@@ -1414,7 +1789,28 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
         ...(dispatchCtx.effort ? { effort: dispatchCtx.effort } : {}),
       };
     } catch (err) {
-      log(`send-message to ${targetConvId} failed (${err.message}); creating a new conversation instead.`);
+      if (dispatchCtx.modelArg) {
+        log(`send-message with model=${dispatchCtx.modelArg} to ${targetConvId} failed (${err.message}); retrying without model override.`);
+        try {
+          const { stdout, stderr } = await execFileAsync(
+            "agentapi",
+            buildSendMessageArgs(targetConvId, prompt, { ...dispatchCtx, modelArg: null }),
+            { timeout: 60_000 },
+          );
+          const resolvedId = extractConversationId(stdout) || extractConversationId(stderr) || targetConvId;
+          registerVoiceSession({ id: resolvedId, name: sessionLabel });
+          return { convId: resolvedId, name: sessionLabel };
+        } catch (retryErr) {
+          log(`send-message retry without model to ${targetConvId} also failed (${retryErr.message}).`);
+        }
+      } else {
+        log(`send-message to ${targetConvId} failed (${err.message}).`);
+      }
+      if (cleanSessionName) {
+        log(`Refusing to spawn a duplicate new conversation for explicit session "${cleanSessionName}".`);
+        return { missedSession: cleanSessionName };
+      }
+      log(`Continuing unaddressed chat by creating a new conversation instead.`);
     }
   }
 
@@ -1423,7 +1819,10 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
   // Antigravity workspace projectId so the new chat has full workspace permissions.
   const canonicalTitle = deriveCanonicalSessionTitle(rawText);
   const promptPrefix = controlMeta?.command ? `/${controlMeta.command} ` : "";
-  const newPrompt = buildVoicePrompt(`${promptPrefix}${rawText}`, canonicalTitle, persona, attachmentLines);
+  const newPrompt = buildVoicePrompt(`${promptPrefix}${rawText}`, canonicalTitle, persona, attachmentLines, {
+    priority,
+    handoffContext,
+  });
   let projectTarget = null;
   if (controlMeta?.project?.path && Array.isArray(liveConvs)) {
     const targetPath = controlMeta.project.path;
@@ -1459,26 +1858,54 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
   let convId = null;
   let finalTitle = canonicalTitle;
 
-  const created = await createAntigravityConversation({
+  markSessionPhoneDriven("");
+  let created = await createAntigravityConversation({
     prompt: newPrompt,
     title: canonicalTitle,
+    model: dispatchCtx.modelArg || "",
     projectId: projectTarget?.projectId || "",
     environmentId: projectTarget?.environmentId || "",
   });
+  if (!created?.convId && dispatchCtx.modelArg) {
+    log(`CreateConversation rejected model "${dispatchCtx.modelArg}"; retrying with default model while preserving project`);
+    created = await createAntigravityConversation({
+      prompt: newPrompt,
+      title: canonicalTitle,
+      model: "",
+      projectId: projectTarget?.projectId || "",
+      environmentId: projectTarget?.environmentId || "",
+    });
+  }
   if (created?.convId) {
     convId = created.convId;
     if (created.title && !isPlaceholderSessionName(created.title)) {
       finalTitle = friendlyLiveSessionName(created.title);
     }
     log(
-      `Started new Antigravity conversation ${convId} ("${finalTitle}", project=${created.projectId || "default"}${dispatchCtx.effort ? `, effort=${dispatchCtx.effort}` : ""}) via ConversationService`,
+      `Started new Antigravity conversation ${convId} ("${finalTitle}", project=${created.projectId || "default"}${dispatchCtx.modelArg ? `, model=${dispatchCtx.modelArg}` : ""}${dispatchCtx.effort ? `, effort=${dispatchCtx.effort}` : ""}) via ConversationService`,
     );
   } else {
-    const { stdout, stderr } = await execFileAsync(
-      "agentapi",
-      buildNewConversationArgs(newPrompt, canonicalTitle, dispatchCtx),
-      { timeout: 60_000 },
-    );
+    let stdout = "";
+    let stderr = "";
+    try {
+      const res = await execFileAsync(
+        "agentapi",
+        buildNewConversationArgs(newPrompt, canonicalTitle, dispatchCtx),
+        { timeout: 60_000 },
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    } catch (firstErr) {
+      if (!dispatchCtx.modelArg) throw firstErr;
+      log(`agentapi new-conversation rejected model "${dispatchCtx.modelArg}"; retrying without --model`);
+      const res = await execFileAsync(
+        "agentapi",
+        buildNewConversationArgs(newPrompt, canonicalTitle, { ...dispatchCtx, modelArg: null }),
+        { timeout: 60_000 },
+      );
+      stdout = res.stdout;
+      stderr = res.stderr;
+    }
     convId = extractConversationId(stdout) || extractConversationId(stderr);
     log(`Started new Antigravity conversation ${convId || "(id-pending)"} ("${finalTitle}") via agentapi fallback`);
   }
@@ -1495,6 +1922,7 @@ async function dispatchToAntigravity(rawText, targetSession, lastState, persona 
   if (convId) {
     registerVoiceSession({ id: convId, name: finalTitle, agentNamed: true });
   }
+  markSessionPhoneDriven(convId || "");
   if (conn) {
     syncLiveAntigravitySessions(conn, { force: true }).catch(() => {});
   }
@@ -1566,9 +1994,12 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
     }
     if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
     const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
+    const topPriority = note?.priority === "steer" ? "steer" : "queue";
+    const topSessionId = typeof note?.session_id === "string" ? note.session_id.trim() : "";
+    const topHandoffId = typeof note?.handoff_id === "string" ? note.handoff_id.trim() : "";
     const forceNewNote = wantsNewSession(text);
     const continuedSession =
-      !targetSession && !forceNewNote && shouldContinueConversation(text, stateRef.lastState)
+      !targetSession && !topSessionId && !forceNewNote && shouldContinueConversation(text, stateRef.lastState)
         ? String(stateRef.lastState?.name || "").trim()
         : "";
     const plannedTitle =
@@ -1585,8 +2016,8 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
         conn,
         "tell",
         {
-          spoken: "I blocked that remote launch because the project or option is not approved on your computer.",
-          text: `Rejected control_meta (${metaCheck.reason}) for note ${noteId}.`,
+          spoken: "I blocked that remote launch because the project or option isn't approved on your computer.",
+          text: "Blocked remote launch because the selected project or option is not approved on your computer.",
           session: statusSession,
         },
         8_000,
@@ -1594,12 +2025,37 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
       continue;
     }
 
+    let handoffContext = "";
+    if (topHandoffId) {
+      const handoff = await fetchSidecarHandoff(conn, topHandoffId).catch(() => null);
+      if (handoff) {
+        const turns = Array.isArray(handoff.payload?.turns)
+          ? handoff.payload.turns
+          : Array.isArray(handoff.turns)
+            ? handoff.turns
+            : [];
+        const lines = [];
+        if (handoff.source_session) lines.push(`Previous session: ${String(handoff.source_session)}`);
+        if (handoff.payload?.summary) lines.push(`Summary: ${String(handoff.payload.summary).slice(0, 1200)}`);
+        for (const t of turns.slice(-8)) {
+          const role = String(t?.role || "turn");
+          const body = String(t?.text || "").trim().slice(0, 400);
+          if (body) lines.push(`[${role}]: ${body}`);
+        }
+        handoffContext = lines.join("\n").slice(0, 3500);
+      }
+    }
+
     const attachmentLines = await materializeSidecarNoteAttachments(note, conn).catch(() => []);
-    log(`Heard voice request (session=${targetSession || statusSession}): "${text.slice(0, 120)}"${attachmentLines.length > 0 ? ` [${attachmentLines.length} attachments]` : ""}`);
+    log(`Heard voice request (session=${targetSession || statusSession}, priority=${topPriority}): "${text.slice(0, 120)}"${attachmentLines.length > 0 ? ` [${attachmentLines.length} attachments]` : ""}`);
     await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
 
     try {
-      const dispatched = await dispatchToAntigravity(text, targetSession, stateRef.lastState, persona, conn, metaCheck.value, attachmentLines);
+      const dispatched = await dispatchToAntigravity(text, targetSession, stateRef.lastState, persona, conn, metaCheck.value, attachmentLines, {
+        explicitSessionId: topSessionId,
+        priority: topPriority,
+        handoffContext,
+      });
       if (dispatched?.missedSession) {
         await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
         const spokenMiss = dispatched.archived
@@ -1652,10 +2108,23 @@ function writeSharedPresenceCache(url, phoneLive, phoneConnected = phoneLive, ho
   if (!url) return;
   try {
     const dir = join(home, ".jynx");
+    const cachePath = join(dir, "presence-cache.json");
+    let existing = null;
+    try {
+      if (existsSync(cachePath) && !lstatSync(cachePath).isSymbolicLink()) {
+        const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
+      }
+    } catch {
+      existing = null;
+    }
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     writeFileSync(
-      join(dir, "presence-cache.json"),
+      cachePath,
       JSON.stringify({
+        ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
+        ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
+        ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
         url: String(url),
         phone_live: phoneLive === true,
         phone_connected: phoneConnected === true,
@@ -1669,15 +2138,15 @@ function writeSharedPresenceCache(url, phoneLive, phoneConnected = phoneLive, ho
   }
 }
 
-function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
-  if (typeof globalThis.WebSocket !== "function") {
+export function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands, stateRef = null, home = homedir(), WebSocketImpl = globalThis.WebSocket } = {}) {
+  if (typeof WebSocketImpl !== "function") {
     return Promise.resolve({ supported: false, sawHello: false, code: 0 });
   }
   const wsUrl = buildAgentSocketUrl(conn.url, { session: "Voice", allSessions: true, clientId });
   return new Promise((resolve) => {
     let socket;
     try {
-      socket = new globalThis.WebSocket(wsUrl, {
+      socket = new WebSocketImpl(wsUrl, {
         headers: { Authorization: `Bearer ${conn.key}` },
       });
     } catch {
@@ -1692,7 +2161,23 @@ function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
     let currentPersona = null;
     let lastActivity = Date.now();
     let lastPresenceWrite = 0;
-    let queue = Promise.resolve();
+    const convQueue = createConversationQueue();
+    const enqueueSafe = (convKey, label, fn) =>
+      convQueue.enqueue(convKey, () =>
+        Promise.resolve()
+          .then(fn)
+          .catch((err) => {
+            log(`WebSocket ${label} handler error: ${err?.message || err}`);
+          }),
+      );
+
+    const enqueueNotesPerConversation = (notes, persona, label = "notes") => {
+      if (!Array.isArray(notes) || notes.length === 0) return;
+      for (const note of notes) {
+        const key = resolveNoteQueueKey(note, stateRef?.lastState || null, home);
+        enqueueSafe(key, label, () => onNotes([note], persona));
+      }
+    };
 
     const stopWatch = setInterval(() => {
       if (stopRequested) {
@@ -1727,7 +2212,7 @@ function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
       settled = true;
       clearInterval(pingTimer);
       clearInterval(stopWatch);
-      queue.finally(() => resolve({ supported: sawHello, sawHello, code }));
+      convQueue.drainAll().finally(() => resolve({ supported: sawHello, sawHello, code }));
     };
 
     socket.addEventListener("open", () => {
@@ -1740,7 +2225,7 @@ function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
       if (event.data === "pong") {
         if (sawHello && Date.now() - lastPresenceWrite > 40_000) {
           lastPresenceWrite = Date.now();
-          writeSharedPresenceCache(conn.url, phoneLive, phoneConnected);
+          writeSharedPresenceCache(conn.url, phoneLive, phoneConnected, home);
         }
         return;
       }
@@ -1756,28 +2241,27 @@ function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
         lastPresenceWrite = Date.now();
-        writeSharedPresenceCache(conn.url, phoneLive, phoneConnected);
+        writeSharedPresenceCache(conn.url, phoneLive, phoneConnected, home);
         if (frame.persona && typeof frame.persona === "object") currentPersona = frame.persona;
         if (Array.isArray(frame.notes) && frame.notes.length > 0) {
-          const p = currentPersona;
-          queue = queue.then(() => onNotes(frame.notes, p));
+          enqueueNotesPerConversation(frame.notes, currentPersona, "hello.notes");
         }
         if (Array.isArray(frame.session_commands) && frame.session_commands.length > 0 && onSessionCommands) {
-          queue = queue.then(() => onSessionCommands(frame.session_commands));
+          enqueueSafe("__session_commands__", "hello.session_commands", () => onSessionCommands(frame.session_commands));
         }
       } else if (frame.type === "presence") {
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
         lastPresenceWrite = Date.now();
-        writeSharedPresenceCache(conn.url, phoneLive, phoneConnected);
+        writeSharedPresenceCache(conn.url, phoneLive, phoneConnected, home);
       } else if (frame.type === "notes") {
         const p = frame.persona && typeof frame.persona === "object" ? frame.persona : currentPersona;
         if (Array.isArray(frame.notes) && frame.notes.length > 0) {
-          queue = queue.then(() => onNotes(frame.notes, p));
+          enqueueNotesPerConversation(frame.notes, p, "notes");
         }
       } else if (frame.type === "session_commands") {
         if (Array.isArray(frame.commands) && frame.commands.length > 0 && onSessionCommands) {
-          queue = queue.then(() => onSessionCommands(frame.commands));
+          enqueueSafe("__session_commands__", "session_commands", () => onSessionCommands(frame.commands));
         }
       } else if (frame.type === "persona") {
         currentPersona = frame.persona && typeof frame.persona === "object" ? frame.persona : null;
@@ -1797,7 +2281,7 @@ function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands }) {
 }
 
 let historySweepInFlight = false;
-async function runInProcessHistorySweep(home = homedir()) {
+async function runInProcessHistorySweep(home = homedir(), { force = false } = {}) {
   if (historySweepInFlight) return;
   historySweepInFlight = true;
   try {
@@ -1807,7 +2291,7 @@ async function runInProcessHistorySweep(home = homedir()) {
     if (!syncPath) return;
     const mod = await import(pathToFileURL(syncPath).href);
     if (typeof mod?.runHistorySyncSweep === "function") {
-      await mod.runHistorySyncSweep({ home });
+      await mod.runHistorySyncSweep({ home, force });
     }
   } catch {
     // Non-fatal.
@@ -1848,13 +2332,13 @@ async function runLoop() {
   }, 60_000);
   syncTimer.unref?.();
 
-  runInProcessHistorySweep().catch(() => {});
+  runInProcessHistorySweep(homedir(), { force: true }).catch(() => {});
 
   try {
     while (!stopRequested) {
       const conn = loadConnection();
       if (!conn) {
-        log("No Jynx bearer key found in ~/.gemini/config/mcp_config.json or ~/.jynx/config.json; retrying in 15s.");
+        log("No Jynx bearer key found in ~/.gemini/config/mcp_config.json or ~/.jynx/harness-keys.json; retrying in 15s.");
         await sleep(15_000);
         continue;
       }
@@ -1867,6 +2351,7 @@ async function runLoop() {
       if (httpFallbackPolls === 0) {
         const wsOutcome = await listenOverWebSocket(conn, {
           clientId,
+          stateRef,
           onNotes: (notes, persona) => processNotes(conn, notes, persona, seenNoteIds, stateRef),
           onSessionCommands: (cmds) => handleAntigravitySessionCommands(conn, cmds, { stateRef }),
         });

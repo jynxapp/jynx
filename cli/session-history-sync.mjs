@@ -51,7 +51,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "1.9.2";
+export const CLI_VERSION = "2.1.0";
 
 export const HARNESS_IDS = [
   "claude",
@@ -68,6 +68,7 @@ export const HARNESS_IDS = [
 
 const HISTORY_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const CAPABILITY_HEARTBEAT_MS = 24 * 60 * 60 * 1000;
+const CAPABILITY_SCAN_COOLDOWN_MS = 5 * 60 * 1000;
 const SWEEP_LOCK_TTL_MS = 40_000;
 const HOOK_LOCK_TTL_MS = 15_000;
 const SESSIONS_LOCK_TTL_MS = 5_000;
@@ -113,7 +114,7 @@ const SECRET_PATTERNS = [
   [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
   [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
   [/(\bAccountKey\s*=\s*)(?!\[REDACTED:)([^\s;"']{16,})/gi, "$1[REDACTED:AZURE_KEY]"],
-  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*)(?!\[REDACTED:|["'])([^\r\n]{4,})/gi, "$1[REDACTED:HEADER_SECRET]"],
+  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)["']?\s*:\s*["']?)(?!\[REDACTED:)([^\r\n"']{4,})(["']?)/gi, "$1[REDACTED:HEADER_SECRET]$3"],
   [
     /((?:["']?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*["']?)\s*[:=]\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi,
     "$1[REDACTED:ENV_SECRET]$3",
@@ -487,30 +488,69 @@ export function harnessKeysPath(home = homedir()) {
   return join(home, ".jynx", "harness-keys.json");
 }
 
-/** Reads ~/.jynx/harness-keys.json returning a map of { [harnessId]: { url, key } }. */
+/** Returns `~/.jynx/keys/<principal>.json` for per-principal key isolation (`antigravity`, `claude`, `companion`, etc.). */
+export function principalKeyPath(principal, home = homedir()) {
+  const safe = String(principal || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  return join(home, ".jynx", "keys", `${safe}.json`);
+}
+
+/** Reads a single principal's `{ url, key }` from `~/.jynx/keys/<principal>.json` (symlink-safe). */
+export function readPrincipalKey(principal, home = homedir()) {
+  if (!principal) return null;
+  const parsed = readJsonNoSymlink(principalKeyPath(principal, home));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
+  const key = typeof parsed.key === "string" ? parsed.key.trim() : "";
+  if (!url || !key) return null;
+  return { url, key };
+}
+
+/** Atomically writes a single principal's `{ url, key }` to `~/.jynx/keys/<principal>.json` with `0600` permissions. */
+export function writePrincipalKey(home, principal, entry) {
+  const file = principalKeyPath(principal, home);
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (entry && entry.url && entry.key) {
+    atomicWriteJsonSync(file, { url: String(entry.url).trim(), key: String(entry.key).trim() }, 0o600);
+    return file;
+  }
+  try {
+    if (existsSync(file) && !lstatSync(file).isSymbolicLink()) unlinkSync(file);
+  } catch {
+    // Ignore missing/unlink errors.
+  }
+  return file;
+}
+
+/** Reads per-harness keys from `~/.jynx/keys/<harness>.json` (plus legacy `~/.jynx/harness-keys.json` if present). */
 export function readHarnessKeys(home = homedir()) {
-  const path = harnessKeysPath(home);
-  const parsed = readJsonNoSymlink(path);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-  const rawMap =
-    parsed.harnesses && typeof parsed.harnesses === "object" && !Array.isArray(parsed.harnesses)
-      ? parsed.harnesses
-      : parsed.keys && typeof parsed.keys === "object" && !Array.isArray(parsed.keys)
-        ? parsed.keys
-        : parsed;
   const out = {};
-  for (const [k, v] of Object.entries(rawMap)) {
-    if (!HARNESS_IDS.includes(k) && k !== "claude-desktop") continue;
-    if (v && typeof v === "object" && typeof v.url === "string" && typeof v.key === "string") {
-      const url = v.url.trim();
-      const key = v.key.trim();
-      if (url && key) out[k] = { url, key };
+  const legacy = readJsonNoSymlink(harnessKeysPath(home));
+  if (legacy && typeof legacy === "object" && !Array.isArray(legacy)) {
+    const rawMap =
+      legacy.harnesses && typeof legacy.harnesses === "object" && !Array.isArray(legacy.harnesses)
+        ? legacy.harnesses
+        : legacy.keys && typeof legacy.keys === "object" && !Array.isArray(legacy.keys)
+          ? legacy.keys
+          : legacy;
+    for (const [k, v] of Object.entries(rawMap)) {
+      if (!HARNESS_IDS.includes(k) && k !== "claude-desktop") continue;
+      if (v && typeof v === "object" && typeof v.url === "string" && typeof v.key === "string") {
+        const url = v.url.trim();
+        const key = v.key.trim();
+        if (url && key) out[k] = { url, key };
+      }
     }
+  }
+  for (const h of [...HARNESS_IDS, "claude-desktop"]) {
+    const direct = readPrincipalKey(h, home);
+    if (direct) out[h] = direct;
   }
   return out;
 }
 
 export function writeHarnessKey(home, harnessId, entry) {
+  writePrincipalKey(home, harnessId, entry);
   const path = harnessKeysPath(home);
   const lockPath = join(home, ".jynx", "harness-keys.lock");
   const run = () => {
@@ -641,15 +681,16 @@ function readSharedConfigFailClosed(home = homedir()) {
  * (`e2eeBlocked: true`) if E2EE is configured locally but unusable for this connection.
  */
 export function resolveHarnessConnection(harnessId, { home = homedir(), plat = platform() } = {}) {
+  const directKey = readPrincipalKey(harnessId, home);
   const nativeCfg = readNativeHarnessConfig(harnessId, home, plat);
-  const harnessKeys = readHarnessKeys(home);
-  const stored = harnessKeys[harnessId] || null;
+  const harnessKeys = directKey ? null : readHarnessKeys(home);
+  const stored = directKey || harnessKeys?.[harnessId] || null;
 
   let resolved = null;
   if (nativeCfg?.key) {
     resolved = { url: nativeCfg.url, key: nativeCfg.key, source: "native" };
   } else if (stored?.url && stored?.key) {
-    resolved = { url: stored.url, key: stored.key, source: "harness-keys" };
+    resolved = { url: stored.url, key: stored.key, source: directKey ? "principal-key" : "harness-keys" };
   }
   if (!resolved) return null;
 
@@ -711,6 +752,7 @@ export function readCursorFile(harnessId, home = homedir()) {
       harness: harnessId,
       last_capabilities_hash: null,
       last_capabilities_at: 0,
+      last_capabilities_scan_at: 0,
       last_synced_at: 0,
       files: {},
     };
@@ -720,6 +762,7 @@ export function readCursorFile(harnessId, home = homedir()) {
     harness: harnessId,
     last_capabilities_hash: typeof parsed.last_capabilities_hash === "string" ? parsed.last_capabilities_hash : null,
     last_capabilities_at: Number(parsed.last_capabilities_at || 0),
+    last_capabilities_scan_at: Number(parsed.last_capabilities_scan_at || 0),
     last_synced_at: Number(parsed.last_synced_at || 0),
     files: parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files) ? parsed.files : {},
   };
@@ -941,6 +984,7 @@ export function sanitizeTurnText(rawText) {
       .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "")
       .replace(/<local-command-caveat>[\s\S]*?<\/local-command-caveat>/gi, "")
       .replace(/<task-notification>[\s\S]*?<\/task-notification>/gi, "")
+      .replace(/\[SYSTEM NOTIFICATION[^\]]*\][\s\S]*$/i, "")
       .trim();
     if (!s) return "";
   }
@@ -952,16 +996,16 @@ export function sanitizeTurnText(rawText) {
     .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "")
     .trim();
 
-  // Unwrap Antigravity / Bridge voice prompt wrapper:
-  // "Live voice request from the user via Jynx AirPods:\n\"<prompt>\"\n\nInstructions:\n..."
-  const liveVoiceMatch = /^Live voice request from the user via Jynx[^:]*:\s*\n?"([\s\S]*?)"\s*(?:\n+Instructions:[\s\S]*)?$/i.exec(s);
+  // Unwrap Antigravity / Bridge voice prompt wrapper (including optional attachment block before Instructions):
+  // "Live voice request from the user via Jynx AirPods:\n\"<prompt>\"\n\n[Attached ...]\n\nInstructions:\n..."
+  const liveVoiceMatch = /^Live voice request from the user via Jynx[^:]*:\s*\n?"([\s\S]*?)"\s*(?:\n+Attached (?:images\/)?files from user[\s\S]*)?(?:\n+Instructions:[\s\S]*)?$/i.exec(s);
   if (liveVoiceMatch) {
     s = liveVoiceMatch[1].trim();
   }
 
-  // Unwrap hook.mjs wake wrapper:
+  // Unwrap hook.mjs wake wrapper (supports same-line or newline pre-turn git checkpoint note):
   // "The user said this to you by voice through Jynx...:\n\"<prompt>\"..."
-  const wakeVoiceMatch = /^The user said this to you by voice[^:]*:\s*\n?"([\s\S]*?)"\s*(?:\n+\(Pre-turn git checkpoint[\s\S]*)?$/i.exec(s);
+  const wakeVoiceMatch = /^The user said this to you by voice[^:]*:\s*\n?"([\s\S]*?)"\s*(?:[\s\n]+\(Pre-turn git checkpoint[\s\S]*)?$/i.exec(s);
   if (wakeVoiceMatch) {
     s = wakeVoiceMatch[1].trim();
   }
@@ -969,10 +1013,19 @@ export function sanitizeTurnText(rawText) {
   // Unwrap Bridge / Headless spokenSystemPrompt prefix:
   s = s.replace(/^You are answering a live hands-free voice request through Jynx[\s\S]*?User request:\s*/i, "");
 
+  // Strip control prefixes in any order (e.g. "[VOICE_TASK ...] [NEW_SESSION] <prompt>").
+  let prev = "";
+  while (s !== prev) {
+    prev = s;
+    s = s
+      .replace(/^\[VOICE_TASK(?:\s+[^\]]*)?\]\s*/i, "")
+      .replace(/^\[NEW_SESSION\]\s*/i, "")
+      .replace(/^\[AUTO_LAUNCH\]\s*/i, "")
+      .trim();
+  }
+
   s = s
-    .replace(/^\[NEW_SESSION\]\s*/i, "")
-    .replace(/^\[VOICE_TASK(?:\s+[^\]]*)?\]\s*/i, "")
-    .replace(/^\[AUTO_LAUNCH\]\s*/i, "")
+    .replace(/\n+Attached (?:images\/)?files from user[\s\S]*$/i, "")
     .replace(/\s*\(Pre-turn git checkpoint[^)]*\)\s*$/i, "")
     .replace(/\s*\(Heard by voice[^)]*\)\s*$/i, "")
     .replace(/\s*\(or maybe:[^)]*\)\s*$/i, "")
@@ -1065,7 +1118,7 @@ function listRecentFiles(rootDir, { maxDepth = 3, filter = () => true, limit = M
       } else if (ent.isFile() && filter(full, ent.name)) {
         try {
           const st = statSync(full);
-          found.push({ path: full, mtimeMs: st.mtimeMs, size: st.size });
+          found.push({ path: full, dev: st.dev, ino: st.ino, mtimeMs: st.mtimeMs, size: st.size });
         } catch {
           // Ignore disappeared file.
         }
@@ -1075,6 +1128,17 @@ function listRecentFiles(rootDir, { maxDepth = 3, filter = () => true, limit = M
   walk(rootDir, 0);
   found.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return found.slice(0, limit);
+}
+
+function statMatchesCursor(prev, st) {
+  return Boolean(
+    prev &&
+      st &&
+      prev.dev === st.dev &&
+      prev.ino === st.ino &&
+      prev.size === st.size &&
+      prev.mtimeMs === st.mtimeMs,
+  );
 }
 
 function lookupRegistrySession(home, harness, externalId, registryDoc = null) {
@@ -1504,10 +1568,11 @@ function collectCursorSessions({ home, cursorDoc, registryDoc = null, sessionId,
       records = tail.records;
       nextCursor = tail.cursor;
     } else {
+      if (statMatchesCursor(prev, f)) continue;
       const read = readSingleJsonBounded(f.path);
       if (!read) continue;
       const { st, data } = read;
-      if (prev && prev.dev === st.dev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
+      if (statMatchesCursor(prev, st)) continue;
       const arr = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : Array.isArray(data?.turns) ? data.turns : [];
       const seenCount = Number(prev?.turnCount || 0);
       records = arr
@@ -1524,8 +1589,8 @@ function collectCursorSessions({ home, cursorDoc, registryDoc = null, sessionId,
 
     const reg = lookupRegistrySession(home, "grok-build", extId, registryDoc);
     const resolvedCwd = cwd || reg?.cwd || "";
-    const nonPromptTitle = sessionName || reg?.name;
-    const promptTitle = cleanSessionTitle(records.find((r) => r.role === "user")?.rawText || "", resolvedCwd, home);
+    const nonPromptTitle = sessionName || reg?.name || prev?.sessionName;
+    const promptTitle = cleanSessionTitle(sanitizeTurnText(records.find((r) => r.role === "user")?.rawText || ""), resolvedCwd, home);
     const resolvedName = nonPromptTitle || promptTitle || "Grok Build";
     const isPromptDerivedTitle = !nonPromptTitle && Boolean(promptTitle);
 
@@ -1561,10 +1626,11 @@ function collectGeminiCliSessions({ home, cursorDoc, registryDoc = null, session
 
   for (const f of files) {
     const prev = cursorDoc.files[f.path] || null;
+    if (!sessionId && statMatchesCursor(prev, f)) continue;
     const read = readSingleJsonBounded(f.path);
     if (!read) continue;
     const { st, data } = read;
-    if (prev && prev.dev === st.dev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs && !sessionId) continue;
+    if (statMatchesCursor(prev, st) && !sessionId) continue;
 
     const extId = String(data?.sessionId || basename(f.path, ".json")).trim();
     if (sessionId && extId !== sessionId) continue;
@@ -1623,6 +1689,19 @@ function collectOpenCodeSessions({ home, cursorDoc, sessionId, sessionName }) {
     sessionDirs = readdirSync(msgRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
   } catch {
     return results;
+  }
+  if (!sessionId && sessionDirs.length > MAX_RECENT_FILES_PER_HARNESS * 2) {
+    const withMtime = [];
+    for (const d of sessionDirs) {
+      try {
+        const st = statSync(join(msgRoot, d.name));
+        withMtime.push({ d, mtimeMs: st.mtimeMs });
+      } catch {
+        // Ignore disappeared directory.
+      }
+    }
+    withMtime.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    sessionDirs = withMtime.slice(0, MAX_RECENT_FILES_PER_HARNESS * 2).map((x) => x.d);
   }
 
   for (const dirEnt of sessionDirs) {
@@ -1707,10 +1786,11 @@ function collectVsCodeSessions({ home, plat, cursorDoc, sessionId, sessionName }
 
   for (const f of files) {
     const prev = cursorDoc.files[f.path] || null;
+    if (statMatchesCursor(prev, f)) continue;
     const read = readSingleJsonBounded(f.path);
     if (!read?.data) continue;
     const { st, data } = read;
-    if (prev && prev.dev === st.dev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
+    if (statMatchesCursor(prev, st)) continue;
 
     const extId = String(data.sessionId || basename(f.path, ".json")).trim();
     if (sessionId && extId !== sessionId) continue;
@@ -1797,10 +1877,11 @@ function collectTaskHistorySessions(harnessId, { home, plat, cursorDoc, sessionI
     const extId = basename(dirname(f.path));
     if (sessionId && extId !== sessionId) continue;
     const prev = cursorDoc.files[f.path] || null;
+    if (statMatchesCursor(prev, f)) continue;
     const read = readSingleJsonBounded(f.path);
     if (!read || !Array.isArray(read.data)) continue;
     const { st, data } = read;
-    if (prev && prev.dev === st.dev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
+    if (statMatchesCursor(prev, st)) continue;
 
     const seenCount = Number(prev?.turnCount || 0);
     const sliceFrom = data.length < seenCount ? 0 : seenCount;
@@ -1851,10 +1932,11 @@ function collectWindsurfSessions({ home, cursorDoc, sessionId, sessionName }) {
     const extId = basename(f.path).replace(/\.(jsonl|json)$/i, "");
     if (sessionId && extId !== sessionId) continue;
     const prev = cursorDoc.files[f.path] || null;
+    if (statMatchesCursor(prev, f)) continue;
     const read = readSingleJsonBounded(f.path);
     if (!read?.data) continue;
     const { st, data } = read;
-    if (prev && prev.dev === st.dev && prev.ino === st.ino && prev.size === st.size && prev.mtimeMs === st.mtimeMs) continue;
+    if (statMatchesCursor(prev, st)) continue;
 
     const arr = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : Array.isArray(data?.turns) ? data.turns : [];
     if (arr.length === 0) continue;
@@ -2005,7 +2087,7 @@ export function detectInstalledHookVersion(home = homedir()) {
 }
 
 const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
-const MODEL_TOKEN_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+const MODEL_TOKEN_RE = /^[a-zA-Z0-9._:/@\[\]-]{1,80}$/;
 
 function isValidEffortToken(val) {
   if (typeof val !== "string") return false;
@@ -2357,10 +2439,48 @@ function parseAntigravityLsModelPayload(data) {
  * Queries the local Antigravity Language Server (`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`)
  * for available models and live `quota_remaining` fractions when running alongside Antigravity.
  */
-export async function discoverLiveAntigravityModels({ env = process.env, fetchImpl = globalThis.fetch } = {}) {
+const LIVE_MODELS_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function liveModelsCachePath(harnessId, home = homedir()) {
+  const safe = String(harnessId || "harness").replace(/[^a-zA-Z0-9_-]/g, "_");
+  return join(home, ".jynx", `${safe}-live-models.json`);
+}
+
+function readLiveModelsCache(harnessId, home = homedir(), now = Date.now()) {
+  try {
+    const file = liveModelsCachePath(harnessId, home);
+    const parsed = readJsonNoSymlink(file);
+    if (!parsed || !Array.isArray(parsed.models) || parsed.models.length === 0) return null;
+    const updatedAt = Number(parsed.updated_at || 0);
+    if (updatedAt > 0 && now - updatedAt > LIVE_MODELS_CACHE_TTL_MS) return null;
+    return parsed.models;
+  } catch {
+    return null;
+  }
+}
+
+function writeLiveModelsCache(harnessId, models, home = homedir(), now = Date.now()) {
+  if (!Array.isArray(models) || models.length === 0) return;
+  try {
+    const dir = join(home, ".jynx");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = liveModelsCachePath(harnessId, home);
+    if (existsSync(file) && lstatSync(file).isSymbolicLink()) return;
+    writeFileSync(file, JSON.stringify({ updated_at: now, models }, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal cache write.
+  }
+}
+
+export async function discoverLiveAntigravityModels({ env = process.env, fetchImpl = globalThis.fetch, home = homedir() } = {}) {
   const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
   const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
-  if (!addr || !csrf || !/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(addr) || typeof fetchImpl !== "function") return null;
+  if (!addr || !csrf || typeof fetchImpl !== "function") {
+    return readLiveModelsCache("antigravity", home);
+  }
+  if (!/^(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}$/.test(addr)) {
+    return null;
+  }
 
   const headers = {
     "Content-Type": "application/json",
@@ -2381,17 +2501,20 @@ export async function discoverLiveAntigravityModels({ env = process.env, fetchIm
       if (res.ok) {
         const body = await res.json();
         const parsed = parseAntigravityLsModelPayload(body);
-        if (parsed.length > 0) return parsed;
-        return null;
+        if (parsed.length > 0) {
+          writeLiveModelsCache("antigravity", parsed, home);
+          return parsed;
+        }
+        continue;
       }
       if (res.status !== 404 && res.status !== 405 && res.status !== 501) {
-        return null;
+        return readLiveModelsCache("antigravity", home);
       }
     } catch {
-      return null;
+      return readLiveModelsCache("antigravity", home);
     }
   }
-  return null;
+  return readLiveModelsCache("antigravity", home);
 }
 
 function scanClaudeTranscriptModels(home, limit = 12) {
@@ -2586,7 +2709,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     modes = [
       {
         id: "plan_mode",
@@ -2624,10 +2747,23 @@ export function discoverHarnessCapabilities(
       for (const lm of liveAntigravityModels) {
         const parsed = parseAntigravityModelAndEffort(lm.rawId);
         if (!parsed.id) continue;
-        const explicitProvider = lm.provider ? inferProviderForModel(parsed.id, lm.provider) : parsed.provider;
+        const labelLower = String(lm.label || "").toLowerCase();
+        const isOrchestrator = parsed.id.toLowerCase().includes("orchestrator") || labelLower.includes("orchestrator");
+        let explicitProvider = lm.provider ? inferProviderForModel(parsed.id, lm.provider) : parsed.provider;
+        if (explicitProvider === "custom" && labelLower) {
+          if (labelLower.includes("claude") || labelLower.includes("opus") || labelLower.includes("sonnet") || labelLower.includes("haiku")) {
+            explicitProvider = "claude";
+          } else if (labelLower.includes("gemini") || labelLower.includes("orchestrator")) {
+            explicitProvider = "gemini";
+          } else if (labelLower.includes("gpt") || labelLower.includes("codex") || /\bo[134]\b/.test(labelLower)) {
+            explicitProvider = "openai";
+          } else if (labelLower.includes("grok")) {
+            explicitProvider = "xai";
+          }
+        }
         const efforts = lm.efforts
           ? lm.efforts
-          : parsed.id.includes("orchestrator")
+          : isOrchestrator
             ? null
             : explicitProvider === "claude"
               ? ["Low", "Medium", "High"]
@@ -2686,7 +2822,7 @@ export function discoverHarnessCapabilities(
         false,
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     if (models.length > 0 && !models.some((m) => m.is_default)) {
       models[0].is_default = true;
     }
@@ -2733,7 +2869,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     const mcpNames = [];
     for (const m of rawToml.matchAll(/^\s*\[mcp_servers\.([^\]]+)\]/gm)) {
       const name = redactSecrets(m[1].trim()).slice(0, 60);
@@ -2804,7 +2940,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = [
       ...sanitizeMcpServerNames(mcp.mcpServers),
       ...listSkillDirEntries(join(home, ".cursor", "skills")),
@@ -2839,7 +2975,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = [
       ...sanitizeMcpServerNames(settings.mcpServers),
       ...listSkillDirEntries(join(home, ".gemini", "skills")),
@@ -2885,7 +3021,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = sanitizeMcpServerNames(cfg.mcp);
   } else if (harnessId === "vscode") {
     const codeUser = vsCodeUserDir(home, plat);
@@ -2916,7 +3052,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = sanitizeMcpServerNames(mcp.servers);
   } else if (harnessId === "cline") {
     const clineRoot = join(vsCodeUserDir(home, plat), "globalStorage", "saoudrizwan.claude-dev");
@@ -2954,7 +3090,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   } else if (harnessId === "roo") {
     const rooRoot = join(vsCodeUserDir(home, plat), "globalStorage", "rooveterinaryinc.roo-cline");
@@ -2986,7 +3122,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   } else if (harnessId === "windsurf") {
     const wsRoot = join(home, ".codeium", "windsurf");
@@ -3036,7 +3172,7 @@ export function discoverHarnessCapabilities(
         }),
       );
     }
-    models = [...modelMap.values()].slice(0, 20);
+    models = [...modelMap.values()].slice(0, 40);
     plugins = sanitizeMcpServerNames(mcp.mcpServers);
   }
 
@@ -3186,12 +3322,13 @@ export async function syncHarnessHistory({
   env = process.env,
   fetchImpl = globalThis.fetch,
   registryDoc = undefined,
+  connection = undefined,
 } = {}) {
   if (!harness || !HARNESS_IDS.includes(harness)) {
     return { ok: false, reason: "unsupported_harness" };
   }
 
-  const conn = resolveHarnessConnection(harness, { home, plat });
+  const conn = connection !== undefined ? connection : resolveHarnessConnection(harness, { home, plat });
   if (!conn) {
     return { ok: true, skipped: "no_harness_key" };
   }
@@ -3305,40 +3442,54 @@ export async function syncHarnessHistory({
         }
       }
 
-      // Capabilities discovery + 24h heartbeat cache
-      const liveAntigravityModels =
-        harness === "antigravity"
-          ? await discoverLiveAntigravityModels({ env, fetchImpl }).catch(() => null)
-          : null;
-      const manifest = discoverHarnessCapabilities(harness, {
-        home,
-        plat,
-        discoveredCwds,
-        now,
-        liveAntigravityModels,
-      });
-      const capHash = stableManifestHash(manifest);
-      const capStale = now - Number(cursorDoc.last_capabilities_at || 0) >= CAPABILITY_HEARTBEAT_MS;
+      // Capabilities discovery + 24h heartbeat cache (background sweeps throttle re-scans when idle)
+      const capHeartbeatStale = now - Number(cursorDoc.last_capabilities_at || 0) >= CAPABILITY_HEARTBEAT_MS;
+      const capScanCooldownActive =
+        source === "sweep" &&
+        !force &&
+        totalUploaded === 0 &&
+        Boolean(cursorDoc.last_capabilities_hash) &&
+        !capHeartbeatStale &&
+        now - Number(cursorDoc.last_capabilities_scan_at || 0) < CAPABILITY_SCAN_COOLDOWN_MS;
       let capabilitiesUpdated = false;
-      if (force || capHash !== cursorDoc.last_capabilities_hash || capStale) {
-        try {
-          const res = await fetchImpl(`${conn.origin}/v1/agent/capabilities`, {
-            method: "PUT",
-            headers: {
-              Authorization: `Bearer ${conn.key}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify(manifest),
-            signal: AbortSignal.timeout(6_000),
-          });
-          if (res.ok) {
-            cursorDoc.last_capabilities_hash = capHash;
-            cursorDoc.last_capabilities_at = now;
-            cursorDirty = true;
-            capabilitiesUpdated = true;
+      if (!capScanCooldownActive) {
+        const liveAntigravityModels =
+          harness === "antigravity"
+            ? await discoverLiveAntigravityModels({ env, fetchImpl, home }).catch(() => null)
+            : null;
+        const manifest = discoverHarnessCapabilities(harness, {
+          home,
+          plat,
+          discoveredCwds,
+          now,
+          liveAntigravityModels,
+        });
+        const capHash = stableManifestHash(manifest);
+        if (source === "sweep" && now - Number(cursorDoc.last_capabilities_scan_at || 0) >= CAPABILITY_SCAN_COOLDOWN_MS) {
+          cursorDoc.last_capabilities_scan_at = now;
+          cursorDirty = true;
+        }
+        if (force || capHash !== cursorDoc.last_capabilities_hash || capHeartbeatStale) {
+          try {
+            const res = await fetchImpl(`${conn.origin}/v1/agent/capabilities`, {
+              method: "PUT",
+              headers: {
+                Authorization: `Bearer ${conn.key}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify(manifest),
+              signal: AbortSignal.timeout(6_000),
+            });
+            if (res.ok) {
+              cursorDoc.last_capabilities_hash = capHash;
+              cursorDoc.last_capabilities_at = now;
+              cursorDoc.last_capabilities_scan_at = now;
+              cursorDirty = true;
+              capabilitiesUpdated = true;
+            }
+          } catch {
+            // Non-fatal; retry on next sweep.
           }
-        } catch {
-          // Non-fatal; retry on next sweep.
         }
       }
 
@@ -3382,26 +3533,31 @@ export async function runHistorySyncSweep({
     lockPath,
     async () => {
       const registryDoc = readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
-      const results = [];
+      const targets = [];
       for (const harness of harnesses) {
         const conn = resolveHarnessConnection(harness, { home, plat });
         if (!conn || conn.e2eeBlocked) continue;
-        try {
-          const r = await syncHarnessHistory({
-            harness,
-            home,
-            plat,
-            source: "sweep",
-            force,
-            env,
-            fetchImpl,
-            registryDoc,
-          });
-          results.push(r);
-        } catch (err) {
-          results.push({ ok: false, harness, error: err?.message || String(err) });
-        }
+        targets.push({ harness, conn });
       }
+      const results = await Promise.all(
+        targets.map(async ({ harness, conn }) => {
+          try {
+            return await syncHarnessHistory({
+              harness,
+              home,
+              plat,
+              source: "sweep",
+              force,
+              env,
+              fetchImpl,
+              registryDoc,
+              connection: conn,
+            });
+          } catch (err) {
+            return { ok: false, harness, error: err?.message || String(err) };
+          }
+        }),
+      );
       try {
         atomicWriteJsonSync(join(home, ".jynx", "sweep-lease.json"), { lastSweepAt: Date.now(), pid: process.pid }, 0o600);
       } catch {

@@ -1,6 +1,6 @@
 {
   "name": "getjynx",
-  "version": "1.9.2",
+  "version": "2.1.0",
   "description": "Layer Jynx hands-free voice control, Composable Automation Chains ([FLOW_ACTION] bridge), and per-session routing on top of Claude, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code, Gemini, and OpenCode in one command",
   "type": "module",
   "license": "MIT",
@@ -22,6 +22,7 @@
     "jynx-antigravity-hook.mjs",
     "hook.mjs",
     "session-history-sync.mjs",
+    "usage-analytics.mjs",
     "SKILL.md",
     "README.md"
   ],
@@ -36,7 +37,7 @@
     "voice"
   ],
   "scripts": {
-    "test": "node --test jynx-setup.test.mjs bridge.test.mjs session-history-sync.test.mjs"
+    "test": "node --test jynx-setup.test.mjs bridge.test.mjs session-history-sync.test.mjs test/queue-failover-autoaway.test.mjs test/usage-analytics.test.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -68,7 +68,7 @@ npx -y getjynx doctor --ping
 - **Claude Code Voice & Mid-Flight Steering Hooks:** If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
 
 ```bash
-npx -y jynx-claude-code
+npx -y getjynx --tools claude --preserve-existing
 ```
 
 This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `SessionStart`, `PermissionRequest`, `PreToolUse` (including `AskUserQuestion` option-picker routing and mid-flight steering injection), `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop` (plus `asyncRewake: true` background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, multiple-choice option modals, mid-turn steering (`priority: "steer"` with local E2EE decryption preserving queued follow-ups), completions with file/line diff digests, and voice follow-ups work hands-free in AirPods when Live (while staying silent when active at the desk or not Live). Hooks also block silent auto-allow on edits outside the workspace, scrub secrets before payloads leave the machine, and record non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`). Tell the user to start a new Claude Code session for updated hooks to take effect.

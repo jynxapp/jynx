@@ -60,9 +60,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MCP_URL = "https://api.getjynx.app/mcp";
 
 function defaultHookSource() {
-  const bundled = resolve(__dirname, "hook.mjs");
-  if (existsSync(bundled)) return bundled;
-  return resolve(__dirname, "..", "claude-code", "hook.mjs");
+  return resolve(__dirname, "hook.mjs");
 }
 
 function defaultSkillSource() {
@@ -1204,7 +1202,7 @@ export async function diagnoseSetup({
   }
   const claudeTool = tools.find((t) => t.tool === "claude");
   if (claudeTool?.installed && !claudeHooksInstalled) {
-    recommendations.push("Install Claude Code AirPods permission hooks: npx -y jynx-claude-code");
+    recommendations.push("Install Claude Code AirPods permission hooks: npx -y getjynx --tools claude --preserve-existing");
   }
   const agTool = tools.find((t) => t.tool === "antigravity");
   if (agTool?.installed && (!antigravitySidecar.installed || !antigravitySidecar.enabled)) {

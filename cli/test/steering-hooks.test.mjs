@@ -20,7 +20,7 @@ import {
   resolveHookConfig,
   writePresenceCache,
 } from "../hook.mjs";
-import { applyClaudeInstallHooks, HOOKS } from "../install.mjs";
+import { patchClaudeHooks } from "../jynx-setup.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HOOK_PATH = join(HERE, "..", "hook.mjs");
@@ -40,21 +40,15 @@ function runHook(eventName, payload, configPath, extraEnv = {}) {
   });
 }
 
-test("claude-code/install.mjs wires SessionStart, PostToolUse, PostToolUseFailure, and asyncRewake on Listen", () => {
-  const hookEvents = HOOKS.map(([evt, name]) => `${evt}:${name}`);
-  assert.ok(hookEvents.includes("SessionStart:SessionStart"));
-  assert.ok(hookEvents.includes("PostToolUse:PostToolUse"));
-  assert.ok(hookEvents.includes("PostToolUseFailure:PostToolUseFailure"));
-  assert.ok(hookEvents.includes("Stop:Listen"));
-
-  const applied = applyClaudeInstallHooks({}, { hookPath: "/Users/me/.jynx/hook.mjs", nodeBin: "/usr/local/bin/node" });
+test("cli/jynx-setup.mjs patchClaudeHooks wires SessionStart, PostToolUse, PostToolUseFailure, and asyncRewake on Listen", () => {
+  const applied = patchClaudeHooks({}, "/Users/me/.jynx/hook.mjs", false);
   assert.equal(applied.hooks.SessionStart.length, 1);
   assert.equal(applied.hooks.PostToolUse.length, 1);
   assert.equal(applied.hooks.PostToolUseFailure.length, 1);
   const listenHook = applied.hooks.Stop.flatMap((e) => e.hooks).find((h) => h.command.includes(" Listen"));
   assert.equal(listenHook?.asyncRewake, true);
 
-  const removed = applyClaudeInstallHooks(applied, { hookPath: "/Users/me/.jynx/hook.mjs", remove: true });
+  const removed = patchClaudeHooks(applied, "/Users/me/.jynx/hook.mjs", true);
   assert.equal(removed.hooks, undefined);
 });
 

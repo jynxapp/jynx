@@ -37,7 +37,7 @@
     "voice"
   ],
   "scripts": {
-    "test": "node --test jynx-setup.test.mjs bridge.test.mjs session-history-sync.test.mjs test/queue-failover-autoaway.test.mjs test/usage-analytics.test.mjs"
+    "test": "node --test jynx-setup.test.mjs bridge.test.mjs hook.test.mjs session-history-sync.test.mjs test/queue-failover-autoaway.test.mjs test/steering-hooks.test.mjs test/usage-analytics.test.mjs"
   },
   "engines": {
     "node": ">=20"

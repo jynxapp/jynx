@@ -4369,14 +4369,14 @@ export function createBridgeController({
           latestPending = parsePendingQuestions(frame);
           if (frame.persona && typeof frame.persona === "object") currentPersona = frame.persona;
           queue = queue.then(async () => {
-            await checkStalledQuestions(cfg, latestPending);
-            await syncHarnessAutomations(cfg, true);
             if (Array.isArray(frame.session_commands) && frame.session_commands.length > 0) {
               await processSessionCommands(cfg, frame.session_commands);
             }
             if (Array.isArray(frame.notes) && frame.notes.length > 0) {
               await handleNotes(cfg, frame.notes, currentPersona, latestPending);
             }
+            await checkStalledQuestions(cfg, latestPending);
+            await syncHarnessAutomations(cfg, !lastSyncedAutomationsJson);
           });
         } else if (frame.type === "presence") {
           phoneLive = frame.phone_live === true;
@@ -4644,27 +4644,45 @@ export async function runBridgeLoop(options = {}) {
   sweepTimer.unref?.();
 
   let httpFallbackPolls = 0;
+  let wsBackoffMs = 1500;
+  let fallbackBackoffMs = 2000;
   try {
     while (!stopping) {
       let res;
       if (httpFallbackPolls === 0) {
+        const startedAt = Date.now();
         const wsRes = await controller.runWebSocketOnce();
         if (stopping) break;
         if (wsRes.reason === "no_config" || wsRes.reason === "unauthorized") {
+          wsBackoffMs = 1500;
           await new Promise((r) => setTimeout(r, wsRes.reason === "unauthorized" ? 15000 : 10000));
           continue;
         }
         if (wsRes.sawHello) {
-          await new Promise((r) => setTimeout(r, 1500));
+          const stable = Date.now() - startedAt >= 15_000;
+          wsBackoffMs = stable ? 1500 : Math.min(wsBackoffMs * 2, 20_000);
+          const jitter = Math.floor(Math.random() * 500);
+          await new Promise((r) => setTimeout(r, wsBackoffMs + jitter));
           continue;
         }
+        wsBackoffMs = Math.min(wsBackoffMs * 2, 20_000);
         httpFallbackPolls = 5;
+        fallbackBackoffMs = 2000;
       }
 
       res = await controller.pollOnce();
       if (httpFallbackPolls > 0) httpFallbackPolls--;
       if (stopping) break;
-      const delayMs = res.connected ? 2000 : res.reason === "unauthorized" ? 15000 : 10000;
+      let delayMs;
+      if (res.reason === "unauthorized") {
+        delayMs = 15000;
+      } else if (res.connected) {
+        fallbackBackoffMs = 2000;
+        delayMs = 2000;
+      } else {
+        fallbackBackoffMs = Math.min(fallbackBackoffMs * 2, 30_000);
+        delayMs = fallbackBackoffMs + Math.floor(Math.random() * 500);
+      }
       await new Promise((r) => setTimeout(r, delayMs));
     }
   } finally {

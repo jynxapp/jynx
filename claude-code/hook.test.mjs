@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, buildWorkspaceWriteAskPayload, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractDirectiveSessionName, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, HOOK_VERSION, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, isWorkspaceWriteAllowed, loadTurnCheckpoint, materializeAttachmentsForHooks, normalizeHookInvocation, parseGitNumstat, parseWorkspaceWriteDecision, plainText, readPresenceCache, redactSecrets, resolveWorkspaceWriteScope, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, workspaceWriteRuleFor, writePresenceCache } from "./hook.mjs";
+import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, buildWorkspaceWriteAskPayload, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractDirectiveSessionName, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, HOOK_VERSION, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, isWorkspaceWriteAllowed, loadTurnCheckpoint, materializeAttachmentsForHooks, normalizeHookInvocation, parseGitNumstat, parseWorkspaceWriteDecision, plainText, readPresenceCache, redactSecrets, resolveHookConfig, resolveWorkspaceWriteScope, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, workspaceWriteRuleFor, writePresenceCache } from "./hook.mjs";
 
 function runHook(hookPath, eventName, payload, configPath, extraEnv = {}) {
   return new Promise((resolve, reject) => {
@@ -1369,7 +1369,7 @@ test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPr
 });
 
 test("HOOK_VERSION is exported as a valid semver string", () => {
-  assert.equal(HOOK_VERSION, "0.8.0");
+  assert.equal(HOOK_VERSION, "0.8.1");
   assert.match(HOOK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
@@ -1786,6 +1786,129 @@ test("UserPromptSubmit and Stop overlap git checkpointing and status/presence ca
     assert.ok(calls.some((c) => c.tool === "tell"));
   } finally {
     srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("PostToolUse skips reading sessions.json on offline fast-path and fresh guard cache hit", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-post-tool-lazy-"));
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "k" }));
+  const now = Date.now();
+  writeFileSync(
+    join(tmp, "presence-cache.json"),
+    JSON.stringify({ url: "http://127.0.0.1:9/mcp", phone_live: false, phone_connected: false, at: now, source: "ws" }),
+  );
+  // Malformed sessions.json would throw if parsed eagerly; PostToolUse fast-paths must not touch it.
+  writeFileSync(join(tmp, "sessions.json"), "{invalid-json");
+  try {
+    const offlineRes = await runHook(
+      join(import.meta.dirname, "hook.mjs"),
+      "PostToolUse",
+      {
+        session_id: "sess-post-lazy-1",
+        cwd: tmp,
+        tool_name: "Read",
+      },
+      cfgPath,
+    );
+    assert.equal(offlineRes.status, 0);
+    assert.equal(offlineRes.stdout, "");
+
+    // Now mark phone_live=true but provide a fresh (<3s) stop guard cache with pendingSteerCount=0.
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({ url: "http://127.0.0.1:9/mcp", phone_live: true, phone_connected: true, at: Date.now(), source: "ws" }),
+    );
+    writeFileSync(
+      join(tmp, "stop-sess-post-lazy-2.json"),
+      JSON.stringify({
+        at: Date.now(),
+        stopped: false,
+        phoneLive: true,
+        phoneConnected: true,
+        pendingSteerCount: 0,
+      }),
+    );
+    const cachedRes = await runHook(
+      join(import.meta.dirname, "hook.mjs"),
+      "PostToolUse",
+      {
+        session_id: "sess-post-lazy-2",
+        cwd: tmp,
+        tool_name: "Read",
+      },
+      cfgPath,
+    );
+    assert.equal(cachedRes.status, 0);
+    assert.equal(cachedRes.stdout, "");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("security: hook blocks shell/env/symlink/redaction/diff-quote/config-symlink bypasses", () => {
+  // 1. COMPLEX_SHELL blocks newlines, background &, subshells (), and non-anchored interpreter inline-evals
+  assert.equal(ruleFor("Bash", { command: "npm test\nrm -rf /tmp/x" }), null);
+  assert.equal(ruleFor("Bash", { command: "npm test\rrm -rf /tmp/x" }), null);
+  assert.equal(ruleFor("Bash", { command: "npm test & evil" }), null);
+  assert.equal(ruleFor("Bash", { command: "(npm test)" }), null);
+  assert.equal(ruleFor("Bash", { command: "env sh -c 'id'" }), null);
+  assert.equal(ruleFor("Bash", { command: "osascript -e 'beep'" }), null);
+  assert.equal(isRisky("Bash", { command: "osascript -e 'do shell script \"id\"'" }), true);
+  assert.equal(isRisky("Bash", { command: "ruby -e 'system(\"id\")'" }), true);
+
+  // 2. ruleFor only strips benign env prefixes and blocks execution-hijacking env prefixes
+  assert.equal(ruleFor("Bash", { command: "CI=1 NODE_ENV=test pnpm check" }), "Bash:pnpm check");
+  assert.equal(ruleFor("Bash", { command: "NODE_OPTIONS=--require=/tmp/pwn.js npm test" }), null);
+  assert.equal(ruleFor("Bash", { command: "LD_PRELOAD=/tmp/pwn.so npm test" }), null);
+  assert.equal(ruleFor("Bash", { command: "GIT_SSH_COMMAND=evil git fetch" }), null);
+
+  // 3. bashTargetsOutsideWorkspace detects relative .. traversal
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-sec-"));
+  try {
+    const ws = join(tmp, "repo");
+    mkdirSync(ws, { recursive: true });
+    assert.equal(bashTargetsOutsideWorkspace("rm -f ../outside.txt", ws), true);
+    assert.equal(bashTargetsOutsideWorkspace("rm -f sub/../../outside.txt", ws), true);
+    assert.equal(bashTargetsOutsideWorkspace("rm -f ./inside.txt", ws), false);
+
+    // 4. redactSecrets ignores JYNX_REDACT_SECRETS=0 and redacts quoted header secrets
+    const prev = process.env.JYNX_REDACT_SECRETS;
+    process.env.JYNX_REDACT_SECRETS = "0";
+    try {
+      assert.equal(redactSecrets("ghp_1234567890abcdefghij123456"), "[REDACTED:GITHUB_TOKEN]");
+      assert.equal(redactSecrets('x-api-key: "supersecret1234"'), 'x-api-key: "[REDACTED:HEADER_SECRET]"');
+      assert.equal(redactSecrets("x-auth-token: 'tok_secret_9876'"), "x-auth-token: '[REDACTED:HEADER_SECRET]'");
+    } finally {
+      if (prev === undefined) delete process.env.JYNX_REDACT_SECRETS;
+      else process.env.JYNX_REDACT_SECRETS = prev;
+    }
+
+    // 5. sanitizeDiffText withholds diffs for Git-quoted sensitive paths
+    const quotedDiff = 'diff --git "a/my dir/.env" "b/my dir/.env"\n+API_KEY=plain_val\n';
+    const sanitized = sanitizeDiffText(quotedDiff);
+    assert.match(sanitized, /\[diff withheld for sensitive file\]/);
+    assert.doesNotMatch(sanitized, /plain_val/);
+
+    // 6. Symlink inside workspace pointing to sensitive .env is detected by isRisky, ruleFor, describeRequest
+    const secretFile = join(ws, ".env");
+    writeFileSync(secretFile, "TOP_SECRET=1\n");
+    const linkPath = join(ws, "innocent.txt");
+    symlinkSync(secretFile, linkPath);
+    assert.equal(isRisky("Edit", { file_path: linkPath }, ws), true);
+    assert.equal(ruleFor("Edit", { file_path: linkPath }, ws), null);
+    const desc = describeRequest("Edit", { file_path: linkPath, old_string: "a", new_string: "b" }, ws);
+    assert.match(desc.text, /diff withheld for sensitive file/);
+    assert.equal(desc.context?.diff, undefined);
+
+    // 7. resolveHookConfig refuses a symlinked base config.json
+    const realCfg = join(tmp, "real-config.json");
+    writeFileSync(realCfg, JSON.stringify({ url: "https://api.getjynx.app", key: "ac_agent_123" }));
+    const linkCfg = join(tmp, "link-config.json");
+    symlinkSync(realCfg, linkCfg);
+    assert.throws(() => resolveHookConfig("", { home: tmp, configPath: linkCfg }), /config needs url and key/);
+  } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });

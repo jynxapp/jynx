@@ -1206,7 +1206,7 @@ test("remote [UPDATE_COMPONENTS] safely spawns npx without shell and re-runs swe
     assert.equal(controllerSpawnCalls[0].opts.shell, false);
     assert.equal(capPayloads.length, 1);
     assert.equal(capPayloads[0].hook_version, "0.7.0");
-    assert.equal(capPayloads[0].cli_version, "2.1.0");
+    assert.equal(capPayloads[0].cli_version, "2.1.1");
     assert.ok(tells.some((t) => t.spoken.includes("Updated Jynx hooks and CLI tools")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -1441,5 +1441,82 @@ test("syncLiveAntigravitySessions skips rewriting sessions.json when live conver
     assert.equal(st2.ino, st1.ino, "unchanged sessions.json should not be rewritten via tmp+rename");
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("createBridgeController handles hello notes before automation sync and skips duplicate reconnect automation PUTs", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ws-order-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_ws_order" }));
+
+    const events = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/mcp")) {
+        const body = JSON.parse(init.body);
+        events.push(`mcp:${body.params.name}`);
+      } else if (u.endsWith("/v1/agent/harness-automations")) {
+        events.push("put:automations");
+      }
+      return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { ok: true } } }) };
+    };
+
+    class MockWebSocket {
+      constructor() {
+        this.readyState = 1;
+        this.listeners = new Map();
+        queueMicrotask(() => {
+          this.emit("open", {});
+          this.emit("message", {
+            data: JSON.stringify({
+              type: "hello",
+              phone_live: true,
+              questions: [],
+              notes: [{ id: "n-order", text: "[STATUS_QUERY] What is running?", said_at: Date.now() }],
+            }),
+          });
+          setTimeout(() => {
+            this.readyState = 3;
+            this.emit("close", { code: 1000, reason: "reconnect" });
+          }, 30);
+        });
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type, evt) {
+        for (const fn of this.listeners.get(type) ?? []) fn(evt);
+      }
+      send() {}
+      close() {}
+    }
+
+    const ctrl = createBridgeController({
+      plat: "win32",
+      home: tmp,
+      fetchImpl,
+      detectActiveToolsImpl: () => [],
+      sleepGuard: { setActive() {} },
+    });
+
+    await ctrl.runWebSocketOnce({ WebSocketImpl: MockWebSocket });
+    const tellIdx = events.indexOf("mcp:tell");
+    const putIdx = events.indexOf("put:automations");
+    assert.ok(tellIdx !== -1, "hello note should trigger mcp:tell");
+    assert.ok(putIdx !== -1, "initial connect should sync harness automations");
+    assert.ok(tellIdx < putIdx, "hello notes must be handled before harness automation sync");
+
+    events.length = 0;
+    await ctrl.runWebSocketOnce({ WebSocketImpl: MockWebSocket });
+    assert.equal(
+      events.includes("put:automations"),
+      false,
+      "immediate WS reconnect hello must skip redundant automation scan and PUT",
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 });

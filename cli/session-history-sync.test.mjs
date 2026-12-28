@@ -755,18 +755,18 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
 test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
   try {
-    assert.equal(CLI_VERSION, "2.1.0");
-    assert.equal(readCliVersion(), "2.1.0");
-    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.1.0");
+    assert.equal(CLI_VERSION, "2.1.1");
+    assert.equal(readCliVersion(), "2.1.1");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.1.1");
 
     const customPkg = join(tmp, "package.json");
-    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.1.0" }));
-    assert.equal(readCliVersion(customPkg), "2.1.0");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.1.1" }));
+    assert.equal(readCliVersion(customPkg), "2.1.1");
 
     // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
     assert.equal(detectInstalledHookVersion(tmp), null);
     const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
-    assert.equal(capsNoHook.cli_version, "2.1.0");
+    assert.equal(capsNoHook.cli_version, "2.1.1");
     assert.equal("hook_version" in capsNoHook, false);
 
     // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
@@ -793,7 +793,7 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
     assert.equal(res1.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 1);
-    assert.equal(capUploads[0].cli_version, "2.1.0");
+    assert.equal(capUploads[0].cli_version, "2.1.1");
     assert.equal(capUploads[0].hook_version, "0.6.0");
 
     // Unchanged versions skip PUT

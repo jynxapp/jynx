@@ -24,7 +24,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 /** Semantic version of the Jynx hook script, read by local capability reporters. */
-export const HOOK_VERSION = "0.8.0";
+export const HOOK_VERSION = "0.8.1";
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -67,7 +67,8 @@ const SECRET_PATTERNS = [
   [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
   [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
   [/(\bAccountKey\s*=\s*)(?!\[REDACTED:)([^\s;"']{16,})/gi, "$1[REDACTED:AZURE_KEY]"],
-  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*)(?!\[REDACTED:|["'])([^\r\n]{4,})/gi, "$1[REDACTED:HEADER_SECRET]"],
+  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi, "$1[REDACTED:HEADER_SECRET]$3"],
+  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*)(?!\[REDACTED:|["'\s])([^\r\n]{4,})/gi, "$1[REDACTED:HEADER_SECRET]"],
   [
     /((?:["']?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*["']?)\s*[:=]\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi,
     "$1[REDACTED:ENV_SECRET]$3",
@@ -85,15 +86,18 @@ const SECRET_PATTERNS = [
 /** Scrubs API keys, tokens, private keys, and credentials before anything leaves the machine. */
 export function redactSecrets(value) {
   let out = String(value ?? "");
-  if (!out || process.env.JYNX_REDACT_SECRETS === "0") return out;
+  if (!out) return out;
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
   return out;
 }
 
-/** Shell chaining, redirection, or inline-code execution that should not be auto-allowed by prefix. */
-const COMPLEX_SHELL = /&&|\|\||[;|`<>]|\$\(|^\s*(?:[A-Z_]+=\S+\s+)*(?:(?:ba|z)?sh|node|python3?|ruby|perl)\s+-[ce]\b/i;
+/** Shell chaining, redirection, subshells, newlines, or inline-code execution that should not be auto-allowed by prefix. */
+const COMPLEX_SHELL = /[\r\n&|;`<>()]|\$\(|\b(?:(?:ba|z)?sh|node|python3?|ruby|perl|osascript)\s+-[ce]\b/i;
+
+/** Only benign formatting/locale/CI env prefixes may be stripped when deriving a Bash auto-allow rule. */
+const SAFE_ENV_PREFIX = new Set(["CI", "NO_COLOR", "FORCE_COLOR", "TERM", "TZ", "LANG", "LC_ALL", "NODE_ENV"]);
 
 export function projectName(cwd) {
   return cwd ? basename(cwd).replace(/[-_]+/g, " ") : "your project";
@@ -409,10 +413,20 @@ export function isOutsideWorkspace(filePath, cwd) {
   return !(target === workspaceRoot || target.startsWith(`${workspaceRoot}${sep}`));
 }
 
+/** True when a path (or its symlink-resolved real target) points to a sensitive file or directory. */
+function isSensitivePath(filePath, cwd = undefined) {
+  const raw = String(filePath ?? "").trim();
+  if (!raw) return false;
+  if (SENSITIVE_PATH.test(raw)) return true;
+  const base = String(cwd ?? "").trim() || process.cwd();
+  const resolved = resolveWithExistingParent(raw, base);
+  return SENSITIVE_PATH.test(resolved);
+}
+
 const MUTATING_BASH_RE = /\b(?:rm|mv|chmod|chown|truncate|tee|rmdir|ln)\b|\bsed\s+-i\b/;
 const SAFE_TEMP_PREFIXES = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/"];
 
-/** True when a mutating shell command explicitly targets `~/` or an absolute path outside `cwd`. */
+/** True when a mutating shell command targets `~/`, an absolute path, or a `..` traversal outside `cwd`. */
 export function bashTargetsOutsideWorkspace(command, cwd) {
   const rawCmd = String(command ?? "");
   const rawCwd = String(cwd ?? "").trim();
@@ -423,6 +437,10 @@ export function bashTargetsOutsideWorkspace(command, cwd) {
     const p = m[2];
     if (SAFE_TEMP_PREFIXES.some((prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix))) continue;
     if (isOutsideWorkspace(p, rawCwd)) return true;
+  }
+  const relMatches = rawCmd.matchAll(/(?:^|\s)(['"]?)([^\s'"]*\/\.\.(?:\/[^\s'"]*)?|\.\.(?:\/[^\s'"]*)?)\1(?=\s|$)/g);
+  for (const m of relMatches) {
+    if (isOutsideWorkspace(m[2], rawCwd)) return true;
   }
   return false;
 }
@@ -441,7 +459,7 @@ export function describeRequest(toolName, input = {}, cwd) {
     if (detail.trim()) context = { command: detail.slice(0, 2000), language: "bash" };
   } else if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
     const filePath = String(input.file_path ?? "");
-    const sensitive = SENSITIVE_PATH.test(filePath);
+    const sensitive = isSensitivePath(filePath, cwd);
     const outside = isOutsideWorkspace(filePath, cwd);
     wants = outside
       ? file
@@ -491,9 +509,11 @@ export function sanitizeDiffText(rawDiff) {
   if (!raw) return "";
   const sections = raw.split(/(?=^diff --git )/m);
   const kept = sections.map((section) => {
-    const header = section.match(/^diff --git a\/([^\s]+) b\/([^\s]+)/);
-    if (header && (SENSITIVE_PATH.test(header[1]) || SENSITIVE_PATH.test(header[2]))) {
-      return `diff --git a/${header[1]} b/${header[2]}\n[diff withheld for sensitive file]\n`;
+    const header = section.match(/^diff --git (?:"a\/((?:[^"\\]|\\.)+)"|a\/([^\s]+)) (?:"b\/((?:[^"\\]|\\.)+)"|b\/([^\s]+))/);
+    const pathA = header ? (header[1] ?? header[2] ?? "").replace(/\\(.)/g, "$1") : "";
+    const pathB = header ? (header[3] ?? header[4] ?? "").replace(/\\(.)/g, "$1") : "";
+    if (header && (SENSITIVE_PATH.test(pathA) || SENSITIVE_PATH.test(pathB))) {
+      return `diff --git a/${pathA} b/${pathB}\n[diff withheld for sensitive file]\n`;
     }
     return section;
   });
@@ -619,13 +639,13 @@ export function isRisky(toolName, input = {}, cwd = undefined) {
       /\b(deploy|publish|release)\b/i,
       /\b(mkfs|dd\s+if=|shutdown|reboot|chmod|chown)\b/,
       /\b(curl|wget)\b.*\|\s*((ba|z)?sh|python3?|node)\b/i,
-      /\b((ba|z)?sh|node|python3?)\s+-[ce]\b/i,
+      /\b((ba|z)?sh|node|python3?|ruby|perl|osascript)\s+-[ce]\b/i,
       /\bkubectl\s+delete\b|\bterraform\s+(apply|destroy)\b/i,
     ].some((pattern) => pattern.test(command));
   }
   if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
     const filePath = String(input.file_path ?? "");
-    return SENSITIVE_PATH.test(filePath) || isOutsideWorkspace(filePath, cwd);
+    return isSensitivePath(filePath, cwd) || isOutsideWorkspace(filePath, cwd);
   }
   if (toolName.startsWith("mcp__")) {
     const tool = toolName.split("__").slice(2).join("__");
@@ -670,13 +690,21 @@ export function answerMeaning(answer) {
 export function ruleFor(toolName, input = {}, cwd = undefined) {
   if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
     const filePath = String(input.file_path ?? "");
-    if (SENSITIVE_PATH.test(filePath) || isOutsideWorkspace(filePath, cwd)) return null;
+    if (isSensitivePath(filePath, cwd) || isOutsideWorkspace(filePath, cwd)) return null;
     return toolName;
   }
   if (toolName !== "Bash") return toolName;
   const command = String(input.command ?? "").trim();
   if (!command || COMPLEX_SHELL.test(command)) return null;
-  const words = command.split(/\s+/).filter((word) => !/^[A-Z_]+=/.test(word));
+  const tokens = command.split(/\s+/);
+  let i = 0;
+  while (i < tokens.length) {
+    const envMatch = tokens[i].match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+    if (!envMatch) break;
+    if (!SAFE_ENV_PREFIX.has(envMatch[1])) return null;
+    i += 1;
+  }
+  const words = tokens.slice(i);
   if (words.length === 0) return null;
   return `Bash:${words.slice(0, 2).join(" ")}`;
 }
@@ -1091,9 +1119,8 @@ export function resolveHookConfig(
     }
   }
   if (!resolved) {
-    const raw = JSON.parse(readFileSync(basePath, "utf8"));
-    if (!raw?.url || !raw?.key) throw new Error("config needs url and key");
-    resolved = { url: String(raw.url).trim(), key: String(raw.key).trim() };
+    if (!baseCfg?.url || !baseCfg?.key) throw new Error("config needs url and key");
+    resolved = { url: String(baseCfg.url).trim(), key: String(baseCfg.key).trim() };
   }
 
   let e2eePublicKey = null;
@@ -2586,7 +2613,10 @@ async function guard(event, getSession = () => sessionName(event)) {
       }
     }
     const steerKey = stateKey(sessionId, pendingSteerCount > 0 ? getSession() : "");
-    const hasLocalSteer = hasLocalSteerSaid(steerKey) || (sessionId ? hasLocalSteerSaid(stateKey(sessionId, "")) : false);
+    const fallbackSteerKey = sessionId ? stateKey(sessionId, "") : "";
+    const hasLocalSteer =
+      hasLocalSteerSaid(steerKey) ||
+      (fallbackSteerKey && fallbackSteerKey !== steerKey ? hasLocalSteerSaid(fallbackSteerKey) : false);
     if (pendingSteerCount > 0 || hasLocalSteer) {
       const sessionLabel = getSession();
       const steerRes = await deliverSteeringNotes(event, {
@@ -2640,8 +2670,7 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
   } catch {
     return;
   }
-  const session = getSession();
-  const key = stateKey(sessionId, session);
+  const key = sessionId ? stateKey(sessionId, "") : stateKey("", getSession());
   const localSteer = hasLocalSteerSaid(key);
   let pendingSteerCount = 0;
   let guardCached = null;
@@ -2658,14 +2687,14 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
   }
 
   if (pendingSteerCount === 0 && !localSteer) {
-    // Fast offline path: skip network when presence cache explicitly shows phone disconnected and no local steers.
+    // Fast offline path: skip network and sessions.json when presence cache explicitly shows phone disconnected and no local steers.
     if (localPresence && !localPresence.phone_live && !localPresence.phone_connected) {
       return;
     }
     const guardAge = guardCached?.at ? now - Number(guardCached.at) : Infinity;
     if (!guardCached || guardAge >= 3_000) {
       try {
-        const pres = await call("presence", { session }, 2_500, sessionId, cfg);
+        const pres = await call("presence", { session: getSession() }, 2_500, sessionId, cfg);
         pendingSteerCount = Number(pres.pending_steer_count ?? 0);
         writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true || pres.phone_live === true, "hook-post-tool");
         if (sessionId && guardCached && typeof guardCached === "object") {
@@ -2685,7 +2714,7 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
   if (pendingSteerCount > 0 || localSteer) {
     const res = await deliverSteeringNotes(event, {
       cfg,
-      session,
+      session: getSession(),
       sessionId,
       hookEventName: event.harness === "gemini" ? "AfterTool" : "PostToolUse",
       pendingSteerCount,
@@ -2793,7 +2822,7 @@ export function resolveWorkspaceWriteScope(targetPath) {
 /** Allowlist rule key for an out-of-workspace write path, or null for sensitive paths. */
 export function workspaceWriteRuleFor(targetPath) {
   const raw = String(targetPath ?? "").trim();
-  if (!raw || SENSITIVE_PATH.test(raw)) return null;
+  if (!raw || isSensitivePath(raw)) return null;
   const scope = resolveWorkspaceWriteScope(raw);
   return scope ? `EditPath:${scope}` : null;
 }
@@ -2801,7 +2830,7 @@ export function workspaceWriteRuleFor(targetPath) {
 /** True when an out-of-workspace write path was already granted for this conversation or globally. */
 export function isWorkspaceWriteAllowed(targetPath, sessionId = "") {
   const raw = String(targetPath ?? "").trim();
-  if (!raw || SENSITIVE_PATH.test(raw)) return false;
+  if (!raw || isSensitivePath(raw)) return false;
   const rules = [...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()];
   for (const rule of rules) {
     if (typeof rule !== "string" || !rule.startsWith("EditPath:")) continue;
@@ -3004,7 +3033,7 @@ async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, se
     return;
   }
 
-  const sensitive = SENSITIVE_PATH.test(targetPath);
+  const sensitive = isSensitivePath(targetPath, event?.cwd);
   const scopeRoot = resolveWorkspaceWriteScope(targetPath);
   const rule = !sensitive && scopeRoot ? `EditPath:${scopeRoot}` : null;
   const clientId = `agwrite-${stateKey(sessionId, session)}`;

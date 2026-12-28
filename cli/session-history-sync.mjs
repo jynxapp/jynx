@@ -51,7 +51,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "2.1.0";
+export const CLI_VERSION = "2.1.1";
 
 export const HARNESS_IDS = [
   "claude",

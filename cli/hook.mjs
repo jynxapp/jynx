@@ -1,30 +1,77 @@
 #!/usr/bin/env node
-// Jynx for Claude Code: while you are live, Claude Code's "allow this?"
-// prompts are asked in your AirPods and your spoken yes or no goes back, and
-// you hear when it has finished. When you are not live it does nothing, and
-// Claude Code asks on screen as usual.
+// Jynx universal coding-agent hook: while you are live, permission prompts and
+// option pickers from any hook-capable harness (Claude Code, Antigravity, Codex,
+// Grok Build / Cursor, Gemini CLI, or generic MCP hooks) are asked in your AirPods
+// and your spoken yes or no goes back, and you hear when it has finished. When
+// you are not live it stays silent and the harness asks on screen as usual.
 //
-// Each Claude Code window is its own session, named after its project, so you
-// hear which one is speaking. After it finishes it keeps listening for ten
-// minutes: "Jynx, tell <project> to also fix the tests" becomes its next
-// instruction.
-//
-// Run by Claude Code as: node hook.mjs <event>, with the event's JSON on stdin.
-// It never approves by itself: no answer, an error or a timeout all end
-// with no output, which leaves the decision to the usual dialog.
+// Invoked as: node hook.mjs [--harness <id>] <event>, with the event JSON on stdin.
+// It never approves by itself: no answer, an error, or a timeout all end with no
+// output, which leaves the decision to the usual dialog.
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import {
+  clearDeletedSession,
+  isSessionDeleted,
+  readJsonNoSymlink,
+  updateSessionsRegistry,
+} from "./core/fs-atomic.mjs";
+import {
+  nameFilePath,
+  resolvePrincipalKey,
+  SENSITIVE_PATH,
+  stateDir,
+  stopFilePath,
+} from "./core/paths.mjs";
+import {
+  classifyFailure as classifyFailureCore,
+  decryptFromPhone,
+  encryptBoundedForPhone,
+  encryptForPhone,
+  redactSecrets,
+  truncateUtf8Bytes,
+} from "./core/security.mjs";
+import {
+  buildAgentSocketUrl,
+  materializeAttachments,
+  normalizedOrigin,
+  readDeskPresenceCache as readDeskPresenceCacheCore,
+  readPresenceCache as readPresenceCacheCore,
+  writePresenceCache as writePresenceCacheCore,
+} from "./core/transport.mjs";
+import {
+  formatPreToolDenyForHarness,
+  formatSteerOutputForHarness,
+  formatWorkspaceWriteDecisionForHarness,
+} from "./harnesses/adapters.mjs";
+import {
+  canonicalHarnessId,
+  GENERIC_MCP,
+  getHarnessDisplayName,
+  HARNESS_IDS,
+  isPlaceholderSessionName,
+  resolveHarnessId,
+} from "./harnesses/registry.mjs";
+
+export {
+  buildAgentSocketUrl,
+  decryptFromPhone,
+  encryptBoundedForPhone,
+  encryptForPhone,
+  redactSecrets,
+  truncateUtf8Bytes,
+};
 
 const execFileAsync = promisify(execFile);
 
 /** Semantic version of the Jynx hook script, read by local capability reporters. */
-export const HOOK_VERSION = "0.8.1";
+export const HOOK_VERSION = "0.9.0";
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -32,66 +79,9 @@ const ANSWER_SECONDS = 90;
 /** How long a finished session keeps listening for something said to it. */
 const LISTEN_SECONDS = 560;
 
-/** Max age for a local WebSocket-backed presence cache (~/.jynx/presence-cache.json). */
-const PRESENCE_CACHE_TTL_MS = 75_000;
-
 /** Cache TTL for PreToolUse stop/presence checks when Live (or stopped) vs offline. */
 const GUARD_ONLINE_TTL_MS = 15_000;
 const GUARD_OFFLINE_TTL_MS = 60_000;
-
-/** Paths that should never be silently auto-approved or have diffs sent to the cloud. */
-const SENSITIVE_PATH =
-  /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks|\.npmrc|\.pypirc|\.netrc)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
-
-const SECRET_PATTERNS = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "[REDACTED:PRIVATE_KEY]"],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,4096}/g, "[REDACTED:PRIVATE_KEY]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
-  [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:GITLAB_TOKEN]"],
-  [/\bdop_v1_[0-9a-fA-F]{32,}\b/g, "[REDACTED:DO_TOKEN]"],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:SLACK_TOKEN]"],
-  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:GOOGLE_KEY]"],
-  [/\bya29\.[0-9A-Za-z_-]{20,}\b/g, "[REDACTED:GOOGLE_TOKEN]"],
-  [/\bwhsec_[A-Za-z0-9]{16,}\b/g, "[REDACTED:WEBHOOK_SECRET]"],
-  [/\bhf_[A-Za-z0-9]{16,}\b/g, "[REDACTED:HF_TOKEN]"],
-  [/\bnpm_[A-Za-z0-9]{16,}\b/g, "[REDACTED:NPM_TOKEN]"],
-  [/\bpypi-[A-Za-z0-9_-]{20,}\b/g, "[REDACTED:PYPI_TOKEN]"],
-  [/\bsbp_[0-9a-fA-F]{20,}\b/g, "[REDACTED:SUPABASE_TOKEN]"],
-  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:SENDGRID_KEY]"],
-  [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b|\bjynx_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:JYNX_TOKEN]"],
-  [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
-  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^:\s/@]+):(?!\[REDACTED:)([^@\s/]+)@/gi, "$1:[REDACTED:PASSWORD]@"],
-  [/([?&](?:access_token|api_key|apikey|auth|client_secret|key|password|secret|sig|signature|token)=)(?!\[REDACTED:)([^&\s"']+)/gi, "$1[REDACTED:QUERY_SECRET]"],
-  [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\bAccountKey\s*=\s*)(?!\[REDACTED:)([^\s;"']{16,})/gi, "$1[REDACTED:AZURE_KEY]"],
-  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi, "$1[REDACTED:HEADER_SECRET]$3"],
-  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)\s*:\s*)(?!\[REDACTED:|["'\s])([^\r\n]{4,})/gi, "$1[REDACTED:HEADER_SECRET]"],
-  [
-    /((?:["']?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*["']?)\s*[:=]\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi,
-    "$1[REDACTED:ENV_SECRET]$3",
-  ],
-  [
-    /(\b[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*\s*[=:]\s*)(?!\[REDACTED:|["'])([^\s"'`]{6,})/gi,
-    "$1[REDACTED:ENV_SECRET]",
-  ],
-  [
-    /(\b[A-Z0-9_]+_KEY\s*[=:]\s*["']?)(?!\[REDACTED:)([^\s"'`]{6,})/g,
-    "$1[REDACTED:ENV_SECRET]",
-  ],
-];
-
-/** Scrubs API keys, tokens, private keys, and credentials before anything leaves the machine. */
-export function redactSecrets(value) {
-  let out = String(value ?? "");
-  if (!out) return out;
-  for (const [pattern, replacement] of SECRET_PATTERNS) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
-}
 
 /** Shell chaining, redirection, subshells, newlines, or inline-code execution that should not be auto-allowed by prefix. */
 const COMPLEX_SHELL = /[\r\n&|;`<>()]|\$\(|\b(?:(?:ba|z)?sh|node|python3?|ruby|perl|osascript)\s+-[ce]\b/i;
@@ -103,25 +93,13 @@ export function projectName(cwd) {
   return cwd ? basename(cwd).replace(/[-_]+/g, " ") : "your project";
 }
 
-/** Warm heads-up when Claude Code compacts context so the wearer knows why memory reset. */
-export function compactionNotice(project, trigger) {
+/** Warm heads-up when a harness compacts context so the wearer knows why memory reset. */
+export function compactionNotice(project, trigger, harness = "") {
   const mode = String(trigger || "").toLowerCase() === "auto" ? "auto-compacting" : "compacting";
-  return `Heads up, Claude Code is ${mode} context on ${project}.`;
+  const resolved = harness && harness !== GENERIC_MCP.id ? getHarnessDisplayName(harness) : "";
+  const label = resolved && resolved !== GENERIC_MCP.displayName ? resolved : "your coding agent";
+  return `Heads up, ${label} is ${mode} context on ${project}.`;
 }
-
-const RATE_LIMIT_PATTERN =
-  /\b(usage limit|usage_limit_reached|5[- ]hour (?:limit|cap)|weekly (?:limit|cap)|rate limit(?:ed)?|rate_limit_error|too many requests|http\s*429|status\s*429|error\s*429|quota exceeded|resource_exhausted|credit balance|spending limit|monthly limit|budget exceeded|hit your limit|limit reached|insufficient_quota)\b/i;
-
-const OVERLOADED_PATTERN =
-  /\b(overloaded_error|temporarily overloaded|provider is overloaded|http\s*529|status\s*529|error\s*529|http\s*503|status\s*503|service unavailable)\b/i;
-
-const AUTH_ERROR_PATTERN =
-  /\b(http\s*401|status\s*401|error\s*401|authentication_error|invalid_api_key|invalid api key|expired api key|oauth token expired|api key (?:is )?(?:invalid|revoked|expired))\b/i;
-
-const USAGE_LIMIT_PATTERN = new RegExp(
-  `${RATE_LIMIT_PATTERN.source}|${OVERLOADED_PATTERN.source}|${AUTH_ERROR_PATTERN.source}`,
-  "i",
-);
 
 /**
  * Classifies a tool or API failure message into structured failover categories:
@@ -129,36 +107,27 @@ const USAGE_LIMIT_PATTERN = new RegExp(
  * `overloaded` (529 / 503), `auth_error` (401), or `other`.
  */
 export function classifyFailure(message) {
-  const raw = String(message ?? "").trim();
-  if (!raw) return { category: "other", retryable: false, matched: false };
-  if (OVERLOADED_PATTERN.test(raw)) {
-    return { category: "overloaded", retryable: true, matched: true };
-  }
-  if (RATE_LIMIT_PATTERN.test(raw)) {
-    return { category: "rate_limit", retryable: true, matched: true };
-  }
-  if (AUTH_ERROR_PATTERN.test(raw)) {
-    return { category: "auth_error", retryable: false, matched: true };
-  }
-  return { category: "other", retryable: false, matched: false };
+  const { category, retryable, matched } = classifyFailureCore(message);
+  return { category, retryable, matched };
 }
 
 /**
  * Detects API rate limits, 5-hour usage caps, quota exhaustion, provider overload,
  * or authentication errors so Jynx alerts the user urgently in AirPods.
  */
-export function detectUsageAlert(message, project = "your project") {
+export function detectUsageAlert(message, project = "your project", harness = "") {
   const raw = String(message ?? "").trim();
-  if (!raw || !USAGE_LIMIT_PATTERN.test(raw)) return null;
-  const { category } = classifyFailure(raw);
-  if (category === "other") return null;
+  if (!raw) return null;
+  const { category, matched } = classifyFailure(raw);
+  if (!matched || category === "other") return null;
+  const actor = harness ? getHarnessDisplayName(harness) : "your coding agent";
   let spoken;
   if (category === "overloaded") {
     spoken = `Heads up, the AI provider is overloaded on ${project}. You may want to retry or switch models.`;
   } else if (category === "auth_error") {
-    spoken = `Heads up, your coding agent hit an authentication error on ${project}. Check your API key or login.`;
+    spoken = `Heads up, ${actor} hit an authentication error on ${project}. Check your API key or login.`;
   } else {
-    spoken = `Heads up, Claude Code hit a usage or rate limit on ${project}. Check your plan or switch models.`;
+    spoken = `Heads up, ${actor} hit a usage or rate limit on ${project}. Check your plan or switch models.`;
   }
   return {
     kind: "usage_limit",
@@ -264,19 +233,8 @@ export function evaluateWatchdog(
   };
 }
 
-const HOOK_PLACEHOLDER_SESSIONS = new Set([
-  "",
-  "voice",
-  "voice chat",
-  "antigravity",
-  "antigravity chat",
-  "session",
-  "scratch",
-  "your project",
-]);
-
 function isPlaceholderSessionLabel(name) {
-  return HOOK_PLACEHOLDER_SESSIONS.has(String(name || "").trim().toLowerCase());
+  return isPlaceholderSessionName(name);
 }
 
 function isBrainScratchCwd(cwd) {
@@ -292,7 +250,7 @@ export function extractDirectiveSessionName(prompt) {
     /pass\s+`?session\s*[:=]\s*["']([^"'\n]{2,40})["']`?/i.exec(text) ||
     /`session\s*:\s*["']([^"'\n]{2,40})["']`/i.exec(text);
   if (!match) return "";
-  const clean = match[1].trim().slice(0, 40);
+  const clean = match[1].trim().slice(0, 120);
   return isPlaceholderSessionLabel(clean) ? "" : clean;
 }
 
@@ -305,15 +263,10 @@ function readRegisteredSessionEntry(sessionId, harness = "") {
     const doc = JSON.parse(readFileSync(regPath, "utf8"));
     const sessions = doc?.sessions;
     if (!sessions || typeof sessions !== "object") return null;
-    const safeTool = String(harness || "").trim();
+    const safeTool = canonicalHarnessId(harness) || String(harness || "").trim();
     const candidates = [
       ...(safeTool ? [`${safeTool}:${id}`] : []),
-      `antigravity:${id}`,
-      `claude:${id}`,
-      `codex:${id}`,
-      `gemini:${id}`,
-      `opencode:${id}`,
-      `grok-build:${id}`,
+      ...HARNESS_IDS.map((h) => `${h}:${id}`),
     ];
     for (const key of candidates) {
       const entry = sessions[key];
@@ -327,14 +280,14 @@ function readRegisteredSessionEntry(sessionId, harness = "") {
 
 /** The session's name as you hear it: the title you gave it, registered canonical name, or its project's folder. */
 export function sessionName(event) {
-  const explicitTitle = String(event?.session_title || "").trim().slice(0, 40);
+  const explicitTitle = String(event?.session_title || "").trim().slice(0, 120);
   if (explicitTitle) {
     return explicitTitle.charAt(0).toUpperCase() + explicitTitle.slice(1);
   }
   const sessionId = String(event?.session_id || "").trim();
   const reg = sessionId ? readRegisteredSessionEntry(sessionId, event?.harness) : null;
   if (reg?.name) {
-    const regName = String(reg.name).trim().slice(0, 40);
+    const regName = String(reg.name).trim().slice(0, 120);
     if (reg.agentNamed && !isPlaceholderSessionLabel(regName)) {
       return regName;
     }
@@ -347,9 +300,9 @@ export function sessionName(event) {
     return directiveName;
   }
   if (reg?.name && !isPlaceholderSessionLabel(reg.name)) {
-    return String(reg.name).trim().slice(0, 40);
+    return String(reg.name).trim().slice(0, 120);
   }
-  const name = String(projectName(event?.cwd)).trim().slice(0, 40);
+  const name = String(projectName(event?.cwd)).trim().slice(0, 120);
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
@@ -446,8 +399,9 @@ export function bashTargetsOutsideWorkspace(command, cwd) {
 }
 
 /** A permission prompt as it would be said aloud, its detail for the screen, and optional structured context. */
-export function describeRequest(toolName, input = {}, cwd) {
+export function describeRequest(toolName, input = {}, cwd, harness = "") {
   const project = projectName(cwd);
+  const actor = harness ? getHarnessDisplayName(harness) : "Your agent";
   const file = typeof input.file_path === "string" ? basename(input.file_path) : null;
   let wants;
   let detail;
@@ -498,7 +452,7 @@ export function describeRequest(toolName, input = {}, cwd) {
   }
   return {
     spoken: redactSecrets(`Can I ${wants}?`).slice(0, 600),
-    text: redactSecrets(`Claude Code wants to ${wants} in ${project}.\n\n${detail}`).slice(0, 4000),
+    text: redactSecrets(`${actor} wants to ${wants} in ${project}.\n\n${detail}`).slice(0, 4000),
     ...(context && Object.keys(context).length > 0 ? { context } : {}),
   };
 }
@@ -649,7 +603,7 @@ export function isRisky(toolName, input = {}, cwd = undefined) {
   }
   if (toolName.startsWith("mcp__")) {
     const tool = toolName.split("__").slice(2).join("__");
-    return /(^|_)(delete|remove|send|post|publish|merge|pay|transfer|archive|deploy)(_|$)/i.test(tool);
+    return /(^|[_-])(delete|remove|drop|destroy|truncate|purge|revoke|send|post|publish|merge|pay|transfer|archive|deploy)([_-]|$)/i.test(tool);
   }
   return false;
 }
@@ -764,33 +718,26 @@ export function idleSeconds() {
   }
 }
 
-/** Max age for cached desktop Auto-Away presence in ~/.jynx/presence-cache.json. */
-const DESK_PRESENCE_TTL_MS = 30_000;
-
 /**
  * Reads fresh desktop Auto-Away state from ~/.jynx/presence-cache.json if updated within 30s.
  * Returns `{ desk_state, idle_seconds, desk_updated_at }` or null when missing/stale.
  */
 export function readDeskPresenceCache(now = Date.now()) {
-  try {
-    const p = presenceCachePath();
-    if (!existsSync(p) || lstatSync(p).isSymbolicLink()) return null;
-    const parsed = JSON.parse(readFileSync(p, "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    const deskState = typeof parsed.desk_state === "string" ? parsed.desk_state.trim().toLowerCase() : "";
-    if (!deskState) return null;
-    const rawUpdated = Number(parsed.desk_updated_at ?? 0);
-    if (!Number.isFinite(rawUpdated) || rawUpdated <= 0) return null;
-    const updatedMs = rawUpdated < 1e12 ? rawUpdated * 1000 : rawUpdated;
-    if (now - updatedMs >= DESK_PRESENCE_TTL_MS || updatedMs - now > 10_000) return null;
-    return {
-      desk_state: deskState,
-      idle_seconds: typeof parsed.idle_seconds === "number" && Number.isFinite(parsed.idle_seconds) ? parsed.idle_seconds : null,
-      desk_updated_at: updatedMs,
-    };
-  } catch {
-    return null;
+  return readDeskPresenceCacheCore({ dir: stateDir(), now });
+}
+
+function evaluateCachedDeskAtKeyboard(now = Date.now()) {
+  const cachedDesk = readDeskPresenceCache(now);
+  if (!cachedDesk) return null;
+  if (cachedDesk.desk_state === "away" || cachedDesk.desk_state === "locked") return false;
+  if (cachedDesk.desk_state === "at_desk") {
+    if (cachedDesk.idle_seconds !== null) {
+      const elapsedSec = Math.max(0, (now - cachedDesk.desk_updated_at) / 1000);
+      return cachedDesk.idle_seconds + elapsedSec < 20;
+    }
+    return true;
   }
+  return null;
 }
 
 /**
@@ -799,21 +746,20 @@ export function readDeskPresenceCache(now = Date.now()) {
  */
 export function atKeyboard(now = Date.now(), idleSecondsImpl = idleSeconds) {
   if (process.env.JYNX_IGNORE_IDLE === "1") return false;
-  const cachedDesk = readDeskPresenceCache(now);
-  if (cachedDesk) {
-    if (cachedDesk.desk_state === "at_desk") return true;
-    if (cachedDesk.desk_state === "away" || cachedDesk.desk_state === "locked") return false;
-  }
+  const cachedDesk = evaluateCachedDeskAtKeyboard(now);
+  if (cachedDesk !== null) return cachedDesk;
   const idle = idleSecondsImpl();
   return idle !== null && idle < 20;
 }
 
-/** Async non-blocking variant of `atKeyboard()` for concurrent Stop/hook execution. */
-async function atKeyboardAsync() {
+/** Async non-blocking variant of `atKeyboard()` for Stop hooks, honoring fresh desk presence cache before `ioreg`. */
+export async function atKeyboardAsync(now = Date.now(), execFileAsyncImpl = execFileAsync) {
   if (process.env.JYNX_IGNORE_IDLE === "1") return false;
+  const cachedDesk = evaluateCachedDeskAtKeyboard(now);
+  if (cachedDesk !== null) return cachedDesk;
   if (process.platform !== "darwin") return false;
   try {
-    const { stdout } = await execFileAsync("ioreg", ["-c", "IOHIDSystem"], { encoding: "utf8", timeout: 1500 });
+    const { stdout } = await execFileAsyncImpl("ioreg", ["-c", "IOHIDSystem"], { encoding: "utf8", timeout: 1500 });
     const match = stdout.match(/"HIDIdleTime"\s*=\s*(\d+)/);
     const idle = match ? Number(match[1]) / 1e9 : null;
     return idle !== null && idle < 20;
@@ -834,9 +780,9 @@ export function workingOn(prompt) {
   ) {
     return "Thinking";
   }
-  let line = words.slice(0, 9).join(" ");
-  if (line.length > 64) line = line.slice(0, 64).replace(/\s+\S*$/, "");
-  return `Working on: ${line}${words.length > 9 || line.length < words.slice(0, 9).join(" ").length ? "\u2026" : ""}`.slice(0, 80);
+  if (cleaned.length <= 160) return cleaned;
+  const cut = cleaned.slice(0, 159).replace(/\s+\S*$/, "").trim();
+  return `${cut || cleaned.slice(0, 159)}\u2026`;
 }
 
 /** The assistant's last message as plain words, for "read me the details". */
@@ -849,227 +795,6 @@ export function plainText(markdown) {
     .replace(/[*_|]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-/**
- * Optional zero-knowledge E2EE encryption for local hooks using X25519 + HKDF-SHA256 + AES-256-GCM.
- * Matches `Vault.swift` (`JYNX_E2EE_V1:<base64-json>`).
- */
-export function encryptForPhone(plaintext, recipientPublicKeyBase64) {
-  const pubRaw = Buffer.from(recipientPublicKeyBase64, "base64");
-  if (pubRaw.length !== 32) throw new Error("e2eePublicKey must be 32 raw X25519 bytes");
-  // Wrap raw 32-byte X25519 public key in standard SPKI DER prefix (12 bytes).
-  const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
-  const recipientKey = createPublicKey({ key: Buffer.concat([spkiPrefix, pubRaw]), format: "der", type: "spki" });
-  const { publicKey: ephPub, privateKey: ephPriv } = generateKeyPairSync("x25519");
-  const shared = diffieHellman({ privateKey: ephPriv, publicKey: recipientKey });
-  const symKey = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from("jynx-e2ee-v1", "utf8"), 32));
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", symKey, nonce);
-  const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final(), cipher.getAuthTag()]);
-  const ephRaw = ephPub.export({ format: "der", type: "spki" }).subarray(-32);
-  const envelope = JSON.stringify({
-    epk: ephRaw.toString("base64"),
-    nonce: nonce.toString("base64"),
-    ct: ct.toString("base64"),
-  });
-  return `JYNX_E2EE_V1:${Buffer.from(envelope, "utf8").toString("base64")}`;
-}
-
-/** Truncates a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
-export function truncateUtf8Bytes(text, maxBytes) {
-  const s = String(text ?? "");
-  if (maxBytes <= 0) return "";
-  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
-  let bytes = 0;
-  let out = "";
-  for (const ch of s) {
-    const chBytes = Buffer.byteLength(ch, "utf8");
-    if (bytes + chBytes > maxBytes) break;
-    bytes += chBytes;
-    out += ch;
-  }
-  return out;
-}
-
-/**
- * Encrypts plaintext with a strict UTF-8 byte budget and shrink-and-reencrypt loop
- * so the resulting envelope is guaranteed <= maxEnvelopeChars. NEVER downgrades to plaintext.
- */
-export function encryptBoundedForPhone(
-  plaintext,
-  recipientPublicKeyBase64,
-  { initialMaxBytes = 2100, maxEnvelopeChars = 4000 } = {},
-) {
-  let budget = Math.max(48, initialMaxBytes);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const candidate = truncateUtf8Bytes(plaintext, budget);
-    const sealed = encryptForPhone(candidate, recipientPublicKeyBase64);
-    if (sealed.length <= maxEnvelopeChars) return sealed;
-    if (budget <= 48) break;
-    budget = Math.max(48, Math.floor(budget * 0.72));
-  }
-  return encryptForPhone("", recipientPublicKeyBase64);
-}
-
-/**
- * Decrypts a `JYNX_E2EE_V1:<base64-json>` envelope locally using the recipient's X25519 private key
- * (raw 32-byte base64, PKCS8 PEM, or KeyObject). Returns plaintext on success, or null on failure.
- */
-export function decryptFromPhone(sealed, recipientPrivateKey) {
-  const raw = String(sealed ?? "");
-  if (!raw.startsWith("JYNX_E2EE_V1:")) return raw;
-  if (!recipientPrivateKey) return null;
-  try {
-    let privateKeyObj = recipientPrivateKey;
-    if (typeof recipientPrivateKey === "string") {
-      const trimmed = recipientPrivateKey.trim();
-      if (!trimmed) return null;
-      if (trimmed.includes("BEGIN PRIVATE KEY")) {
-        privateKeyObj = createPrivateKey(trimmed);
-      } else {
-        const privRaw = Buffer.from(trimmed, "base64");
-        if (privRaw.length !== 32) return null;
-        // Standard PKCS8 DER prefix for a raw 32-byte X25519 private key (16 bytes).
-        const pkcs8Prefix = Buffer.from("302e020100300506032b656e04220420", "hex");
-        privateKeyObj = createPrivateKey({ key: Buffer.concat([pkcs8Prefix, privRaw]), format: "der", type: "pkcs8" });
-      }
-    }
-    const env = JSON.parse(Buffer.from(raw.slice("JYNX_E2EE_V1:".length), "base64").toString("utf8"));
-    if (!env || typeof env.epk !== "string" || typeof env.nonce !== "string" || typeof env.ct !== "string") return null;
-    const epkRaw = Buffer.from(env.epk, "base64");
-    const nonce = Buffer.from(env.nonce, "base64");
-    const ctAndTag = Buffer.from(env.ct, "base64");
-    if (epkRaw.length !== 32 || nonce.length !== 12 || ctAndTag.length < 16) return null;
-    const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
-    const ephPub = createPublicKey({ key: Buffer.concat([spkiPrefix, epkRaw]), format: "der", type: "spki" });
-    const shared = diffieHellman({ privateKey: privateKeyObj, publicKey: ephPub });
-    const symKey = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from("jynx-e2ee-v1", "utf8"), 32));
-    const decipher = createDecipheriv("aes-256-gcm", symKey, nonce);
-    decipher.setAuthTag(ctAndTag.subarray(ctAndTag.length - 16));
-    return Buffer.concat([decipher.update(ctAndTag.subarray(0, ctAndTag.length - 16)), decipher.final()]).toString("utf8");
-  } catch {
-    return null;
-  }
-}
-
-function readJsonSafeNoSymlink(filePath) {
-  try {
-    if (!existsSync(filePath) || lstatSync(filePath).isSymbolicLink()) return null;
-    const raw = readFileSync(filePath, "utf8").trim();
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function loadPrincipalKeyFile(principal, home = homedir()) {
-  if (!principal) return null;
-  const safe = String(principal).trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
-  const keyPath = join(home, ".jynx", "keys", `${safe}.json`);
-  const parsed = readJsonSafeNoSymlink(keyPath);
-  if (parsed?.url && parsed?.key) {
-    return { url: String(parsed.url).trim(), key: String(parsed.key).trim() };
-  }
-  return null;
-}
-
-function vsCodeUserDirForHook(home = homedir(), plat = platform()) {
-  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
-  if (plat === "win32") return join(process.env.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
-  return join(home, ".config", "Code", "User");
-}
-
-function extractBearerHeader(headers) {
-  if (!headers || typeof headers !== "object") return "";
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === "authorization" && typeof v === "string") {
-      const m = /^bearer\s+(.+)$/i.exec(v.trim());
-      if (m) return m[1].trim();
-    }
-  }
-  return "";
-}
-
-function readNativeHarnessConfigForHook(harness, home = homedir(), plat = platform()) {
-  const h = String(harness || "").trim().toLowerCase();
-  if (!h) return null;
-  if (h === "codex") {
-    const tomlPath = join(home, ".codex", "config.toml");
-    try {
-      if (!existsSync(tomlPath) || lstatSync(tomlPath).isSymbolicLink()) return null;
-      const raw = readFileSync(tomlPath, "utf8");
-      const blockMatch = raw.match(/\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/);
-      if (!blockMatch) return null;
-      const block = blockMatch[0];
-      const urlMatch = block.match(/^\s*url\s*=\s*"([^"]+)"/m);
-      const bearerMatch = block.match(/Authorization\s*=\s*"Bearer\s+([^"]+)"/i);
-      const url = urlMatch ? urlMatch[1].trim() : "";
-      const key = bearerMatch ? bearerMatch[1].trim() : "";
-      return url && key ? { url, key } : null;
-    } catch {
-      return null;
-    }
-  }
-  const descriptors = {
-    claude: { path: join(home, ".claude.json"), section: "mcpServers", urlKeys: ["url"] },
-    "grok-build": { path: join(home, ".cursor", "mcp.json"), section: "mcpServers", urlKeys: ["url"] },
-    windsurf: { path: join(home, ".codeium", "windsurf", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
-    vscode: { path: join(vsCodeUserDirForHook(home, plat), "mcp.json"), section: "servers", urlKeys: ["url"] },
-    cline: {
-      path: join(vsCodeUserDirForHook(home, plat), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
-      section: "mcpServers",
-      urlKeys: ["url"],
-    },
-    roo: {
-      path: join(vsCodeUserDirForHook(home, plat), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
-      section: "mcpServers",
-      urlKeys: ["url"],
-    },
-    gemini: { path: join(home, ".gemini", "settings.json"), section: "mcpServers", urlKeys: ["httpUrl", "url"] },
-    antigravity: { path: join(home, ".gemini", "config", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
-    opencode: { path: join(home, ".config", "opencode", "opencode.json"), section: "mcp", urlKeys: ["url"] },
-  };
-  const spec = descriptors[h];
-  if (!spec) return null;
-  const doc = readJsonSafeNoSymlink(spec.path);
-  const entry = doc?.[spec.section]?.jynx;
-  if (!entry || typeof entry !== "object") return null;
-  const url = spec.urlKeys.map((k) => entry[k]).find((v) => typeof v === "string" && v.trim())?.trim() || "";
-  const key = extractBearerHeader(entry.headers);
-  return url && key ? { url, key } : null;
-}
-
-function readHarnessKeyEntry(harness, jynxDir) {
-  const h = String(harness || "").trim().toLowerCase();
-  if (!h) return null;
-  const hkPath = join(jynxDir, "harness-keys.json");
-  const parsed = readJsonSafeNoSymlink(hkPath);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const rawMap =
-    parsed.harnesses && typeof parsed.harnesses === "object" && !Array.isArray(parsed.harnesses)
-      ? parsed.harnesses
-      : parsed.keys && typeof parsed.keys === "object" && !Array.isArray(parsed.keys)
-        ? parsed.keys
-        : parsed;
-  const entry = rawMap[h];
-  if (entry && typeof entry === "object" && typeof entry.url === "string" && typeof entry.key === "string") {
-    const url = entry.url.trim();
-    const key = entry.key.trim();
-    if (url && key) return { url, key };
-  }
-  return null;
-}
-
-function normalizedOriginForHook(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || "").trim());
-    const host = u.hostname.toLowerCase().replace(/^api\./, "");
-    const port = u.port ? `:${u.port}` : "";
-    return `${u.protocol}//${host}${port}`;
-  } catch {
-    return null;
-  }
 }
 
 function readOptionalPrivateKey(baseCfg, jynxDir) {
@@ -1089,49 +814,41 @@ function readOptionalPrivateKey(baseCfg, jynxDir) {
 }
 
 /**
- * Resolves the Jynx connection for any harness, mirroring `session-history-sync.mjs:resolveHarnessConnection`:
+ * Resolves the Jynx connection for any harness via `cli/core/paths.mjs:resolvePrincipalKey`:
  * checks per-harness isolated key files (`~/.jynx/keys/<harness>.json`), native harness MCP configs,
  * and legacy `~/.jynx/harness-keys.json` (when `JYNX_CONFIG` is not overridden), falling back to
  * `~/.jynx/config.json`, while preserving E2EE key origin matching.
  */
 export function resolveHookConfig(
   harness = "",
-  { home = homedir(), plat = platform(), configPath = process.env.JYNX_CONFIG || "" } = {},
+  { home = homedir(), plat = platform(), configPath = process.env.JYNX_CONFIG || "", includePrivateKey = true } = {},
 ) {
   const jynxDir = configPath ? dirname(configPath) : join(home, ".jynx");
   const basePath = configPath || join(home, ".jynx", "config.json");
-  const baseCfg = readJsonSafeNoSymlink(basePath);
-  const safeHarness = String(harness || "").trim().toLowerCase();
+  const baseCfg = readJsonNoSymlink(basePath);
+  const safeHarness = canonicalHarnessId(harness) || String(harness || "").trim().toLowerCase();
 
-  let resolved = null;
-  if (safeHarness) {
-    if (!configPath) {
-      const principalCfg = loadPrincipalKeyFile(safeHarness, home);
-      if (principalCfg) resolved = principalCfg;
-      if (!resolved) {
-        const nativeCfg = readNativeHarnessConfigForHook(safeHarness, home, plat);
-        if (nativeCfg) resolved = nativeCfg;
-      }
-    }
-    if (!resolved) {
-      const hk = readHarnessKeyEntry(safeHarness, jynxDir);
-      if (hk) resolved = hk;
-    }
-  }
-  if (!resolved) {
-    if (!baseCfg?.url || !baseCfg?.key) throw new Error("config needs url and key");
-    resolved = { url: String(baseCfg.url).trim(), key: String(baseCfg.key).trim() };
+  const resolved = resolvePrincipalKey(safeHarness, {
+    home,
+    plat,
+    configPath,
+    allowSharedFallback: true,
+    allowCompanionFallback: false,
+    allowAnyHarnessFallback: false,
+  });
+  if (!resolved?.url || !resolved?.key) {
+    throw new Error("config needs url and key");
   }
 
   let e2eePublicKey = null;
   if (typeof baseCfg?.e2eePublicKey === "string" && baseCfg.e2eePublicKey.trim()) {
-    const baseNorm = normalizedOriginForHook(baseCfg.url);
-    const resNorm = normalizedOriginForHook(resolved.url);
+    const baseNorm = normalizedOrigin(baseCfg.url);
+    const resNorm = normalizedOrigin(resolved.url);
     if (!baseNorm || !resNorm || baseNorm === resNorm) {
       e2eePublicKey = baseCfg.e2eePublicKey.trim();
     }
   }
-  const e2eePrivateKey = readOptionalPrivateKey(baseCfg, jynxDir);
+  const e2eePrivateKey = includePrivateKey ? readOptionalPrivateKey(baseCfg, jynxDir) : null;
   return {
     url: resolved.url,
     key: resolved.key,
@@ -1140,12 +857,8 @@ export function resolveHookConfig(
   };
 }
 
-export function config(harness = "") {
-  return resolveHookConfig(harness);
-}
-
-function stateDir() {
-  return process.env.JYNX_CONFIG ? join(process.env.JYNX_CONFIG, "..") : join(homedir(), ".jynx");
+export function config(harness = "", opts = {}) {
+  return resolveHookConfig(harness, opts);
 }
 
 function stateKey(sessionId, session) {
@@ -1306,72 +1019,14 @@ function stopPreviousListener(key) {
   }
 }
 
-function presenceCachePath() {
-  return join(stateDir(), "presence-cache.json");
-}
-
 /** Reads a fresh local presence cache written by a live WebSocket client or recent presence call. */
 export function readPresenceCache(expectedUrl, now = Date.now()) {
-  if (!expectedUrl) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(presenceCachePath(), "utf8"));
-    if (!parsed || typeof parsed !== "object") return null;
-    if (String(parsed.url || "") !== String(expectedUrl)) return null;
-    const at = Number(parsed.at || 0);
-    if (!Number.isFinite(at) || at <= 0 || now - at >= PRESENCE_CACHE_TTL_MS || at - now > 10_000) return null;
-    return {
-      phone_live: parsed.phone_live === true,
-      phone_connected: parsed.phone_connected === true,
-      at,
-      source: String(parsed.source || ""),
-    };
-  } catch {
-    return null;
-  }
+  return readPresenceCacheCore(expectedUrl, { dir: stateDir(), now });
 }
 
 /** Persists the latest phone presence locally while preserving cached desktop Auto-Away fields. */
 export function writePresenceCache(url, phoneLive, phoneConnected = phoneLive, source = "hook", now = Date.now()) {
-  if (!url) return;
-  try {
-    const cacheFile = presenceCachePath();
-    let existing = null;
-    try {
-      if (existsSync(cacheFile) && !lstatSync(cacheFile).isSymbolicLink()) {
-        const parsed = JSON.parse(readFileSync(cacheFile, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
-      }
-    } catch {
-      existing = null;
-    }
-    mkdirSync(stateDir(), { recursive: true });
-    const next = {
-      ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
-      ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
-      ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
-      url: String(url),
-      phone_live: phoneLive === true,
-      phone_connected: phoneConnected === true,
-      at: now,
-      source,
-    };
-    writeFileSync(cacheFile, JSON.stringify(next), { mode: 0o600 });
-  } catch {
-    // Non-fatal.
-  }
-}
-
-/** Builds the hibernatable `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
-export function buildAgentSocketUrl(mcpUrl, { session = "", sessionId = "", allSessions = false, clientId = "" } = {}) {
-  const url = new URL(mcpUrl);
-  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
-  url.pathname = "/v1/agent/socket";
-  url.search = "";
-  if (session) url.searchParams.set("session", session);
-  if (sessionId) url.searchParams.set("session_id", sessionId);
-  if (allSessions) url.searchParams.set("all_sessions", "1");
-  if (clientId) url.searchParams.set("client", clientId);
-  return url.toString();
+  writePresenceCacheCore(url, phoneLive, phoneConnected, { dir: stateDir(), source, now });
 }
 
 /**
@@ -1719,6 +1374,30 @@ function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineM
 const PHONE_DRIVEN_SESSION_TTL_MS = 10 * 60_000;
 const PHONE_DRIVEN_GLOBAL_TTL_MS = 2 * 60_000;
 
+/** Records a recent phone-driven interaction in `~/.jynx/phone-driven.json`. */
+function markSessionPhoneDriven(sessionId = "", now = Date.now()) {
+  try {
+    const dir = stateDir();
+    const file = join(dir, "phone-driven.json");
+    let sessions = {};
+    if (existsSync(file) && !lstatSync(file).isSymbolicLink()) {
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object") {
+        sessions = { ...parsed.sessions };
+      }
+    }
+    const cutoff = now - 30 * 60_000;
+    for (const [k, ts] of Object.entries(sessions)) {
+      if (typeof ts !== "number" || ts < cutoff) delete sessions[k];
+    }
+    if (sessionId) sessions[String(sessionId)] = now;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify({ last_dispatch_at: now, sessions }, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
 /** Returns true if this session (or a brand-new turn) was recently dispatched from the Jynx app. */
 export function isRecentlyPhoneDriven(sessionId = "", now = Date.now()) {
   try {
@@ -1822,7 +1501,7 @@ function rememberAllowed(sessionId, rule) {
 }
 
 function namePath(sessionId) {
-  return join(stateDir(), `name-${sessionId.replace(/[^a-zA-Z0-9-]/g, "")}.txt`);
+  return nameFilePath(sessionId, stateDir());
 }
 
 /**
@@ -1843,25 +1522,30 @@ async function forgetOldName(event, session, harnessOrCfg = event?.harness) {
   mkdirSync(stateDir(), { recursive: true, mode: 0o700 });
   writeFileSync(namePath(sessionId), session, { mode: 0o600 });
   if (before) {
-    let cfg = harnessOrCfg && typeof harnessOrCfg === "object" ? harnessOrCfg : null;
-    if (!cfg) {
-      const h = typeof harnessOrCfg === "string" ? harnessOrCfg : event?.harness;
-      try {
-        cfg = config(h);
-      } catch {
-        cfg = null;
+    const resolvedHarness = typeof harnessOrCfg === "string" ? harnessOrCfg : event?.harness;
+    // Antigravity renames sessions in-place via external_id (PUT /v1/agent/sessions,
+    // POST /v1/agent/sessions/history, and status with session_id); sending an empty status
+    // to the old name is unnecessary and can resurrect the old title on older servers.
+    if (resolvedHarness !== "antigravity") {
+      let cfg = harnessOrCfg && typeof harnessOrCfg === "object" ? harnessOrCfg : null;
+      if (!cfg) {
+        try {
+          cfg = config(resolvedHarness);
+        } catch {
+          cfg = null;
+        }
       }
+      if (cfg) await call("status", { doing: "", session: before }, 4_000, sessionId, cfg).catch(() => {});
     }
-    if (cfg) await call("status", { doing: "", session: before }, 4_000, sessionId, cfg).catch(() => {});
   }
   return before || "";
 }
 
 function guardPath(sessionId) {
-  return join(stateDir(), `stop-${sessionId.replace(/[^a-zA-Z0-9-]/g, "")}.json`);
+  return stopFilePath(sessionId, stateDir());
 }
 
-function cleanStatusLabel(raw, maxLen = 72) {
+function cleanStatusLabel(raw, maxLen = 160) {
   let s = String(raw ?? "")
     .replace(/[`*_#>\r\n\t]+/g, " ")
     .replace(/\u2014/g, ", ")
@@ -2066,29 +1750,86 @@ export function evaluateSmartStatusUpdate(prevState, candidate, now = Date.now()
   return { send: true, payload: candidate, nextState };
 }
 
-/** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Antigravity, Grok Build / Cursor, Gemini CLI). */
-export function formatPreToolDeny(harness = "claude", reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
-  if (harness === "grok-build") {
-    return { permission: "deny", userMessage: reason, agentMessage: reason };
-  }
-  if (harness === "gemini" || harness === "antigravity") {
-    return { decision: "deny", reason };
+/** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Antigravity, Grok Build / Cursor, Gemini CLI, generic-mcp). */
+export function formatPreToolDeny(harness = GENERIC_MCP.id, reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
+  return formatPreToolDenyForHarness(harness, reason);
+}
+
+/** Parses `hook.mjs` CLI argv, extracting optional `--harness <id>` alongside `<eventName>` and `<extraArg>`. */
+export function parseHookCliArgs(argv = []) {
+  let explicitHarness = "";
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = String(argv[i] ?? "");
+    if (arg === "--harness" && argv[i + 1]) {
+      explicitHarness = String(argv[++i]).trim();
+    } else if (arg.startsWith("--harness=")) {
+      explicitHarness = arg.slice("--harness=".length).trim();
+    } else {
+      positional.push(arg);
+    }
   }
   return {
-    hookSpecificOutput: {
-      hookEventName: "PreToolUse",
-      permissionDecision: "deny",
-      permissionDecisionReason: reason,
-    },
+    explicitHarness,
+    rawEventName: positional[0] || "",
+    extraArg: positional[1] || "",
   };
 }
 
+const CLAUDE_HOOK_EVENTS = new Set([
+  "PermissionRequest",
+  "PreToolUse",
+  "PostToolUse",
+  "PostToolUseFailure",
+  "UserPromptSubmit",
+  "Stop",
+  "StopFailure",
+  "Listen",
+  "PreCompact",
+  "SessionStart",
+  "SessionEnd",
+  "Notification",
+]);
+
+function hasClaudePayloadFields(source) {
+  if (!source || typeof source !== "object") return false;
+  return (
+    typeof source.session_id === "string" ||
+    typeof source.transcript_path === "string" ||
+    typeof source.tool_name === "string" ||
+    typeof source.last_assistant_message === "string" ||
+    typeof source.notification_type === "string" ||
+    typeof source.trigger === "string" ||
+    typeof source.prompt === "string" ||
+    typeof source.cwd === "string"
+  );
+}
+
+const CLAUDE_PASCAL_TOOLS = new Set([
+  "Bash",
+  "Edit",
+  "Write",
+  "NotebookEdit",
+  "Read",
+  "Glob",
+  "Grep",
+  "WebFetch",
+  "WebSearch",
+  "TodoWrite",
+  "TaskUpdate",
+  "TaskCreate",
+  "AskUserQuestion",
+  "Agent",
+  "Task",
+]);
+
 /**
  * Normalizes hook event names and payloads from Claude Code, Antigravity, OpenAI Codex CLI (`notify` JSON arg),
- * Grok Build / Cursor (`hooks.json`), and Gemini CLI (`BeforeAgent` / `BeforeTool` / `AfterAgent`)
- * into a single canonical event shape so every harness gets guardrails, diff digests, and checkpoints.
+ * Grok Build / Cursor (`hooks.json`), Gemini CLI (`BeforeAgent` / `BeforeTool` / `AfterAgent`), or generic MCP
+ * clients into a single canonical event shape. Honors explicit `--harness <id>` and never silently defaults
+ * truly unknown payloads to `"claude"` (uses `"generic-mcp"` instead).
  */
-export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = "") {
+export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = "", explicitHarness = "") {
   let source = rawEvent && typeof rawEvent === "object" ? rawEvent : {};
   if (Object.keys(source).length === 0 && typeof extraArg === "string" && extraArg.trim().startsWith("{")) {
     try {
@@ -2099,8 +1840,11 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     }
   }
 
-  let harness = "claude";
-  if (
+  let harness = "";
+  const explicitRaw = String(explicitHarness || source.harness || "").trim();
+  if (explicitRaw) {
+    harness = resolveHarnessId(explicitRaw) || GENERIC_MCP.id;
+  } else if (
     rawEventName === "AntigravityPreInvocation" ||
     rawEventName === "AntigravityPreTool" ||
     rawEventName === "AntigravityAskQuestion" ||
@@ -2131,15 +1875,20 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     ["BeforeTool", "AfterTool", "BeforeAgent", "AfterAgent"].includes(source.hook_event_name)
   ) {
     harness = "gemini";
+  } else if (
+    ((CLAUDE_HOOK_EVENTS.has(rawEventName) || CLAUDE_HOOK_EVENTS.has(source.hook_event_name)) && hasClaudePayloadFields(source)) ||
+    (typeof source.transcript_path === "string" && /[\\/]\.claude[\\/]/i.test(source.transcript_path)) ||
+    CLAUDE_PASCAL_TOOLS.has(String(source.tool_name || "")) ||
+    ["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(source.notification_type) ||
+    source.last_assistant_message !== undefined ||
+    source.trigger !== undefined
+  ) {
+    harness = "claude";
+  } else {
+    harness = GENERIC_MCP.id;
   }
 
-  const HARNESS_LABELS = {
-    claude: "Claude Code",
-    antigravity: "Antigravity",
-    codex: "Codex",
-    "grok-build": "Grok Build",
-    gemini: "Gemini CLI",
-  };
+  const harnessLabel = getHarnessDisplayName(harness) || "Your agent";
 
   let eventName = rawEventName;
   if (rawEventName === "AntigravityPreInvocation") {
@@ -2153,11 +1902,10 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   } else if (
     rawEventName === "BeforeTool" ||
     rawEventName === "beforeShellExecution" ||
-    rawEventName === "afterFileEdit" ||
     rawEventName === "beforeReadFile"
   ) {
     eventName = "PreToolUse";
-  } else if (rawEventName === "AfterTool" || rawEventName === "PostToolUse") {
+  } else if (rawEventName === "AfterTool" || rawEventName === "PostToolUse" || rawEventName === "afterFileEdit") {
     eventName = "PostToolUse";
   } else if (rawEventName === "PostToolUseFailure" || rawEventName === "StopFailure") {
     eventName = rawEventName;
@@ -2209,6 +1957,17 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     } else if (/^(?:edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file)$/i.test(agRawName)) {
       tool_name = "Edit";
       tool_input = { file_path: String(agRawArgs.Path ?? agRawArgs.TargetFile ?? agRawArgs.file_path ?? "") };
+    } else if (agRawName === "call_mcp_tool") {
+      const mcpServer = String(agRawArgs.ServerName ?? agRawArgs.serverName ?? agRawArgs.server ?? "").trim();
+      const mcpTool = String(agRawArgs.ToolName ?? agRawArgs.toolName ?? agRawArgs.tool ?? "").trim();
+      const innerArgs = agRawArgs.Arguments ?? agRawArgs.arguments;
+      if (mcpServer && mcpTool) {
+        tool_name = `mcp__${mcpServer}__${mcpTool}`;
+        tool_input = innerArgs && typeof innerArgs === "object" ? innerArgs : agRawArgs;
+      } else {
+        tool_name = agRawName;
+        tool_input = agRawArgs;
+      }
     } else {
       tool_name = agRawName;
       tool_input = agRawArgs;
@@ -2244,7 +2003,7 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
   return {
     eventName,
     harness,
-    harnessLabel: HARNESS_LABELS[harness] || "Your agent",
+    harnessLabel,
     event: {
       ...source,
       ...(cwd ? { cwd } : {}),
@@ -2254,7 +2013,7 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
       ...(tool_name ? { tool_name } : {}),
       ...(tool_input ? { tool_input } : {}),
       harness,
-      harness_label: HARNESS_LABELS[harness] || "Your agent",
+      harness_label: harnessLabel,
     },
   };
 }
@@ -2273,91 +2032,10 @@ export function isStopOrRedirectSteer(text) {
 
 /**
  * Formats mid-flight steering output for Claude Code (`PreToolUse` / `PostToolUse`),
- * Gemini CLI (`BeforeTool` / `AfterTool`), Cursor / Grok Build, or Antigravity.
+ * Gemini CLI (`BeforeTool` / `AfterTool`), Cursor / Grok Build, Antigravity, or generic-mcp.
  */
-export function formatSteerHookOutput({ harness = "claude", hookEventName = "PostToolUse", texts = [], isStopRedirect = false } = {}) {
-  const joined = (Array.isArray(texts) ? texts : [texts])
-    .map((t) => String(t ?? "").trim())
-    .filter(Boolean)
-    .join(" ");
-  if (!joined) return null;
-  const message = `Mid-flight steering from user via Jynx: ${joined}`;
-  const isPreTool = hookEventName === "PreToolUse" || hookEventName === "BeforeTool";
-
-  if (harness === "gemini") {
-    const geminiEvent = isPreTool ? "BeforeTool" : "AfterTool";
-    if (isPreTool && isStopRedirect) {
-      return {
-        decision: "deny",
-        reason: `${message} Stop the pending tool call and follow this redirect immediately.`,
-        hookSpecificOutput: {
-          hookEventName: geminiEvent,
-          additionalContext: message,
-        },
-        systemMessage: message,
-      };
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName: geminiEvent,
-        additionalContext: message,
-      },
-      systemMessage: message,
-    };
-  }
-
-  if (harness === "grok-build") {
-    if (isPreTool && isStopRedirect) {
-      return {
-        permission: "deny",
-        userMessage: message,
-        agentMessage: `${message} Stop the pending tool call and follow this redirect immediately.`,
-      };
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName,
-        additionalContext: message,
-      },
-      systemMessage: message,
-    };
-  }
-
-  if (harness === "antigravity") {
-    if (isPreTool && isStopRedirect) {
-      return {
-        decision: "deny",
-        reason: `${message} Stop the pending tool call and follow this redirect immediately.`,
-        systemMessage: message,
-      };
-    }
-    return {
-      hookSpecificOutput: {
-        hookEventName,
-        additionalContext: message,
-      },
-      systemMessage: message,
-    };
-  }
-
-  // Claude Code (default)
-  if (isPreTool && isStopRedirect) {
-    return {
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "deny",
-        permissionDecisionReason: `${message} Stop the pending tool call and follow this redirect immediately.`,
-      },
-      systemMessage: message,
-    };
-  }
-  return {
-    hookSpecificOutput: {
-      hookEventName: isPreTool ? "PreToolUse" : "PostToolUse",
-      additionalContext: message,
-    },
-    systemMessage: message,
-  };
+export function formatSteerHookOutput({ harness = GENERIC_MCP.id, hookEventName = "PostToolUse", texts = [], isStopRedirect = false } = {}) {
+  return formatSteerOutputForHarness({ harness, hookEventName, texts, isStopRedirect });
 }
 
 /** Fetches pending mid-flight steering notes (`priority=steer&peek=1`) via the fast hook REST endpoint. */
@@ -2454,6 +2132,8 @@ async function deliverSteeringNotes(
   }
   if (combined.length === 0) return { delivered: false, isStopRedirect: false, ackedIds: [] };
 
+  let privateKeyResolved = typeof cfg?.e2eePrivateKey === "string" && cfg.e2eePrivateKey.length > 0;
+  let privateKey = privateKeyResolved ? cfg.e2eePrivateKey : null;
   const texts = [];
   const seenTexts = new Set();
   const ackIds = [];
@@ -2462,7 +2142,15 @@ async function deliverSteeringNotes(
     if (!rawText) continue;
     let plain = rawText;
     if (rawText.startsWith("JYNX_E2EE_V1:")) {
-      const decrypted = decryptFromPhone(rawText, cfg?.e2eePrivateKey);
+      if (!privateKeyResolved) {
+        privateKeyResolved = true;
+        try {
+          privateKey = resolveHookConfig(event.harness).e2eePrivateKey ?? null;
+        } catch {
+          privateKey = null;
+        }
+      }
+      const decrypted = decryptFromPhone(rawText, privateKey);
       if (decrypted === null || !decrypted.trim()) continue;
       plain = decrypted.trim();
     }
@@ -2476,13 +2164,14 @@ async function deliverSteeringNotes(
   if (texts.length === 0) return { delivered: false, isStopRedirect: false, ackedIds: [] };
   const isStopRedirect = texts.some((t) => isStopOrRedirectSteer(t));
   const output = formatSteerHookOutput({
-    harness: event.harness || "claude",
+    harness: event.harness || GENERIC_MCP.id,
     hookEventName,
     texts,
     isStopRedirect,
   });
   if (!output) return { delivered: false, isStopRedirect: false, ackedIds: [] };
 
+  markSessionPhoneDriven(sessionId);
   writeOut(1, JSON.stringify(output));
   if (ackIds.length > 0) {
     await ackSteerNotes(cfg, ackIds, { session, sessionId, fetchImpl });
@@ -2502,7 +2191,7 @@ async function guard(event, getSession = () => sessionName(event)) {
   if (!sessionId) return;
   let cfg = null;
   try {
-    cfg = config(event.harness);
+    cfg = config(event.harness, { includePrivateKey: false });
   } catch {
     return;
   }
@@ -2510,16 +2199,21 @@ async function guard(event, getSession = () => sessionName(event)) {
   let phoneLive = false;
   let phoneConnected = false;
   let pendingSteerCount = 0;
+  let promptKey = "";
   let statusAt = 0;
   let statusState = null;
   let watchdog = null;
   let cachedAt = 0;
   let prevGuardRaw = null;
+  let parsedGuard = null;
+  let awaitedRemote = false;
   const now = Date.now();
   const localPresence = readPresenceCache(cfg.url, now);
   try {
     prevGuardRaw = readFileSync(guardPath(sessionId), "utf8");
     const cached = JSON.parse(prevGuardRaw);
+    parsedGuard = cached && typeof cached === "object" ? cached : null;
+    promptKey = typeof cached.promptKey === "string" ? cached.promptKey : "";
     statusAt = Number(cached.statusAt ?? 0);
     statusState = cached.statusState && typeof cached.statusState === "object"
       ? cached.statusState
@@ -2545,6 +2239,7 @@ async function guard(event, getSession = () => sessionName(event)) {
     // Not asked yet.
   }
   if (stopped === null) {
+    awaitedRemote = true;
     try {
       const pres = await call("presence", { session: getSession() }, 2_500, sessionId, cfg);
       stopped = pres.stopped === true;
@@ -2559,17 +2254,38 @@ async function guard(event, getSession = () => sessionName(event)) {
     }
     cachedAt = Date.now();
   }
-  const saveGuardState = (nextWatchdog, nextStatusState = statusState, nextSteerCount = pendingSteerCount) => {
+  const saveGuardState = (nextWatchdog, nextStatusState = statusState, nextSteerCount = pendingSteerCount, { sentStatus = false } = {}) => {
     try {
-      const nextAt = Number(nextStatusState?.at ?? statusAt ?? 0);
+      let diskGuard = parsedGuard;
+      if (awaitedRemote) {
+        try {
+          diskGuard = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
+        } catch {
+          diskGuard = null;
+        }
+      }
+      const mergedPromptKey = promptKey || (typeof diskGuard?.promptKey === "string" ? diskGuard.promptKey : "");
+      let mergedStatusState = nextStatusState;
+      const diskStatus = diskGuard?.statusState && typeof diskGuard.statusState === "object" ? diskGuard.statusState : null;
+      if (diskStatus) {
+        const diskAt = Number(diskStatus.at ?? 0);
+        const localAt = Number(mergedStatusState?.at ?? statusAt ?? 0);
+        const diskExplicitBeatsLocal =
+          diskStatus.phase === "explicit" && mergedStatusState?.phase !== "explicit" && (!sentStatus || diskAt >= localAt);
+        if ((!sentStatus && diskAt > localAt) || diskExplicitBeatsLocal) {
+          mergedStatusState = diskStatus;
+        }
+      }
+      const nextAt = Number(mergedStatusState?.at ?? statusAt ?? 0);
       const serialized = JSON.stringify({
         at: cachedAt,
         stopped,
         phoneLive,
         phoneConnected,
         pendingSteerCount: nextSteerCount,
+        ...(mergedPromptKey ? { promptKey: mergedPromptKey } : {}),
         statusAt: nextAt,
-        statusState: nextStatusState,
+        statusState: mergedStatusState,
         watchdog: nextWatchdog,
       });
       if (serialized === prevGuardRaw) return;
@@ -2586,7 +2302,9 @@ async function guard(event, getSession = () => sessionName(event)) {
       session: getSession,
     });
     let nextStatusState = statusState;
+    let sentStatus = false;
     if (alert && phoneLive && !atKeyboard()) {
+      awaitedRemote = true;
       await call(
         "tell",
         { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session: getSession() },
@@ -2595,21 +2313,24 @@ async function guard(event, getSession = () => sessionName(event)) {
         cfg,
       ).catch(() => {});
     }
-    if (phoneLive || phoneConnected) {
-      const candidate = classifyToolActivity(event.tool_name, event.tool_input, event.harness);
+    const candidate = classifyToolActivity(event.tool_name, event.tool_input, event.harness);
+    if (phoneLive || phoneConnected || candidate?.phase === "explicit") {
       const decision = evaluateSmartStatusUpdate(statusState, candidate, Date.now());
       if (decision.send && decision.payload) {
         const statusArgs = {
           doing: decision.payload.doing,
           session: getSession(),
+          ...(sessionId ? { session_id: sessionId } : {}),
           ...(typeof decision.payload.progress === "number" ? { progress: decision.payload.progress } : {}),
           ...(decision.payload.step ? { step: decision.payload.step } : {}),
         };
+        awaitedRemote = true;
         const statusRes = await call("status", statusArgs, 2_000, sessionId, cfg).catch(() => null);
         if (statusRes && Number(statusRes.pending_steer_count || 0) > 0) {
           pendingSteerCount = Number(statusRes.pending_steer_count);
         }
         nextStatusState = decision.nextState;
+        sentStatus = true;
       }
     }
     const steerKey = stateKey(sessionId, pendingSteerCount > 0 ? getSession() : "");
@@ -2618,6 +2339,7 @@ async function guard(event, getSession = () => sessionName(event)) {
       hasLocalSteerSaid(steerKey) ||
       (fallbackSteerKey && fallbackSteerKey !== steerKey ? hasLocalSteerSaid(fallbackSteerKey) : false);
     if (pendingSteerCount > 0 || hasLocalSteer) {
+      awaitedRemote = true;
       const sessionLabel = getSession();
       const steerRes = await deliverSteeringNotes(event, {
         cfg,
@@ -2628,20 +2350,21 @@ async function guard(event, getSession = () => sessionName(event)) {
       });
       if (steerRes.delivered) {
         pendingSteerCount = 0;
-        saveGuardState(nextState, nextStatusState, 0);
+        saveGuardState(nextState, nextStatusState, 0, { sentStatus });
         return;
       }
     }
-    saveGuardState(nextState, nextStatusState, pendingSteerCount);
-    if (event.harness === "antigravity" && event.tool_name === "Edit") {
+    saveGuardState(nextState, nextStatusState, pendingSteerCount, { sentStatus });
+    if (event.tool_name === "Edit" || event.tool_name === "Write" || event.tool_name === "NotebookEdit") {
       const targetPath = String(event.tool_input?.file_path ?? "");
       const allowedRoots = [
         ...(Array.isArray(event.workspacePaths) ? event.workspacePaths : []),
+        ...(Array.isArray(event.workspace_roots) ? event.workspace_roots : []),
         ...(event.cwd ? [event.cwd] : []),
         ...(event.artifactDirectoryPath ? [event.artifactDirectoryPath] : []),
       ].filter(Boolean);
       if (targetPath && allowedRoots.length > 0 && allowedRoots.every((root) => isOutsideWorkspace(targetPath, root))) {
-        await handleAntigravityWorkspaceWriteGuard(event, {
+        await handleWorkspaceWriteGuard(event, {
           targetPath,
           cfg,
           session: getSession(),
@@ -2666,7 +2389,7 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
   const sessionId = String(event.session_id ?? "");
   let cfg = null;
   try {
-    cfg = config(event.harness);
+    cfg = config(event.harness, { includePrivateKey: false });
   } catch {
     return;
   }
@@ -2738,12 +2461,12 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
 async function handleToolFailure(event, session, sessionId, project, harnessLabel) {
   let cfg = null;
   try {
-    cfg = config(event.harness);
+    cfg = config(event.harness, { includePrivateKey: false });
   } catch {
     return;
   }
   const rawError = String(event.error ?? event.tool_error ?? event.message ?? event.stderr ?? "").trim();
-  const usageAlert = detectUsageAlert(rawError, project);
+  const usageAlert = detectUsageAlert(rawError, project, event.harness);
   if (usageAlert && !atKeyboard()) {
     try {
       if (await isLive(cfg)) {
@@ -2841,15 +2564,18 @@ export function isWorkspaceWriteAllowed(targetPath, sessionId = "") {
   return false;
 }
 
-/** Builds a Jynx `ask` payload mirroring Antigravity's out-of-workspace write permission options. */
+/** Builds a Jynx `ask` payload for out-of-workspace file-write permission prompts across any hook-capable harness. */
 export function buildWorkspaceWriteAskPayload({
   targetPath,
   scopeRoot = "",
   sensitive = false,
-  session = "Antigravity",
+  session = "",
+  harness = "",
   expiresIn = ANSWER_SECONDS,
   waitSeconds = 25,
 } = {}) {
+  const harnessDisplayName = harness ? getHarnessDisplayName(harness) : "Your agent";
+  const resolvedSession = session || harnessDisplayName;
   const rawPath = String(targetPath ?? "").trim();
   const safePath = redactSecrets(rawPath);
   const fileName = basename(rawPath) || "a file";
@@ -2883,8 +2609,8 @@ export function buildWorkspaceWriteAskPayload({
         default: "Got it, passing that back.",
       };
   const spoken = sensitive
-    ? `Antigravity wants to edit a sensitive file outside the active workspace in ${folderLabel}. Should I allow this time or say no?`
-    : `Antigravity wants to edit a file in ${folderLabel}, which is outside the active workspace. Allow this time, always in this chat, always allow, or no?`;
+    ? `${harnessDisplayName} wants to edit a sensitive file outside the active workspace in ${folderLabel}. Should I allow this time or say no?`
+    : `${harnessDisplayName} wants to edit a file in ${folderLabel}, which is outside the active workspace. Allow this time, always in this chat, always allow, or no?`;
   const optionLines = sensitive
     ? ["1. Allow this time", "2. No (tell the agent what to do instead)"]
     : [
@@ -2897,7 +2623,7 @@ export function buildWorkspaceWriteAskPayload({
     [
       "Allow write access to this path?",
       "",
-      `Antigravity wants to edit ${fileName} outside the active workspace:`,
+      `${harnessDisplayName} wants to edit ${fileName} outside the active workspace:`,
       safePath,
       "",
       ...optionLines,
@@ -2927,7 +2653,7 @@ export function buildWorkspaceWriteAskPayload({
     pause_seconds: 1.5,
     expires_in: expiresIn,
     wait_seconds: waitSeconds,
-    session,
+    session: resolvedSession,
   };
 }
 
@@ -3010,25 +2736,25 @@ export function parseWorkspaceWriteDecision(answer, { sensitive = false } = {}) 
   return null;
 }
 
-async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, session, sessionId, phoneLive, phoneConnected }) {
+async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sessionId, phoneLive, phoneConnected }) {
+  const harness = event?.harness || GENERIC_MCP.id;
   const fileName = basename(targetPath) || "this file";
+  const emitDecision = (decision, reason = "") => {
+    const payload = formatWorkspaceWriteDecisionForHarness(harness, { decision, reason });
+    if (payload) writeOut(1, JSON.stringify(payload));
+  };
   const fallbackForceAsk = () => {
-    writeOut(
-      1,
-      JSON.stringify({
-        decision: "force_ask",
-        reason: `Jynx Workspace Boundary Guard: ${fileName} is outside the active workspace.`,
-      }),
-    );
+    emitDecision("force_ask", `Jynx Workspace Boundary Guard: ${fileName} is outside the active workspace.`);
   };
 
   if (isWorkspaceWriteAllowed(targetPath, sessionId)) {
-    writeOut(1, JSON.stringify({ decision: "allow" }));
+    emitDecision("allow");
     return;
   }
 
   const phoneDriven = isRecentlyPhoneDriven(sessionId);
-  if (atKeyboard() && !phoneDriven) {
+  const phoneReachable = phoneLive || phoneConnected;
+  if (atKeyboard() && !phoneDriven && !phoneReachable) {
     fallbackForceAsk();
     return;
   }
@@ -3036,7 +2762,7 @@ async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, se
   const sensitive = isSensitivePath(targetPath, event?.cwd);
   const scopeRoot = resolveWorkspaceWriteScope(targetPath);
   const rule = !sensitive && scopeRoot ? `EditPath:${scopeRoot}` : null;
-  const clientId = `agwrite-${stateKey(sessionId, session)}`;
+  const clientId = `wswrite-${stateKey(sessionId, session)}`;
   const ws = await openAgentSocket(cfg, { session, clientId });
   let result = null;
   try {
@@ -3056,6 +2782,7 @@ async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, se
       scopeRoot,
       sensitive,
       session,
+      harness,
       expiresIn: ANSWER_SECONDS,
       waitSeconds: ws ? 0 : 25,
     });
@@ -3097,23 +2824,23 @@ async function handleAntigravityWorkspaceWriteGuard(event, { targetPath, cfg, se
 
   if (parsed.decision === "allow_conversation") {
     if (rule && sessionId) rememberAllowed(sessionId, rule);
-    writeOut(1, JSON.stringify({ decision: "allow" }));
+    emitDecision("allow");
     return;
   }
   if (parsed.decision === "allow_always") {
     if (rule) rememberGlobalAllowed(rule);
-    writeOut(1, JSON.stringify({ decision: "allow" }));
+    emitDecision("allow");
     return;
   }
   if (parsed.decision === "allow_once") {
-    writeOut(1, JSON.stringify({ decision: "allow" }));
+    emitDecision("allow");
     return;
   }
   if (parsed.decision === "deny") {
     const reason = parsed.customReason
       ? `The user denied write access to ${fileName} via Jynx, saying: "${parsed.customReason}". Treat that as their instruction.`
       : `The user denied write access to ${fileName} via Jynx.`;
-    writeOut(1, JSON.stringify({ decision: "deny", reason }));
+    emitDecision("deny", reason);
     return;
   }
 
@@ -3621,126 +3348,10 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
  * back to their computer. Falls back silently to the normal screen modal if offline,
  * at the keyboard, or unanswered.
  */
-function mimeExtensionForAttachment(mime) {
-  const m = String(mime || "").split(";")[0].trim().toLowerCase();
-  const map = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/webp": "webp",
-    "image/gif": "gif",
-    "image/heic": "heic",
-    "image/heif": "heif",
-    "application/pdf": "pdf",
-    "application/json": "json",
-    "application/xml": "xml",
-    "application/yaml": "yaml",
-    "application/x-yaml": "yaml",
-    "application/javascript": "js",
-    "application/typescript": "ts",
-    "application/x-sh": "sh",
-    "application/zip": "zip",
-    "text/plain": "txt",
-    "text/markdown": "md",
-    "text/csv": "csv",
-  };
-  if (map[m]) return map[m];
-  if (m.startsWith("audio/")) return m.slice(6).replace(/[^a-z0-9]/g, "") || "m4a";
-  if (m.startsWith("text/")) return "txt";
-  return "bin";
-}
-
-function safeAttachmentFileName(rawName, mime, index) {
-  const rawBase = basename(String(rawName || "").replace(/\\/g, "/"))
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .replace(/[^a-zA-Z0-9._-]/g, "_")
-    .replace(/^\.+/, "")
-    .slice(0, 120);
-  if (rawBase && rawBase.includes(".")) return rawBase;
-  const ext = mimeExtensionForAttachment(mime);
-  return rawBase ? `${rawBase}.${ext}` : `attachment-${index + 1}.${ext}`;
-}
-
-function pruneOldAttachmentDirs(rootDir, maxAgeMs = 7 * 24 * 60 * 60 * 1000) {
-  try {
-    const cutoff = Date.now() - maxAgeMs;
-    for (const ent of readdirSync(rootDir, { withFileTypes: true })) {
-      const full = join(rootDir, ent.name);
-      try {
-        const st = statSync(full);
-        if (st.mtimeMs < cutoff) rmSync(full, { recursive: true, force: true });
-      } catch {
-        // Ignore disappearances.
-      }
-    }
-  } catch {
-    // Non-fatal.
-  }
-}
-
-async function fetchDeferredAttachmentsForNote(cfg, noteId) {
-  if (!cfg?.url || !cfg?.key || !noteId) return [];
-  try {
-    const origin = new URL(cfg.url).origin;
-    const res = await fetch(`${origin}/v1/agent/notes/${encodeURIComponent(noteId)}/attachments`, {
-      headers: { Authorization: `Bearer ${cfg.key}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data?.attachments) ? data.attachments : [];
-  } catch {
-    return [];
-  }
-}
-
 /** Materializes phone image/file attachments from notes/answers to `~/.jynx/attachments/` (`0o600`). */
 export async function materializeAttachmentsForHooks(items, cfg = null, { dir = stateDir(), idPrefix = "att" } = {}) {
-  const list = Array.isArray(items) ? items : [];
-  if (list.length === 0) return [];
-  const rootDir = join(dir, "attachments");
-  const saved = [];
-  for (const item of list) {
-    if (!item || typeof item !== "object") continue;
-    const itemId = String(item.id || `${idPrefix}-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || idPrefix;
-    let attachments = Array.isArray(item.attachments) && item.attachments.length > 0
-      ? item.attachments
-      : item.attachment
-        ? [item.attachment]
-        : [];
-    if ((item.attachments_deferred || attachments.some((a) => !a?.data)) && item.id && cfg) {
-      const fetched = await fetchDeferredAttachmentsForNote(cfg, String(item.id));
-      if (fetched.length > 0) attachments = fetched;
-    }
-    const valid = attachments.filter((att) => att && typeof att.data === "string" && att.data.length > 0);
-    if (valid.length === 0) continue;
-    const noteDir = join(rootDir, itemId);
-    try {
-      mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-      mkdirSync(noteDir, { recursive: true, mode: 0o700 });
-      for (let i = 0; i < valid.length; i++) {
-        const att = valid[i];
-        let name = safeAttachmentFileName(att.filename, att.mime_type, i);
-        let dest = join(noteDir, name);
-        if (existsSync(dest)) {
-          name = `${i + 1}-${name}`;
-          dest = join(noteDir, name);
-        }
-        const buf = Buffer.from(att.data, "base64");
-        writeFileSync(dest, buf, { mode: 0o600 });
-        saved.push({
-          path: dest,
-          mime_type: String(att.mime_type || "application/octet-stream"),
-          filename: name,
-          size_bytes: buf.length,
-          ...(att.caption ? { caption: String(att.caption) } : {}),
-        });
-      }
-    } catch {
-      // Non-fatal.
-    }
-  }
-  if (saved.length > 0) pruneOldAttachmentDirs(rootDir);
-  return saved;
+  const res = await materializeAttachments(items, cfg, { dir, idPrefix, pruneOld: true });
+  return res.saved;
 }
 
 function formatSavedAttachmentsNote(saved) {
@@ -3757,11 +3368,12 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
   if (questions.length === 0) return;
   const sessionId = String(event.session_id ?? "");
   const phoneDriven = isRecentlyPhoneDriven(sessionId);
-  if (atKeyboard() && !phoneDriven) return;
   const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
-  const acceptConnected = phoneDriven;
-  if (cachedPresence && !(acceptConnected ? (cachedPresence.phone_live || cachedPresence.phone_connected) : cachedPresence.phone_live)) return;
+  const cachedReachable = cachedPresence ? (cachedPresence.phone_live || cachedPresence.phone_connected) : null;
+  if (cachedReachable === false) return;
+  if (atKeyboard() && !phoneDriven && cachedReachable !== true) return;
+  const acceptConnected = true;
 
   const session = sessionName(event);
   const clientId = `askq-${stateKey(sessionId, session)}`;
@@ -3829,13 +3441,15 @@ async function permissionRequest(event) {
     const allowed = new Set([...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()]);
     if (allowed.has(rule)) return decide("allow");
   }
-  // You are at the keyboard: the usual dialog is in front of you, unless this turn was driven from Jynx.
+  // You are at the keyboard: the usual dialog is in front of you, unless this turn was driven from Jynx
+  // or the Jynx app is actively connected on your phone.
   const phoneDriven = isRecentlyPhoneDriven(sessionId);
-  if (atKeyboard() && !phoneDriven) return;
   const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
-  const acceptConnected = phoneDriven;
-  if (cachedPresence && !(acceptConnected ? (cachedPresence.phone_live || cachedPresence.phone_connected) : cachedPresence.phone_live)) return;
+  const cachedReachable = cachedPresence ? (cachedPresence.phone_live || cachedPresence.phone_connected) : null;
+  if (cachedReachable === false) return;
+  if (atKeyboard() && !phoneDriven && cachedReachable !== true) return;
+  const acceptConnected = true;
 
   const session = sessionName(event);
   const clientId = `perm-${stateKey(sessionId, session)}`;
@@ -3847,7 +3461,7 @@ async function permissionRequest(event) {
     } else {
       if (!(acceptConnected ? await isConnected(cfg) : await isLive(cfg))) return;
     }
-    const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd);
+    const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd, event.harness);
     const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
     const deadline = Date.now() + ANSWER_SECONDS * 1000;
     result = await call(
@@ -3868,7 +3482,7 @@ async function permissionRequest(event) {
       cfg,
     );
 
-    const stillReachable = (r) => (acceptConnected ? r.phone_live !== false || r.phone_connected !== false : r.phone_live !== false);
+    const stillReachable = (r) => (acceptConnected ? r.phone_live !== false || r.phone_connected === true : r.phone_live !== false);
     if (ws && result.status === "pending" && stillReachable(result)) {
       const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected });
       if (outcome.kind === "answer") {
@@ -3877,7 +3491,7 @@ async function permissionRequest(event) {
         result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId, cfg).catch(() => result);
       } else if (outcome.kind === "closed" && Date.now() < deadline) {
         // Socket dropped mid-wait: fall back cleanly to HTTP get_answer for any remaining time.
-        while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+        while (result.status === "pending" && stillReachable(result) && Date.now() < deadline) {
           const remainingMs = deadline - Date.now();
           if (remainingMs <= 1000) break;
           const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -3885,8 +3499,8 @@ async function permissionRequest(event) {
         }
       }
     } else {
-      // HTTP fallback: if Live mode flipped off between presence and ask (or mid-wait), cancel immediately and fall back to screen.
-      while (result.status === "pending" && result.phone_live !== false && Date.now() < deadline) {
+      // HTTP fallback: if phone disconnects between presence and ask (or mid-wait), cancel immediately and fall back to screen.
+      while (result.status === "pending" && stillReachable(result) && Date.now() < deadline) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 1000) break;
         const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -3898,7 +3512,7 @@ async function permissionRequest(event) {
   }
   if (!result) return;
   if (result.status === "pending") {
-    await call("cancel", { id: result.id }, 4_000, sessionId).catch(() => {});
+    await call("cancel", { id: result.id }, 4_000, sessionId, cfg).catch(() => {});
     return;
   }
   if (result.status !== "answered") return;
@@ -4024,207 +3638,58 @@ async function listen(session, sessionId, harness = "") {
   }
 }
 
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function sleepSyncMs(ms) {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // Fallback busy wait.
-    }
-  }
-}
-
-function atomicWriteJsonLocked(targetPath, lockPath, mutator) {
-  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
-  const nonce = randomBytes(8).toString("hex");
-  const deadline = Date.now() + 1500;
-  let acquired = false;
-
-  while (Date.now() < deadline) {
-    try {
-      const st = lstatSync(lockPath);
-      if (st.isSymbolicLink()) return;
-      let parsed = null;
-      try {
-        parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-      } catch {
-        parsed = null;
-      }
-      const lockTs = Number(parsed?.ts || 0);
-      const lockPid = Number(parsed?.pid || 0);
-      const deadOwner = Number.isInteger(lockPid) && lockPid > 0 && !isPidAlive(lockPid) && Date.now() - st.mtimeMs > 500;
-      if (Date.now() - Math.max(lockTs, st.mtimeMs) > 5000 || deadOwner) {
-        const reclaimPath = `${lockPath}.reclaim`;
-        let rFd = null;
-        try {
-          rFd = openSync(reclaimPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-          closeSync(rFd);
-          rFd = null;
-          try {
-            const st2 = lstatSync(lockPath);
-            if (!st2.isSymbolicLink() && st2.ino === st.ino) unlinkSync(lockPath);
-          } catch {
-            // Already removed.
-          } finally {
-            try {
-              unlinkSync(reclaimPath);
-            } catch {
-              // Ignore.
-            }
-          }
-        } catch {
-          if (rFd !== null) {
-            try {
-              closeSync(rFd);
-            } catch {
-              // Ignore.
-            }
-          }
-          sleepSyncMs(15);
-          continue;
-        }
-      } else {
-        sleepSyncMs(15);
-        continue;
-      }
-    } catch (err) {
-      if (err?.code !== "ENOENT") return;
-    }
-
-    let lockFd = null;
-    try {
-      lockFd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-      writeSync(lockFd, JSON.stringify({ pid: process.pid, nonce, ts: Date.now() }));
-      closeSync(lockFd);
-      lockFd = null;
-      acquired = true;
-      break;
-    } catch (err) {
-      if (lockFd !== null) {
-        try {
-          closeSync(lockFd);
-        } catch {
-          // Ignore.
-        }
-      }
-      if (err?.code !== "EEXIST") break;
-      sleepSyncMs(15);
-    }
-  }
-
-  if (!acquired) return;
-
-  try {
-    try {
-      if (lstatSync(targetPath).isSymbolicLink()) return;
-    } catch (err) {
-      if (err?.code !== "ENOENT") return;
-    }
-    let current = { version: 1, sessions: {} };
-    try {
-      const parsed = JSON.parse(readFileSync(targetPath, "utf8"));
-      if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
-        current = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
-      }
-    } catch {
-      // Fresh registry.
-    }
-    const next = mutator(current) || current;
-    const tmp = `${targetPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    try {
-      writeSync(fd, JSON.stringify(next, null, 2) + "\n");
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, targetPath);
-  } finally {
-    if (acquired) {
-      try {
-        const cur = lstatSync(lockPath);
-        if (!cur.isSymbolicLink()) {
-          const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-          if (parsed?.pid === process.pid && parsed?.nonce === nonce) unlinkSync(lockPath);
-        }
-      } catch {
-        // Ignore.
-      }
-    }
-  }
-}
-
-function recordLocalSession(sessionId, session, cwd, tool = "claude", { allowRecreate = false, prompt = "", agentNamed = false } = {}) {
+function recordLocalSession(sessionId, session, cwd, tool = GENERIC_MCP.id, { allowRecreate = false, prompt = "", agentNamed = false } = {}) {
   if (!sessionId || !session) return;
   try {
     const dir = stateDir();
-    const safeTool = String(tool || "claude").trim() || "claude";
+    const safeTool = canonicalHarnessId(tool) || String(tool || GENERIC_MCP.id).trim() || GENERIC_MCP.id;
     const entryKey = `${safeTool}:${sessionId}`;
-    const deletedPath = join(dir, "deleted-sessions.json");
     const now = Date.now();
-    try {
-      if (existsSync(deletedPath)) {
-        const delDoc = JSON.parse(readFileSync(deletedPath, "utf8"));
-        const deletedAt = Number(delDoc?.deleted?.[entryKey] ?? 0);
-        if (deletedAt > 0 && now - deletedAt < 7 * 24 * 60 * 60 * 1000) {
-          if (!allowRecreate) return;
-          delete delDoc.deleted[entryKey];
-          writeFileSync(deletedPath, JSON.stringify(delDoc, null, 2) + "\n", { mode: 0o600 });
-        }
-      }
-    } catch {
-      // Non-fatal.
+    if (isSessionDeleted(safeTool, sessionId, dir, now, { isDir: true })) {
+      if (!allowRecreate) return;
+      clearDeletedSession(safeTool, sessionId, dir, { isDir: true });
     }
 
-    const path = join(dir, "sessions.json");
-    const lockPath = join(dir, "sessions.lock");
-    atomicWriteJsonLocked(path, lockPath, (doc) => {
-      const prev = doc.sessions[entryKey];
-      const keepArchived = !allowRecreate && prev?.archived === true;
-      const incomingName = String(session).trim().slice(0, 40);
-      const directiveName = extractDirectiveSessionName(prompt);
-      const keepPrevNamed =
-        prev?.agentNamed &&
-        prev?.name &&
-        !isPlaceholderSessionLabel(prev.name);
-      const keepPrevForScratch =
-        prev?.name &&
-        !isPlaceholderSessionLabel(prev.name) &&
-        (isPlaceholderSessionLabel(incomingName) || isBrainScratchCwd(cwd));
-      const resolvedName =
-        directiveName ||
-        (keepPrevNamed ? prev.name : keepPrevForScratch ? prev.name : incomingName);
-      const isAgentNamed = Boolean(agentNamed || directiveName || prev?.agentNamed);
-      const aliases = Array.isArray(prev?.aliases) ? prev.aliases : [];
-      doc.sessions[entryKey] = {
-        tool: safeTool,
-        id: String(sessionId),
-        name: String(resolvedName || incomingName).slice(0, 40),
-        ...(isAgentNamed ? { agentNamed: true } : {}),
-        cwd: String(cwd || prev?.cwd || ""),
-        ...(aliases.length > 0 ? { aliases } : {}),
-        ...(keepArchived ? { archived: true } : {}),
-        updatedAt: now,
-      };
-      const cutoff = now - 7 * 24 * 60 * 60 * 1000;
-      const kept = Object.entries(doc.sessions)
-        .filter(([, entry]) => entry && Number(entry.updatedAt || 0) >= cutoff)
-        .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
-        .slice(0, 40);
-      doc.sessions = Object.fromEntries(kept);
-      return doc;
-    });
+    updateSessionsRegistry(
+      homedir(),
+      (doc) => {
+        const prev = doc.sessions[entryKey];
+        const keepArchived = !allowRecreate && prev?.archived === true;
+        const incomingName = String(session).trim().slice(0, 120);
+        const directiveName = extractDirectiveSessionName(prompt);
+        const keepPrevNamed =
+          prev?.agentNamed &&
+          prev?.name &&
+          !isPlaceholderSessionLabel(prev.name);
+        const keepPrevForScratch =
+          prev?.name &&
+          !isPlaceholderSessionLabel(prev.name) &&
+          (isPlaceholderSessionLabel(incomingName) || isBrainScratchCwd(cwd));
+        const resolvedName =
+          directiveName ||
+          (keepPrevNamed ? prev.name : keepPrevForScratch ? prev.name : incomingName);
+        const isAgentNamed = Boolean(agentNamed || directiveName || prev?.agentNamed);
+        const aliases = Array.isArray(prev?.aliases) ? prev.aliases : [];
+        doc.sessions[entryKey] = {
+          tool: safeTool,
+          id: String(sessionId),
+          name: String(resolvedName || incomingName).slice(0, 120),
+          ...(isAgentNamed ? { agentNamed: true } : {}),
+          cwd: String(cwd || prev?.cwd || ""),
+          ...(aliases.length > 0 ? { aliases } : {}),
+          ...(keepArchived ? { archived: true } : {}),
+          updatedAt: now,
+        };
+        const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+        const kept = Object.entries(doc.sessions)
+          .filter(([, entry]) => entry && Number(entry.updatedAt || 0) >= cutoff)
+          .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
+          .slice(0, 40);
+        doc.sessions = Object.fromEntries(kept);
+        return doc;
+      },
+      { dir },
+    );
   } catch {
     // Non-fatal.
   }
@@ -4232,7 +3697,7 @@ function recordLocalSession(sessionId, session, cwd, tool = "claude", { allowRec
 
 /** Spawns the local history sync script as a detached, unref'd child (<5ms) when installed. */
 export function spawnHistorySync({
-  harness = "claude",
+  harness = "",
   sessionId = "",
   session = "",
   previousSession = "",
@@ -4240,11 +3705,13 @@ export function spawnHistorySync({
   transcriptPath = "",
 } = {}) {
   try {
+    const canonical = canonicalHarnessId(harness);
+    if (!canonical) return false;
     const dir = resolve(stateDir());
     const syncScript = join(dir, "session-history-sync.mjs");
     if (!existsSync(syncScript)) return false;
     const homeArg = basename(dir) === ".jynx" ? dirname(dir) : homedir();
-    const args = [syncScript, "--harness", String(harness || "claude"), "--home", homeArg];
+    const args = [syncScript, "--harness", canonical, "--home", homeArg];
     if (sessionId) args.push("--session-id", String(sessionId));
     if (session) args.push("--session", String(session));
     if (previousSession && previousSession !== session) args.push("--previous-session", String(previousSession));
@@ -4264,14 +3731,14 @@ export function spawnHistorySync({
 
 async function main() {
   if (process.env.JYNX_HEADLESS_CHILD === "1") return;
-  const rawName = process.argv[2];
+  const { explicitHarness, rawEventName: rawName, extraArg } = parseHookCliArgs(process.argv.slice(2));
   let rawEvent = {};
   try {
     rawEvent = JSON.parse(readFileSync(0, "utf8") || "{}");
   } catch {
-    // No stdin JSON: Codex notify passes JSON via argv[3].
+    // No stdin JSON: Codex notify passes JSON via extraArg.
   }
-  const { eventName: name, harness, harnessLabel, event } = normalizeHookInvocation(rawName, rawEvent, process.argv[3] || "");
+  const { eventName: name, harness, harnessLabel, event } = normalizeHookInvocation(rawName, rawEvent, extraArg, explicitHarness);
   const project = projectName(event.cwd);
   // Defer reading/parsing ~/.jynx/sessions.json unless a hook branch actually needs the session label.
   let cachedSession = null;
@@ -4297,7 +3764,7 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      await call("presence", { session }, 3_000, sessionId, config(harness)).catch(() => {});
+      await call("presence", { session }, 3_000, sessionId, config(harness, { includePrivateKey: false })).catch(() => {});
       return;
     case "PermissionRequest":
       return permissionRequest(event);
@@ -4319,6 +3786,14 @@ async function main() {
         } catch {
           prevGuard = null;
         }
+      }
+      const promptKey = String(event.prompt ?? "").trim().slice(0, 200);
+      const sameAntigravityTurn =
+        harness === "antigravity" &&
+        Boolean(promptKey) &&
+        prevGuard?.promptKey === promptKey &&
+        Boolean(prevGuard?.statusState?.text);
+      if (sessionId && !sameAntigravityTurn) {
         rmSync(guardPath(sessionId), { force: true });
       }
       recordLocalSession(sessionId, session, event.cwd, harness, { allowRecreate: true, prompt: event.prompt });
@@ -4337,17 +3812,8 @@ async function main() {
         prompt: event.prompt,
         preserveSamePrompt: harness === "antigravity",
       });
-      const promptKey = String(event.prompt ?? "").trim().slice(0, 200);
-      const sameAntigravityTurn =
-        harness === "antigravity" &&
-        Boolean(promptKey) &&
-        prevGuard?.promptKey === promptKey &&
-        Boolean(prevGuard?.statusState?.text);
-      const initialDoing = workingOn(event.prompt);
-      const nextStatusState = sameAntigravityTurn
-        ? prevGuard.statusState
-        : { text: initialDoing, phase: "start", priority: "medium", at: Date.now() };
-      if (sessionId) {
+      const initialDoing = "Thinking";
+      if (sessionId && !sameAntigravityTurn) {
         try {
           mkdirSync(stateDir(), { recursive: true });
           const nowTs = Date.now();
@@ -4358,11 +3824,11 @@ async function main() {
               stopped: false,
               phoneLive: false,
               phoneConnected: false,
-              pendingSteerCount: sameAntigravityTurn ? (prevGuard?.pendingSteerCount ?? 0) : 0,
+              pendingSteerCount: 0,
               promptKey,
-              statusAt: sameAntigravityTurn ? (prevGuard.statusAt ?? nowTs) : nowTs,
-              statusState: nextStatusState,
-              watchdog: sameAntigravityTurn ? (prevGuard.watchdog ?? null) : null,
+              statusAt: nowTs,
+              statusState: { text: initialDoing, phase: "start", priority: "low", at: nowTs },
+              watchdog: null,
             }),
             { mode: 0o600 },
           );
@@ -4374,7 +3840,13 @@ async function main() {
         checkpointPromise,
         sameAntigravityTurn
           ? Promise.resolve()
-          : call("status", { doing: initialDoing, resumed: true, session }, 4_000, sessionId, config(harness)),
+          : call(
+              "status",
+              { doing: initialDoing, resumed: true, session, ...(sessionId ? { session_id: sessionId } : {}) },
+              4_000,
+              sessionId,
+              config(harness, { includePrivateKey: false }),
+            ),
       ]);
       return;
     case "Listen":
@@ -4387,9 +3859,10 @@ async function main() {
         rmSync(namePath(sessionId), { force: true });
         rmSync(saidPath(stateKey(sessionId, session)), { force: true });
       }
-      await call("status", { doing: "", session }, 4_000, sessionId, config(harness));
+      await call("status", { doing: "", session, ...(sessionId ? { session_id: sessionId } : {}) }, 4_000, sessionId, config(harness, { includePrivateKey: false }));
       return;
     case "Stop": {
+      if (sessionId) rmSync(guardPath(sessionId), { force: true });
       recordLocalSession(sessionId, session, event.cwd, harness, { prompt: event.prompt });
       spawnHistorySync({
         harness,
@@ -4399,8 +3872,8 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      const cfg = config(harness);
-      const statusPromise = call("status", { doing: "", session }, 4_000, sessionId, cfg).catch(() => {});
+      const cfg = config(harness, { includePrivateKey: false });
+      const statusPromise = call("status", { doing: "", session, ...(sessionId ? { session_id: sessionId } : {}) }, 4_000, sessionId, cfg).catch(() => {});
       // You are at the keyboard, reading it on screen.
       if (await atKeyboardAsync()) {
         await statusPromise;
@@ -4409,7 +3882,7 @@ async function main() {
       const [, live] = await Promise.all([statusPromise, isLive(cfg)]);
       if (!live) return;
       const detail = plainText(event.last_assistant_message).slice(0, 3900);
-      const usageAlert = detectUsageAlert(event.last_assistant_message, project);
+      const usageAlert = detectUsageAlert(event.last_assistant_message, project, harness);
       const { context, stats, digest } = await gitDiffContext(event.cwd);
       const stopFields = buildStopVoiceFields(event.last_assistant_message, project, usageAlert, stats);
       const baseText = detail || (usageAlert ? usageAlert.text : `${harnessLabel} has finished in ${project}.`);
@@ -4431,13 +3904,13 @@ async function main() {
     }
     case "PreCompact": {
       if (atKeyboard()) return;
-      const cfg = config(harness);
+      const cfg = config(harness, { includePrivateKey: false });
       if (!(await isLive(cfg))) return;
       await call(
         "tell",
         {
-          spoken: compactionNotice(project, event.trigger),
-          text: `Claude Code is compacting conversation context in ${project} (trigger: ${event.trigger || "auto"}).`,
+          spoken: compactionNotice(project, event.trigger, harness),
+          text: `${harnessLabel} is compacting conversation context in ${project} (trigger: ${event.trigger || "auto"}).`,
           tone: "heads_up",
           expect_reply: false,
           session,
@@ -4449,11 +3922,11 @@ async function main() {
       return;
     }
     case "Notification": {
-      const usageAlert = detectUsageAlert(event.message, project);
+      const usageAlert = detectUsageAlert(event.message, project, harness);
       const knownPrompt = ["agent_needs_input", "elicitation_dialog", "idle_prompt"].includes(event.notification_type);
       if (!usageAlert && !knownPrompt) return;
       if (atKeyboard()) return;
-      const cfg = config(harness);
+      const cfg = config(harness, { includePrivateKey: false });
       if (!(await isLive(cfg))) return;
       const rawMsg = redactSecrets(String(event.message ?? "").trim());
       const spokenPrompt = rawMsg ? scrubForSpeech(rawMsg).slice(0, 260) : "";

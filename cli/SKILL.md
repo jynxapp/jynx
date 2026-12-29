@@ -2,12 +2,13 @@
 name: jynx-setup
 description: >-
   Set up Jynx hands-free AirPods voice control across all coding agents on the
-  user's machine (Claude Code, Antigravity, Codex CLI, Grok Build / Cursor,
-  Windsurf, VS Code Copilot, Cline, Roo Code, Gemini CLI, OpenCode, Claude
-  Desktop), install Claude Code voice permission hooks and the Jynx Mac Companion,
-  add global rules so every agent proactively speaks through Jynx when the user
-  is Live, and verify the end-to-end voice loop. Use whenever a user asks to
-  set up, install, connect, configure, or troubleshoot Jynx.
+  user's machine (Claude Code, Antigravity, Codex, Grok Build / Cursor,
+  Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, Claude
+  Desktop), install voice permission hooks across hook-capable harnesses and set
+  up the Jynx Mac Companion or Desktop Bridge, add global rules so every agent
+  proactively speaks through Jynx when the user is Live, and verify the
+  end-to-end voice loop. Use whenever a user asks to set up, install, connect,
+  configure, or troubleshoot Jynx.
 ---
 
 # Jynx Setup & Voice Companion Skill
@@ -24,11 +25,11 @@ Connect every coding agent on the user's machine to **Jynx** (`https://api.getjy
 Before editing configs on a fresh machine, check what the user already has ready:
 
 1. Ask whether the user already has the **Jynx** iPhone app installed and open. If not, direct them to `https://getjynx.app/setup` to install the iOS app first (takes 10 seconds, zero account needed).
-2. Ask how they want to pair (if they did not already paste a key):
+2. Ask how they want to pair (if they did not already paste a setup token or key):
+   - **Recommended 1-command per-harness setup (`--pair`):** Open **Jynx -> Settings -> Agents -> + -> 1-Command Setup** on iPhone to copy a 10-minute single-use setup token (`jynx_setup_...`) and run `npx -y getjynx --pair <SETUP_TOKEN> --skill --with-rules`. This provisions isolated per-harness keys (`~/.jynx/keys/<harness>.json`) plus a dedicated Desktop Companion key (`~/.jynx/keys/companion.json`) and leaves `~/.jynx/config.json` non-secret.
    - **Fastest 1-scan VisionKit QR pairing:** Run `npx -y getjynx pair` and scan the terminal QR code inside the Jynx iPhone app's built-in VisionKit QR scanner (official-host allowlist + explicit confirmation).
-   - **1-step key pairing:** Open **Jynx -> Settings -> Agents -> +** on iPhone, copy the agent key (`agt_...` or `jynx_...`), and paste it here.
+   - **Single-agent key pairing:** Open **Jynx -> Settings -> Agents -> +** on iPhone, copy an agent key (`agt_...` or `jynx_...`), and pass `--key <AGENT_KEY>`.
    - **Zero-key OAuth 2.1 pairing:** No key needed in chat; each agent will prompt for a one-time 8-letter pairing code from the iPhone app.
-   - **Per-agent distinct voices (optional Pro):** The user can create separate agent entries in **Settings -> Agents -> +** and pair each tool with its own key so Claude Code, Codex, and Antigravity speak in distinct voices.
 
 ## Step 1: Audit Existing Setup (Never Clobber Existing Keys)
 
@@ -42,36 +43,35 @@ npx -y getjynx doctor --ping
 
 ## Step 2: Connect Missing Agents via MCP
 
-- **Fastest 1-step setup (when the user gave you a Jynx key `agt_...` or `jynx_...` from the iPhone app):**
+- **Recommended 1-command per-harness setup (when the user gave you a setup token `jynx_setup_...` from the iPhone app):**
+  ```bash
+  npx -y getjynx --pair <SETUP_TOKEN> --skill --with-rules
+  ```
+  Provisions isolated keys under `~/.jynx/keys/<harness>.json` and `~/.jynx/keys/companion.json` without overwriting already-paired harnesses (pass `--force` to rotate existing keys).
+
+- **Single-key setup (when the user gave you an agent key `agt_...` or `jynx_...`):**
   ```bash
   npx -y getjynx --key <USER_KEY> --preserve-existing --skill --with-rules
   ```
   (Because `--preserve-existing` is passed, agents already paired with their own separate keys stay intact while newly detected tools get wired automatically.)
   This automatically wires MCP, installs hooks + `~/.jynx/config.json`, installs the `jynx-setup` skill, and adds the proactive voice rule across all detected agents in one command.
 
-- **Zero-key OAuth 2.1 pairing (when no key was provided):**
+- **Zero-key OAuth 2.1 pairing (when no token or key was provided):**
   ```bash
   npx -y getjynx --preserve-existing --skill --with-rules
   ```
   Or limit to specific missing tools with `--tools <comma-separated-missing-tools>`.
-  Supported tool names: `claude`, `grok-build` (alias `cursor`), `codex`, `windsurf`, `vscode`, `cline`, `roo`, `gemini`, `antigravity`, `opencode`, `claude-desktop`.
+  Supported tool names: `claude`, `antigravity`, `codex`, `grok-build` (aliases `cursor`, `grok`), `gemini`, `opencode`, `windsurf`, `vscode`, `cline`, `roo`, `claude-desktop`.
   Then guide the user to open each newly configured agent (for example `/mcp` in Claude Code) and enter the 8-letter one-time pairing code shown in the Jynx iPhone app (**Settings -> Agents -> +**).
 
 - **Per-agent distinct voices (optional Pro upgrade):**
-  If the user wants each agent to speak in a different voice (for example Bella for Claude Code and George for Codex), instruct them to create a separate entry in the Jynx iPhone app (**Settings -> Agents -> +**) and pass that agent's key with `--tools <tool> --key <AGENT_KEY>`.
+  `--pair <SETUP_TOKEN>` automatically gives each installed harness its own agent entry so you can assign distinct voices (for example Bella for Claude Code, George for Codex, and Aria for Grok Build). To add one harness manually later, create an entry in **Settings -> Agents -> +** and run `npx -y getjynx --tools <tool> --key <AGENT_KEY>`.
 
 ## Step 3: Install Hooks, Silent History Sync & Always-On Voice Listeners
 
-- **Universal Session History Sync & Dynamic Harness Capabilities (automatic):** Local hooks and desktop sweeps silently sync recent conversational turns across Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, VS Code Copilot, Cline, and Roo Code (7-day retention, up to 60 turns/session, hardened secret redaction, optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption) and publish each harness's models, modes (Turbo, Fast Mode, Plan Mode), projects (opaque IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations via `PUT /v1/agent/capabilities` while preserving all existing user hooks.
-- **MCP-Only / OAuth Clients (Windsurf, Claude Desktop, Custom MCP):** Call the `register_capabilities` MCP tool once per session and `sync_history` after key turns (part of Jynx's 9 MCP tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`) so threads started without local hooks stay silently in sync too.
-- **Antigravity Voice Sidecar (automatic):** Whenever `antigravity` is configured with `npx -y getjynx` (or run `npx -y getjynx --sidecar`), Jynx installs and enables `~/.gemini/config/sidecars/jynx-voice-listener/`. This native Antigravity sidecar runs in the background with zero LLM tokens while idle, enforces per-conversation FIFO queueing with pre-emptive `quotaInfo.remainingFraction` failover, listens on Antigravity's Jynx key, and wakes a real Antigravity conversation via `agentapi` the moment you speak to Antigravity through AirPods.
-- **Claude Code Voice & Mid-Flight Steering Hooks:** If Claude Code is installed (`~/.claude` exists) and the user has paired Claude Code with a bearer key in `~/.claude.json` or `~/.jynx/config.json`, run:
-
-```bash
-npx -y getjynx --tools claude --preserve-existing
-```
-
-This installs or refreshes `~/.jynx/hook.mjs` and hooks Claude Code's `SessionStart`, `PermissionRequest`, `PreToolUse` (including `AskUserQuestion` option-picker routing and mid-flight steering injection), `PostToolUse`, `PostToolUseFailure`, `UserPromptSubmit`, `Stop` (plus `asyncRewake: true` background `Listen`), `PreCompact`, `Notification`, and `SessionEnd` events so permission prompts, multiple-choice option modals, mid-turn steering (`priority: "steer"` with local E2EE decryption preserving queued follow-ups), completions with file/line diff digests, and voice follow-ups work hands-free in AirPods when Live (while staying silent when active at the desk or not Live). Hooks also block silent auto-allow on edits outside the workspace, scrub secrets before payloads leave the machine, and record non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`). Tell the user to start a new Claude Code session for updated hooks to take effect.
+- **Universal Session History Sync & Dynamic Harness Capabilities (automatic):** Local hooks and desktop sweeps silently sync recent conversational turns across Claude Code, Antigravity, Codex, Grok Build (Cursor), Gemini CLI, OpenCode, VS Code Copilot, Cline, Roo Code, and Windsurf (7-day retention, up to 60 turns/session, hardened secret redaction, optional X25519 + AES-256-GCM E2EE, rename-safe via `external_id`, zero push/TTS interruption) and publish each harness's models, modes, projects (opaque IDs, zero raw local paths), plugins/skills/MCPs, user + Jynx hooks, and automations via `PUT /v1/agent/capabilities` while preserving all existing user hooks.
+- **MCP-Only / OAuth Clients (Claude Desktop, Custom MCP):** Call the `register_capabilities` MCP tool once per session and `sync_history` after key turns (part of Jynx's 9 MCP tools: `tell`, `ask`, `get_answer`, `cancel`, `listen`, `presence`, `status`, `sync_history`, `register_capabilities`) so threads started without local hooks stay silently in sync too.
+- **Native Voice & Mid-Flight Steering Hooks (Claude Code, Grok Build, Codex, Gemini CLI, Antigravity):** Configuring any hook-capable harness with a bearer key (via `--pair` or `--key`) installs standalone `~/.jynx/hook.mjs` (plus bundled `harnesses.json`, `core/`, and `harnesses/` modules) wired with explicit `--harness <id>` routing. Hooks handle workspace write-boundary protection, option-picker modal routing, mid-turn steering (`priority: "steer"` with local E2EE decryption preserving queued follow-ups), completions with file/line diff digests, and non-destructive pre-turn git checkpoints (recoverable by voice `"undo"` or `npx -y getjynx undo`) while staying silent when active at the desk or not Live. For Antigravity, configuring `antigravity` (or passing `--sidecar`) also installs the zero-token native `jynx-voice-listener` sidecar (`~/.gemini/config/sidecars/jynx-voice-listener/`). Tell the user to start a new session in updated agents so new hooks take effect.
 
 ## Step 4: Install & Pair Desktop Companion (macOS, Windows, WSL2 & Linux)
 
@@ -92,7 +92,7 @@ After `Jynx Mac.app` opens in the menu bar, remind the user to click its menu ba
 **On Windows 10/11, WSL2, or Linux:** Use the built-in **Jynx Desktop Bridge** (Auto-Away desk presence, per-session FIFO queueing, automatic 2-tier failover on `429`/`529`/quota errors, E2EE-safe cross-agent handoffs, smart keep-awake via Win32 `SetThreadExecutionState` or `systemd-inhibit`, voice session launcher in Windows Terminal / PowerShell / `tmux`, headless `--resume` tasks, 3-minute stall alerts, and webhook auto-fix):
 
 ```powershell
-npx -y getjynx bridge add C:\path\to\repo --tool claude
+npx -y getjynx bridge add C:\path\to\repo
 npx -y getjynx bridge install
 npx -y getjynx bridge
 ```
@@ -101,7 +101,7 @@ Windows users can also run `irm https://getjynx.app/install-windows.ps1 | iex` i
 
 **Composable Automations, Curated Flow Gallery, Voice Flow Smith, Triage, Routing & Local ROI (`npx getjynx stats`):**
 - **Curated 1-Tap Flow Gallery & Voice Flow Smith:** Install 20+ curated v2 DAG recipes in 1 tap (`FlowGalleryCatalog` + atomic `FlowStore.installBundle`) or describe a new automation aloud while Live so Voice **Flow Smith** compiles it straight into an editable v2 DAG Flow.
-- **Unified Needs You Triage Queue & Granular Event Routing:** Review all urgent confirmations, open questions, Voice Gates, and action alerts in one priority-sorted triage queue (with snooze, Confirm Guard, 2-second undo, and pop-out approvals), configure per-agent/per-session timed mutes with urgent breakthrough and per-event delivery modes (`Speak`, `Silent Banner`, `Off`), and steer or queue active turns (`Steer now` vs `Queue next`).
+- **Inline Session Approvals & Granular Event Routing:** Accept or deny session permission prompts directly inline in each session's chat (with Confirm Guard and direct session-jump banners, plus hands-free Live voice prompts when Live), configure per-agent/per-session timed mutes with urgent breakthrough and per-event delivery modes (`Speak`, `Silent Banner`, `Off`), and steer or queue active turns (`Steer now` vs `Queue next`).
 - **100% Local Usage Analytics & 365-Day Heatmap:** Run `npx -y getjynx stats [--days <N>] [--refresh] [--json]` to calculate cross-harness token usage, API-equivalent value, prompt cache savings, and subscription ROI into `~/.jynx/usage-analytics.json` (`0o600`, strictly local and never uploaded), paired with the iOS on-device 365-day Aurora heatmap and Year/ROI card.
 - **Reusable Automations & Branching Flows:** Save web/price watchers (with structured numeric/text extraction), coding harness prompts, auto-discovered Mac jobs, voice briefings, Voice Gates, HomeKit scenes, and outbound HTTP targets once, then wire them into branching DAG Flows with inline or saved Connections (schedules, HealthKit heart rate/sleep/workouts, geofences, AirPods/CarPlay, weather, Timed Delays, Comparison & AI Logic Gates, Parallel Split/Join).
 - **`[FLOW_ACTION ... ttl_sec="N" created_at="ms"]`:** Structured cross-platform actions for `JynxMac` and `cli/bridge.mjs` (macOS, Windows, WSL2, Linux). TTL is enforced server-side and client-side so stale triggers never fire late. Supports `agent` (headless read-only `[VOICE_TASK]` or interactive `[AUTO_LAUNCH]`), `script` (argv-safe, allowlisted IDs only), and Darwin-only `imessage` (argv-safe `osascript` to any recipient configured in the automation, reporting delivery status back to the phone).
@@ -160,6 +160,8 @@ Verify every piece actually works before finishing:
 4. Summarize which agents are connected, whether hooks/sidecar/Mac Companion were installed, which global rules were added, and any manual OAuth pairing or restart step left.
 
 ## Troubleshooting Quick Reference
+- **HTTP `401` on `--pair <setup_token>`:** Setup tokens are single-use and expire after 10 minutes. Generate a fresh 1-command setup in the Jynx iOS app (**Settings -> Agents -> + -> 1-Command Setup**) and re-run `npx -y getjynx --pair <NEW_TOKEN>` (add `--force` if rotating already-paired keys).
+- **HTTP `401` on `doctor --ping`, `test`, or agent MCP calls:** A saved key in `~/.jynx/keys/<harness>.json`, `~/.jynx/keys/companion.json`, `~/.jynx/config.json`, or the agent's native MCP config was revoked or expired. Run `npx -y getjynx doctor --ping` to check which credential source failed, then re-pair with `npx -y getjynx --pair <NEW_TOKEN> --force` or `npx -y getjynx pair`.
 - **Agent does not see `jynx` tools:** Restart the agent/IDE after editing its MCP config so it reloads servers, then verify with `npx -y getjynx doctor --ping`.
 - **No sound when Live:** Confirm the iPhone is not muted on an unintended Bluetooth route, check **Jynx -> Settings -> Audio & Listening -> Speak test line**, and confirm the agent is paired to the same inbox as the phone.
 - **Music sounds muddy in car or AirPods:** AirPods and CarPlay stay in stereo A2DP automatically. Under **Jynx -> Settings -> Audio & Listening -> During music**, choose **Wake word on** or **Duck music**.

@@ -11,13 +11,28 @@
  */
 
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { basename } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { atomicWriteJsonSync, updateSessionsRegistry } from "./core/fs-atomic.mjs";
+import { resolvePrincipalKey, stopFilePath } from "./core/paths.mjs";
+import {
+  CONTROL_META_KEYS,
+  CONTROL_TOKEN_RE,
+  isValidEffortToken,
+  validateControlMeta,
+} from "./core/security.mjs";
+import {
+  buildAgentSocketUrl,
+  materializeAttachments,
+  writePresenceCache,
+} from "./core/transport.mjs";
+import { isPlaceholderSessionName } from "./harnesses/registry.mjs";
+
+export { buildAgentSocketUrl, CONTROL_META_KEYS };
 
 const execFileAsync = promisify(execFile);
 const SIDECAR_ID = "jynx-voice-listener";
@@ -45,197 +60,16 @@ export function loadConnection(home = homedir()) {
   if (process.env.JYNX_URL && process.env.JYNX_KEY) {
     return { url: process.env.JYNX_URL.trim(), key: process.env.JYNX_KEY.trim() };
   }
-  const keyFile = join(home, ".jynx", "keys", "antigravity.json");
-  try {
-    if (existsSync(keyFile) && !lstatSync(keyFile).isSymbolicLink()) {
-      const parsed = JSON.parse(readFileSync(keyFile, "utf8"));
-      if (parsed?.url && parsed?.key) {
-        return { url: String(parsed.url).trim(), key: String(parsed.key).trim() };
-      }
-    }
-  } catch {
-    // Ignore corrupt key file; check native MCP config next.
-  }
-  const mcpPath = join(home, ".gemini", "config", "mcp_config.json");
-  try {
-    if (existsSync(mcpPath) && !lstatSync(mcpPath).isSymbolicLink()) {
-      const doc = JSON.parse(readFileSync(mcpPath, "utf8"));
-      const srv = doc?.mcpServers?.jynx;
-      const url = srv?.serverUrl || srv?.url;
-      const auth = srv?.headers?.Authorization || srv?.headers?.authorization || "";
-      const m = /^bearer\s+(.+)$/i.exec(String(auth).trim());
-      if (url && m) return { url: String(url).trim(), key: m[1].trim() };
-    }
-  } catch {
-    // Ignore parse error; check harness-keys.json only.
-  }
-  const hkPath = join(home, ".jynx", "harness-keys.json");
-  try {
-    if (existsSync(hkPath) && !lstatSync(hkPath).isSymbolicLink()) {
-      const parsed = JSON.parse(readFileSync(hkPath, "utf8"));
-      const entry = parsed?.harnesses?.antigravity || parsed?.keys?.antigravity || parsed?.antigravity;
-      if (entry?.url && entry?.key) {
-        return { url: String(entry.url).trim(), key: String(entry.key).trim() };
-      }
-    }
-  } catch {
-    // Ignore corrupt harness-keys.json.
-  }
-  return null;
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function sleepSyncMs(ms) {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // Busy fallback.
-    }
-  }
+  const resolved = resolvePrincipalKey("antigravity", {
+    home,
+    allowCompanionFallback: false,
+    allowSharedFallback: false,
+  });
+  return resolved ? { url: resolved.url, key: resolved.key } : null;
 }
 
 function updateSessionsRegistryLocked(home, mutator) {
-  const jynxDir = join(home, ".jynx");
-  const regPath = join(jynxDir, "sessions.json");
-  const lockPath = join(jynxDir, "sessions.lock");
-  mkdirSync(jynxDir, { recursive: true, mode: 0o700 });
-  const nonce = randomBytes(8).toString("hex");
-  const deadline = Date.now() + 1500;
-  let acquired = false;
-
-  while (Date.now() < deadline) {
-    try {
-      const st = lstatSync(lockPath);
-      if (st.isSymbolicLink()) return null;
-      let parsed = null;
-      try {
-        parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-      } catch {
-        parsed = null;
-      }
-      const lockTs = Number(parsed?.ts || 0);
-      const lockPid = Number(parsed?.pid || 0);
-      const deadOwner = Number.isInteger(lockPid) && lockPid > 0 && !isPidAlive(lockPid) && Date.now() - st.mtimeMs > 500;
-      if (Date.now() - Math.max(lockTs, st.mtimeMs) > 5000 || deadOwner) {
-        const reclaimPath = `${lockPath}.reclaim`;
-        let rFd = null;
-        try {
-          rFd = openSync(reclaimPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-          closeSync(rFd);
-          rFd = null;
-          try {
-            const st2 = lstatSync(lockPath);
-            if (!st2.isSymbolicLink() && st2.ino === st.ino) unlinkSync(lockPath);
-          } catch {
-            // Already gone.
-          } finally {
-            try {
-              unlinkSync(reclaimPath);
-            } catch {
-              // Ignore.
-            }
-          }
-        } catch {
-          if (rFd !== null) {
-            try {
-              closeSync(rFd);
-            } catch {
-              // Ignore.
-            }
-          }
-          sleepSyncMs(15);
-          continue;
-        }
-      } else {
-        sleepSyncMs(15);
-        continue;
-      }
-    } catch (err) {
-      if (err?.code !== "ENOENT") return null;
-    }
-
-    let lockFd = null;
-    try {
-      lockFd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-      writeSync(lockFd, JSON.stringify({ pid: process.pid, nonce, ts: Date.now() }));
-      closeSync(lockFd);
-      lockFd = null;
-      acquired = true;
-      break;
-    } catch (err) {
-      if (lockFd !== null) {
-        try {
-          closeSync(lockFd);
-        } catch {
-          // Ignore.
-        }
-      }
-      if (err?.code !== "EEXIST") break;
-      sleepSyncMs(15);
-    }
-  }
-
-  if (!acquired) return null;
-
-  try {
-    try {
-      if (lstatSync(regPath).isSymbolicLink()) return null;
-    } catch (err) {
-      if (err?.code !== "ENOENT") return null;
-    }
-    let doc = { version: 1, sessions: {} };
-    let hasExisting = false;
-    try {
-      if (existsSync(regPath)) {
-        hasExisting = true;
-        const parsed = JSON.parse(readFileSync(regPath, "utf8"));
-        if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
-          doc = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
-        }
-      }
-    } catch {
-      doc = { version: 1, sessions: {} };
-    }
-    const beforeSerialized = hasExisting ? JSON.stringify(doc) : null;
-    const next = mutator(doc) || doc;
-    const afterSerialized = JSON.stringify(next);
-    if (beforeSerialized !== null && beforeSerialized === afterSerialized) {
-      return next;
-    }
-    const tmp = `${regPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-    const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-    try {
-      writeSync(fd, JSON.stringify(next, null, 2) + "\n");
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, regPath);
-    return next;
-  } finally {
-    if (acquired) {
-      try {
-        const cur = lstatSync(lockPath);
-        if (!cur.isSymbolicLink()) {
-          const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-          if (parsed?.pid === process.pid && parsed?.nonce === nonce) unlinkSync(lockPath);
-        }
-      } catch {
-        // Ignore.
-      }
-    }
-  }
+  return updateSessionsRegistry(home, mutator, { skipIfUnchanged: true });
 }
 
 /** Turns noisy PR/branch/chat titles into a crisp 2-4 word speakable session name for AirPods. */
@@ -260,21 +94,34 @@ function friendlyLiveSessionName(raw) {
   if (!s.includes(" ") && /[-_/]/.test(s)) {
     s = s.replace(/^[^/]+\//, "").replace(/[-_/]+/g, " ").trim();
   }
-  let words = s.split(/\s+/).filter(Boolean);
-  if (words.length > 4) {
-    words = words.slice(0, 4);
-    const trailingStop = new Set(["and", "or", "for", "to", "in", "on", "of", "the", "a", "an", "with", "across", "from", "into"]);
-    while (words.length > 2 && trailingStop.has(words[words.length - 1].toLowerCase().replace(/[^a-z]/g, ""))) {
-      words.pop();
-    }
-  }
-  let clean = words.join(" ").replace(/[:,\-\u2013\u2014]+$/, "").trim();
+  let clean = s.replace(/[:,\-\u2013\u2014]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
   clean = clean[0].toUpperCase() + clean.slice(1);
-  if (clean.length <= 40) return clean;
-  const cut = clean.slice(0, 40);
+  if (clean.length <= 120) return clean;
+  const cut = clean.slice(0, 120);
   const lastSpace = cut.lastIndexOf(" ");
-  return (lastSpace >= 12 ? cut.slice(0, lastSpace) : cut).trim();
+  return (lastSpace >= 20 ? cut.slice(0, lastSpace) : cut).trim();
+}
+
+function mapAntigravityConversation(c) {
+  const cleanedSummary = String(c.state?.summary || "")
+    .replace(/^live voice request from the user via jynx(?:\s+airpods)?:\s*"?/i, "")
+    .replace(/^\[NEW_SESSION\]\s*/i, "");
+  const rawTitle = String(c.annotations?.title || cleanedSummary || "").replace(/\s+/g, " ").trim();
+  const name = friendlyLiveSessionName(rawTitle || "Antigravity Chat");
+  const updatedMs = Date.parse(String(c.state?.updateTime || c.metadata?.createTime || "")) || Date.now();
+  const running = c.state?.runState === "RUN_STATE_RUNNING";
+  return {
+    id: String(c.metadata?.rootConversationId || c.id),
+    name,
+    rawTitle: rawTitle.slice(0, 120),
+    summary: String(c.state?.summary || ""),
+    projectId: String(c.metadata?.projectId || ""),
+    environmentId: String(c.metadata?.environmentId || ""),
+    archived: c.annotations?.archived === true,
+    updatedAt: updatedMs,
+    running,
+  };
 }
 
 /** Fetches Antigravity's live conversations using sanctioned ConversationService env vars. */
@@ -294,7 +141,7 @@ export async function fetchLiveAntigravityConversations(
         "Connect-Protocol-Version": "1",
         "x-antigravity-csrf-token": csrf,
       },
-      body: JSON.stringify({ pageSize: 30, includeArchived }),
+      body: JSON.stringify({ pageSize: includeArchived ? 50 : 30, includeArchived }),
       signal: AbortSignal.timeout(4000),
     });
     if (!res.ok) return null;
@@ -302,26 +149,54 @@ export async function fetchLiveAntigravityConversations(
     const list = Array.isArray(body?.conversations) ? body.conversations : [];
     return list
       .filter((c) => c && c.id && (includeArchived || c.annotations?.archived !== true))
-      .map((c) => {
-        const cleanedSummary = String(c.state?.summary || "")
-          .replace(/^live voice request from the user via jynx(?:\s+airpods)?:\s*"?/i, "")
-          .replace(/^\[NEW_SESSION\]\s*/i, "");
-        const rawTitle = String(c.annotations?.title || cleanedSummary || "").replace(/\s+/g, " ").trim();
-        const name = friendlyLiveSessionName(rawTitle || "Antigravity Chat");
-        const updatedMs = Date.parse(String(c.state?.updateTime || c.metadata?.createTime || "")) || Date.now();
-        const running = c.state?.runState === "RUN_STATE_RUNNING";
-        return {
-          id: String(c.metadata?.rootConversationId || c.id),
-          name,
-          rawTitle: rawTitle.slice(0, 40),
-          summary: String(c.state?.summary || ""),
-          projectId: String(c.metadata?.projectId || ""),
-          environmentId: String(c.metadata?.environmentId || ""),
-          archived: c.annotations?.archived === true,
-          updatedAt: updatedMs,
-          running,
-        };
+      .map(mapAntigravityConversation);
+  } catch {
+    return null;
+  }
+}
+
+/** Fetches active and archived Antigravity conversations (paginating up to 4 pages) so archive/delete transitions can be mirrored. */
+export async function fetchAllAntigravityConversations(env = process.env, fetchImpl = fetch) {
+  const addr = String(env?.ANTIGRAVITY_LS_ADDRESS || "").trim();
+  const csrf = String(env?.ANTIGRAVITY_CSRF_TOKEN || "").trim();
+  if (!addr || !csrf) return null;
+  const pageSize = 50;
+  const maxPages = 4;
+  const all = [];
+  const seenIds = new Set();
+  let pageToken = "";
+  let complete = false;
+  try {
+    for (let page = 0; page < maxPages; page++) {
+      const payload = { pageSize, includeArchived: true, ...(pageToken ? { pageToken } : {}) };
+      const res = await fetchImpl(`http://${addr}/product.v1.ConversationService/ListConversations`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          "x-antigravity-csrf-token": csrf,
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(4000),
       });
+      if (!res.ok) return page === 0 ? null : { conversations: all, complete: false };
+      const body = await res.json();
+      const list = Array.isArray(body?.conversations) ? body.conversations : [];
+      for (const c of list) {
+        if (!c || !c.id) continue;
+        const mapped = mapAntigravityConversation(c);
+        if (seenIds.has(mapped.id)) continue;
+        seenIds.add(mapped.id);
+        all.push(mapped);
+      }
+      const nextToken = typeof body?.nextPageToken === "string" ? body.nextPageToken.trim() : "";
+      if (!nextToken) {
+        complete = list.length < pageSize;
+        break;
+      }
+      pageToken = nextToken;
+    }
+    return { conversations: all, complete };
   } catch {
     return null;
   }
@@ -537,9 +412,8 @@ function removeAntigravitySessionEntry(convId, home = homedir()) {
     updateSessionsRegistryLocked(home, (doc) => {
       if (doc?.sessions && typeof doc.sessions === "object" && doc.sessions[`antigravity:${convId}`]) {
         delete doc.sessions[`antigravity:${convId}`];
-        return true;
       }
-      return false;
+      return doc;
     });
   } catch {
     // Non-fatal.
@@ -651,27 +525,65 @@ export async function handleAntigravitySessionCommands(
   return { ackedIds };
 }
 
+function readKnownAntigravitySessions(home = homedir()) {
+  const knownPath = join(home, ".jynx", "antigravity-known-sessions.json");
+  try {
+    if (!existsSync(knownPath) || lstatSync(knownPath).isSymbolicLink()) return {};
+    const parsed = JSON.parse(readFileSync(knownPath, "utf8"));
+    return parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions) ? parsed.sessions : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeKnownAntigravitySessions(home = homedir(), sessionsMap = {}) {
+  const knownPath = join(home, ".jynx", "antigravity-known-sessions.json");
+  const nextRaw = `${JSON.stringify({ version: 1, sessions: sessionsMap }, null, 2)}\n`;
+  try {
+    if (existsSync(knownPath) && !lstatSync(knownPath).isSymbolicLink()) {
+      const prevRaw = readFileSync(knownPath, "utf8");
+      if (prevRaw === nextRaw) return;
+    }
+    mkdirSync(dirname(knownPath), { recursive: true, mode: 0o700 });
+    writeFileSync(knownPath, nextRaw, { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
 /**
- * Prunes archived Antigravity conversations from ~/.jynx/sessions.json and syncs the
- * authoritative unarchived session list to the Jynx server (`PUT /v1/agent/sessions`).
+ * Prunes archived/deleted Antigravity conversations from ~/.jynx/sessions.json and syncs the
+ * authoritative active, archived, and deleted session lists to the Jynx server (`PUT /v1/agent/sessions`).
  */
 export async function syncLiveAntigravitySessions(
   conn,
   { home = homedir(), env = process.env, force = false, prevSignature = "", fetchImpl = fetch } = {},
 ) {
-  const live = await fetchLiveAntigravityConversations(env, fetchImpl);
-  if (!live) return { synced: false, live: null, signature: prevSignature };
+  const fetched = await fetchAllAntigravityConversations(env, fetchImpl);
+  if (!fetched) return { synced: false, live: null, signature: prevSignature };
+
+  const allConvs = fetched.conversations;
+  const live = allConvs.filter((c) => !c.archived);
+  const archived = allConvs.filter((c) => c.archived);
+
+  const prevKnown = readKnownAntigravitySessions(home);
+  const prevRegistryEntries = {};
 
   const doc = updateSessionsRegistryLocked(home, (current) => {
     const nextSessions = {};
     for (const [k, v] of Object.entries(current.sessions)) {
-      if (!k.startsWith("antigravity:")) nextSessions[k] = v;
+      if (!k.startsWith("antigravity:")) {
+        nextSessions[k] = v;
+      } else if (v && typeof v === "object") {
+        const id = String(v.id || k.slice("antigravity:".length));
+        if (id) prevRegistryEntries[id] = v;
+      }
     }
     const mergeAliases = (existing, added) => {
       const out = [];
       const seen = new Set();
       for (const raw of [added, ...(Array.isArray(existing) ? existing : [])]) {
-        const val = String(raw || "").trim().slice(0, 40);
+        const val = String(raw || "").trim().slice(0, 120);
         const low = val.toLowerCase();
         if (!val || isPlaceholderSessionName(low) || seen.has(low)) continue;
         seen.add(low);
@@ -703,9 +615,12 @@ export async function syncLiveAntigravitySessions(
   const nextSessions = doc?.sessions || {};
   const seen = new Set();
   const payload = [];
+  const nextKnown = {};
+
   for (const conv of live) {
     const entry = nextSessions[`antigravity:${conv.id}`];
     const syncName = entry?.name || conv.name;
+    nextKnown[conv.id] = { name: syncName, archived: false, updatedAt: conv.updatedAt };
     if (seen.has(syncName)) continue;
     seen.add(syncName);
     payload.push({
@@ -716,8 +631,53 @@ export async function syncLiveAntigravitySessions(
       ...(conv.running ? {} : { status: null }),
     });
   }
-  const signature = JSON.stringify(payload.map((p) => [p.name, p.status ?? "running"]));
-  if (conn?.url && conn?.key && (force || signature !== prevSignature)) {
+
+  const archivedSeen = new Set();
+  const archivedPayload = [];
+  for (const conv of archived) {
+    const prevReg = prevRegistryEntries[conv.id];
+    const prevK = prevKnown[conv.id];
+    const agentChosen =
+      prevReg?.agentNamed && prevReg?.name && !isPlaceholderSessionName(prevReg.name) ? prevReg.name : null;
+    const syncName = agentChosen || (prevK?.name && !isPlaceholderSessionName(prevK.name) ? prevK.name : null) || conv.name;
+    nextKnown[conv.id] = { name: syncName, archived: true, updatedAt: conv.updatedAt };
+    if (seen.has(syncName) || archivedSeen.has(syncName)) continue;
+    archivedSeen.add(syncName);
+    archivedPayload.push({
+      name: syncName,
+      external_id: conv.id,
+      archived_at: conv.updatedAt,
+    });
+  }
+
+  const deletedPayload = [];
+  if (fetched.complete) {
+    const presentIds = new Set(allConvs.map((c) => c.id));
+    const now = Date.now();
+    const deletedSeen = new Set();
+    const candidates = [
+      ...Object.entries(prevRegistryEntries).map(([id, e]) => [id, String(e?.name || "")]),
+      ...Object.entries(prevKnown).map(([id, e]) => [id, String(e?.name || "")]),
+    ];
+    for (const [id, name] of candidates) {
+      if (!id || presentIds.has(id) || deletedSeen.has(id)) continue;
+      deletedSeen.add(id);
+      if (name && !isPlaceholderSessionName(name)) {
+        deletedPayload.push({ name, external_id: id, deleted_at: now });
+      } else {
+        deletedPayload.push({ external_id: id, deleted_at: now });
+      }
+    }
+  }
+
+  writeKnownAntigravitySessions(home, nextKnown);
+
+  const signature = JSON.stringify([
+    payload.map((p) => [p.name, p.status ?? "running"]),
+    archivedPayload.map((a) => [a.name, a.external_id]),
+    deletedPayload.map((d) => [d.name ?? "", d.external_id ?? ""]),
+  ]);
+  if (conn?.url && conn?.key && (force || deletedPayload.length > 0 || signature !== prevSignature)) {
     try {
       const origin = new URL(conn.url).origin;
       await fetchImpl(`${origin}/v1/agent/sessions`, {
@@ -726,14 +686,18 @@ export async function syncLiveAntigravitySessions(
           Authorization: `Bearer ${conn.key}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ sessions: payload }),
+        body: JSON.stringify({
+          sessions: payload,
+          archived_sessions: archivedPayload,
+          ...(deletedPayload.length > 0 ? { deleted_sessions: deletedPayload } : {}),
+        }),
         signal: AbortSignal.timeout(4000),
       });
     } catch {
       // Non-fatal.
     }
   }
-  return { synced: true, live, signature };
+  return { synced: true, live, archived, deleted: deletedPayload, signature };
 }
 
 /** Looks up a registered Antigravity conversation by alias or session name in ~/.jynx/sessions.json. */
@@ -846,14 +810,6 @@ export function findConversationByTranscriptSession(sessionName, home = homedir(
   return null;
 }
 
-/** Saves a newly created or touched voice conversation (and optional alias) into ~/.jynx/sessions.json. */
-const PLACEHOLDER_SESSION_NAMES = new Set(["voice", "voice chat", "antigravity", "antigravity chat", "session", "scratch"]);
-
-function isPlaceholderSessionName(name) {
-  const norm = String(name || "").trim().toLowerCase();
-  return !norm || PLACEHOLDER_SESSION_NAMES.has(norm);
-}
-
 /** Looks up a registered Antigravity conversation by exact conversation ID in ~/.jynx/sessions.json. */
 export function findRegisteredSessionById(convId, home = homedir()) {
   const id = String(convId || "").trim();
@@ -877,14 +833,14 @@ export function registerVoiceSession({ id, name = "", alias = "", agentNamed = f
     const aliases = [];
     const seen = new Set();
     for (const raw of [alias, ...(Array.isArray(prev?.aliases) ? prev.aliases : [])]) {
-      const val = String(raw || "").trim().slice(0, 40);
+      const val = String(raw || "").trim().slice(0, 120);
       const low = val.toLowerCase();
       if (!val || isPlaceholderSessionName(low) || seen.has(low)) continue;
       seen.add(low);
       aliases.push(val);
       if (aliases.length >= 12) break;
     }
-    const incomingName = String(name || "").replace(/^Voice:\s*/i, "").trim().slice(0, 40);
+    const incomingName = String(name || "").replace(/^Voice:\s*/i, "").trim().slice(0, 120);
     const prevName = String(prev?.name || "").trim();
     let resolvedName;
     if (prev?.agentNamed && !isPlaceholderSessionName(prevName)) {
@@ -909,7 +865,7 @@ export function registerVoiceSession({ id, name = "", alias = "", agentNamed = f
     const kept = Object.entries(doc.sessions)
       .filter(([, entry]) => entry && now - Number(entry.updatedAt || 0) < SESSION_TTL_MS)
       .sort((a, b) => Number(b[1].updatedAt || 0) - Number(a[1].updatedAt || 0))
-      .slice(0, 40);
+      .slice(0, 120);
     doc.sessions = Object.fromEntries(kept);
     return doc;
   });
@@ -1161,18 +1117,9 @@ export function markSessionPhoneDriven(sessionId = "", { home = homedir(), now =
   }
 }
 
-const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/@\[\]-]{1,80}$/;
-const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
-const PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-
-/** Strict whitelist of allowed keys inside `control_meta` (mirrors server/src/index.ts). */
-export const CONTROL_META_KEYS = new Set(["model", "effort", "mode_values", "project_id", "plugin", "command"]);
-
 /** Strictly validates `control_meta.effort` (`^[a-zA-Z0-9._-]{1,32}$`, rejecting leading `-` and `..`). */
 export function isValidSidecarEffort(value) {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return Boolean(trimmed) && !trimmed.startsWith("-") && !trimmed.includes("..") && EFFORT_TOKEN_RE.test(trimmed);
+  return isValidEffortToken(value);
 }
 
 /** Resolves validated `model` + lowercased `effort` into safe Antigravity dispatch context. */
@@ -1202,15 +1149,6 @@ export function resolveAntigravityDispatchContext(controlMeta) {
   }
   return { model: safeModel, effort: safeEffort, modelArg };
 }
-const UNSAFE_REMOTE_MODE_KEYS = new Set([
-  "sandbox_mode",
-  "sandbox",
-  "permission_mode",
-  "approval_policy",
-  "auto_approve",
-  "dangerously_skip_permissions",
-  "bypass_permissions",
-]);
 
 function loadApprovedProjectsForSidecar(home = homedir()) {
   const seen = new Set();
@@ -1237,173 +1175,18 @@ function loadApprovedProjectsForSidecar(home = homedir()) {
 
 /** Validates Phase 2 control_meta strictly against allowlist regexes and user-approved projects. */
 export function validateSidecarControlMeta(rawMeta, { home = homedir() } = {}) {
-  if (!rawMeta) return { ok: true, value: null };
-  let meta = rawMeta;
-  if (typeof meta === "string") {
-    if (meta.length > 4096) return { ok: false, reason: "control_meta_too_large" };
-    try {
-      meta = JSON.parse(meta);
-    } catch {
-      return { ok: false, reason: "invalid_control_meta_json" };
-    }
-  }
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
-    return { ok: false, reason: "invalid_control_meta" };
-  }
-  for (const key of Object.keys(meta)) {
-    if (key === "project" && meta.project_id) continue;
-    if (!CONTROL_META_KEYS.has(key)) {
-      return { ok: false, reason: "unknown_control_meta_key" };
-    }
-  }
-  const out = {};
-  for (const field of ["model", "plugin", "command"]) {
-    if (meta[field] !== undefined && meta[field] !== null && meta[field] !== "") {
-      const v = String(meta[field]).trim();
-      if (v.startsWith("-") || v.includes("..") || !CONTROL_TOKEN_RE.test(v)) {
-        return { ok: false, reason: `invalid_${field}` };
-      }
-      out[field] = v;
-    }
-  }
-  if (meta.effort !== undefined && meta.effort !== null && meta.effort !== "") {
-    const eff = String(meta.effort).trim();
-    if (!isValidSidecarEffort(eff)) {
-      return { ok: false, reason: "invalid_effort" };
-    }
-    out.effort = eff;
-  }
-  if (meta.project_id !== undefined && meta.project_id !== null && meta.project_id !== "") {
-    const pid = String(meta.project_id).trim();
-    if (!PROJECT_ID_RE.test(pid)) {
-      return { ok: false, reason: "invalid_project_id" };
-    }
-    const approved = loadApprovedProjectsForSidecar(home);
-    const match = approved.find((p) => {
-      if (p.id === pid) return true;
-      try {
-        const real = realpathSync(p.path);
-        const hash = createHash("sha256").update(real).digest("hex").slice(0, 16);
-        return hash === pid;
-      } catch {
-        return false;
-      }
-    });
-    if (!match || !existsSync(match.path)) {
-      return { ok: false, reason: "unapproved_project" };
-    }
-    try {
-      out.project = { id: pid, name: match.name.trim(), path: realpathSync(match.path) };
-      out.project_id = pid;
-    } catch {
-      return { ok: false, reason: "unapproved_project" };
-    }
-  }
-  if (meta.mode_values && typeof meta.mode_values === "object" && !Array.isArray(meta.mode_values)) {
-    const safeModes = {};
-    for (const [k, v] of Object.entries(meta.mode_values).slice(0, 20)) {
-      if (!/^[a-zA-Z0-9._-]{1,60}$/.test(k)) return { ok: false, reason: "invalid_mode_key" };
-      if (UNSAFE_REMOTE_MODE_KEYS.has(k.toLowerCase())) {
-        return { ok: false, reason: "unsafe_mode_override" };
-      }
-      if (typeof v === "boolean") safeModes[k] = v;
-      else if (typeof v === "string" && !v.startsWith("-") && CONTROL_TOKEN_RE.test(v)) safeModes[k] = v;
-      else return { ok: false, reason: "invalid_mode_value" };
-    }
-    if (Object.keys(safeModes).length > 0) out.mode_values = safeModes;
-  }
-  return { ok: true, value: Object.keys(out).length > 0 ? out : null };
-}
-
-function sidecarAttachmentExt(mime) {
-  const m = String(mime || "").split(";")[0].trim().toLowerCase();
-  const map = {
-    "image/jpeg": "jpg",
-    "image/png": "png",
-    "image/webp": "webp",
-    "image/gif": "gif",
-    "image/heic": "heic",
-    "image/heif": "heif",
-    "application/pdf": "pdf",
-    "application/json": "json",
-    "application/xml": "xml",
-    "application/yaml": "yaml",
-    "application/x-yaml": "yaml",
-    "application/javascript": "js",
-    "application/typescript": "ts",
-    "application/x-sh": "sh",
-    "application/zip": "zip",
-    "text/plain": "txt",
-    "text/markdown": "md",
-    "text/csv": "csv",
-  };
-  if (map[m]) return map[m];
-  if (m.startsWith("audio/")) return m.slice(6).replace(/[^a-z0-9]/g, "") || "m4a";
-  if (m.startsWith("text/")) return "txt";
-  return "bin";
-}
-
-function safeSidecarAttachmentFilename(rawName, mime, idx) {
-  const rawBase = basename(String(rawName || "").replace(/\\/g, "/"))
-    .replace(/[\u0000-\u001f\u007f]/g, "")
-    .replace(/[^a-zA-Z0-9._-]/g, "_")
-    .replace(/^\.+/, "")
-    .slice(0, 120);
-  if (rawBase && rawBase.includes(".")) return rawBase;
-  const ext = sidecarAttachmentExt(mime);
-  return rawBase ? `${rawBase}.${ext}` : `attachment-${idx + 1}.${ext}`;
+  return validateControlMeta(rawMeta, { approvedProjects: loadApprovedProjectsForSidecar(home) });
 }
 
 export async function materializeSidecarNoteAttachments(note, conn, { home = homedir(), fetchImpl = fetch } = {}) {
   if (!note || typeof note !== "object") return [];
-  let list = Array.isArray(note.attachments) && note.attachments.length > 0
-    ? note.attachments
-    : note.attachment
-      ? [note.attachment]
-      : [];
-  const noteId = String(note.id || `note-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-  if ((note.attachments_deferred || list.some((a) => !a?.data)) && note.id && conn?.url && conn?.key) {
-    try {
-      const origin = new URL(conn.url).origin;
-      const res = await fetchImpl(`${origin}/v1/agent/notes/${encodeURIComponent(String(note.id))}/attachments`, {
-        headers: { Authorization: `Bearer ${conn.key}` },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (res.ok) {
-        const body = await res.json();
-        if (Array.isArray(body?.attachments) && body.attachments.length > 0) {
-          list = body.attachments;
-        }
-      }
-    } catch {
-      // Non-fatal.
-    }
-  }
-  const valid = list.filter((att) => att && typeof att.data === "string" && att.data.length > 0);
-  if (valid.length === 0) return [];
-  const rootDir = join(home, ".jynx", "attachments");
-  const noteDir = join(rootDir, noteId);
-  const lines = [];
-  try {
-    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-    mkdirSync(noteDir, { recursive: true, mode: 0o700 });
-    for (let i = 0; i < valid.length; i++) {
-      const att = valid[i];
-      let fname = safeSidecarAttachmentFilename(att.filename, att.mime_type, i);
-      let dest = join(noteDir, fname);
-      if (existsSync(dest)) {
-        fname = `${i + 1}-${fname}`;
-        dest = join(noteDir, fname);
-      }
-      const buf = Buffer.from(att.data, "base64");
-      writeFileSync(dest, buf, { mode: 0o600 });
-      const cap = att.caption ? `, caption: "${String(att.caption)}"` : "";
-      lines.push(`- ${dest} (${att.mime_type || "application/octet-stream"}, ${buf.length} bytes${cap})`);
-    }
-  } catch {
-    // Non-fatal.
-  }
-  return lines;
+  const res = await materializeAttachments([note], conn, {
+    dir: join(home, ".jynx"),
+    idPrefix: "note",
+    fetchImpl,
+    pruneOld: false,
+  });
+  return res.lines;
 }
 
 /**
@@ -1647,22 +1430,37 @@ export async function fetchSidecarHandoff(conn, handoffId, { fetchImpl = fetch }
   }
 }
 
+/** True when a voice/control note asks to stop or cancel active work on a conversation. */
+export function isStopCommandText(rawText) {
+  return /^\[(?:STOP|CANCEL)\](?:\s|$)/i.test(String(rawText || "").trim());
+}
+
 /**
- * Per-conversation FIFO queue (`Map<convKey, Promise>`) so slow turns in Conversation A
- * never block steering or follow-up messages targeting Conversation B.
+ * Per-conversation FIFO queue (`Map<convKey, Promise>`) with generation-based cancellation
+ * so slow turns in Conversation A never block Conversation B and `[STOP]` cancels queued turns immediately.
  */
 export function createConversationQueue() {
   const queues = new Map();
+  const generations = new Map();
   return {
     enqueue(convKey, taskFn) {
       const key = String(convKey || "__default__");
+      const gen = generations.get(key) || 0;
       const prev = queues.get(key) || Promise.resolve();
-      const next = prev.catch(() => {}).then(() => taskFn());
+      const next = prev.catch(() => {}).then(() => {
+        if ((generations.get(key) || 0) !== gen) return undefined;
+        return taskFn();
+      });
       queues.set(key, next);
       next.finally(() => {
         if (queues.get(key) === next) queues.delete(key);
       });
       return next;
+    },
+    cancel(convKey) {
+      const key = String(convKey || "__default__");
+      generations.set(key, (generations.get(key) || 0) + 1);
+      return generations.get(key);
     },
     drainAll() {
       return Promise.allSettled([...queues.values()]);
@@ -1674,6 +1472,82 @@ export function createConversationQueue() {
       return queues.has(String(convKey || "__default__"));
     },
   };
+}
+
+/**
+ * Handles a `[STOP]` / `[CANCEL]` note cleanly: cancels any queued turns for the target conversation,
+ * writes the canonical `stop-<id>.json` guard file so Antigravity's PreToolUse hook halts active tool
+ * execution immediately, clears `jynx.status`, and sends a brief confirmation via `jynx.tell`.
+ */
+export async function handleStopCommand(
+  conn,
+  note,
+  { stateRef = null, home = homedir(), convQueue = null, callJynxImpl = callJynx } = {},
+) {
+  const topSessionId = typeof note?.session_id === "string" ? note.session_id.trim() : "";
+  const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
+  let convId = topSessionId;
+  let sessionLabel = targetSession && !isPlaceholderSessionName(targetSession) ? targetSession : "";
+
+  if (!convId && sessionLabel) {
+    const reg = findRegisteredSession(sessionLabel, home);
+    if (reg?.id) {
+      convId = String(reg.id);
+      if (reg.name && !isPlaceholderSessionName(reg.name)) sessionLabel = reg.name;
+    }
+  }
+  if (!convId && stateRef?.lastState?.convId) {
+    convId = String(stateRef.lastState.convId);
+    if (!sessionLabel && stateRef.lastState.name && !isPlaceholderSessionName(stateRef.lastState.name)) {
+      sessionLabel = stateRef.lastState.name;
+    }
+  }
+  const statusSession = sessionLabel || "Antigravity";
+
+  if (convQueue) {
+    const queueKey = resolveNoteQueueKey(note, stateRef?.lastState || null, home);
+    convQueue.cancel(queueKey);
+    if (convId) convQueue.cancel(`id:${convId}`);
+    if (sessionLabel) convQueue.cancel(`session:${normalizeName(sessionLabel)}`);
+  }
+
+  let stopFileWritten = null;
+  if (convId) {
+    try {
+      const targetStopFile = stopFilePath(convId, join(home, ".jynx"));
+      atomicWriteJsonSync(
+        targetStopFile,
+        {
+          at: Date.now(),
+          stopped: true,
+          phoneLive: true,
+          phoneConnected: true,
+          source: "antigravity-sidecar-stop",
+        },
+        0o600,
+      );
+      stopFileWritten = targetStopFile;
+    } catch {
+      // Non-fatal.
+    }
+  }
+
+  log(`Handled [STOP] cancel for ${statusSession}${convId ? ` (${convId})` : ""}.`);
+  if (conn && typeof callJynxImpl === "function") {
+    await callJynxImpl(conn, "status", { doing: "", session: statusSession, ...(convId ? { session_id: convId } : {}) }, 5_000).catch(() => {});
+    await callJynxImpl(
+      conn,
+      "tell",
+      {
+        spoken: `Stopped ${statusSession}.`,
+        text: `Cancelled pending actions for ${statusSession}.`,
+        expect_reply: false,
+        session: statusSession,
+      },
+      6_000,
+    ).catch(() => {});
+  }
+  return { stopped: true, convId: convId || null, session: statusSession, stopFileWritten };
 }
 
 /** Resolves the per-conversation FIFO queue key strictly from top-level Note fields (`session_id`, `session`, `text`). */
@@ -1934,18 +1808,6 @@ async function dispatchToAntigravity(
   };
 }
 
-/** Builds the `/v1/agent/socket` WebSocket URL from an MCP endpoint URL. */
-export function buildAgentSocketUrl(mcpUrl, { session = "Voice", allSessions = true, clientId = "" } = {}) {
-  const url = new URL(mcpUrl);
-  url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
-  url.pathname = "/v1/agent/socket";
-  url.search = "";
-  if (session) url.searchParams.set("session", session);
-  if (allSessions) url.searchParams.set("all_sessions", "1");
-  if (clientId) url.searchParams.set("client", clientId);
-  return url.toString();
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -1974,7 +1836,7 @@ function saveSeenNoteIds(seenSet) {
   }
 }
 
-async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
+async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef, { convQueue = null, home = homedir() } = {}) {
   const now = Date.now();
   let seenChanged = false;
   try {
@@ -1987,12 +1849,16 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
         seenNoteIds.add(noteId);
         seenChanged = true;
       }
-    // Never replay historical notes older than 2 minutes (e.g. after first-time sidecar attach or server rollout).
-    if (saidAt > 0 && now - saidAt > MAX_NOTE_AGE_MS) {
-      log(`Skipping stale historical note ${noteId} (age=${Math.round((now - saidAt) / 1000)}s)`);
-      continue;
-    }
-    if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
+      // Never replay historical notes older than 2 minutes (e.g. after first-time sidecar attach or server rollout).
+      if (saidAt > 0 && now - saidAt > MAX_NOTE_AGE_MS) {
+        log(`Skipping stale historical note ${noteId} (age=${Math.round((now - saidAt) / 1000)}s)`);
+        continue;
+      }
+      if (!text || text.toUpperCase().startsWith("[STATUS_QUERY]")) continue;
+      if (isStopCommandText(text)) {
+        await handleStopCommand(conn, note, { stateRef, home, convQueue });
+        continue;
+      }
     const targetSession = typeof note?.session === "string" ? note.session.trim() : "";
     const topPriority = note?.priority === "steer" ? "steer" : "queue";
     const topSessionId = typeof note?.session_id === "string" ? note.session_id.trim() : "";
@@ -2048,7 +1914,7 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
 
     const attachmentLines = await materializeSidecarNoteAttachments(note, conn).catch(() => []);
     log(`Heard voice request (session=${targetSession || statusSession}, priority=${topPriority}): "${text.slice(0, 120)}"${attachmentLines.length > 0 ? ` [${attachmentLines.length} attachments]` : ""}`);
-    await callJynx(conn, "status", { doing: shortStatus(text), session: statusSession }, 5_000).catch(() => {});
+    await callJynx(conn, "status", { doing: "Thinking", session: statusSession }, 5_000).catch(() => {});
 
     try {
       const dispatched = await dispatchToAntigravity(text, targetSession, stateRef.lastState, persona, conn, metaCheck.value, attachmentLines, {
@@ -2105,37 +1971,7 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef) {
 }
 
 function writeSharedPresenceCache(url, phoneLive, phoneConnected = phoneLive, home = homedir()) {
-  if (!url) return;
-  try {
-    const dir = join(home, ".jynx");
-    const cachePath = join(dir, "presence-cache.json");
-    let existing = null;
-    try {
-      if (existsSync(cachePath) && !lstatSync(cachePath).isSymbolicLink()) {
-        const parsed = JSON.parse(readFileSync(cachePath, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
-      }
-    } catch {
-      existing = null;
-    }
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(
-      cachePath,
-      JSON.stringify({
-        ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
-        ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
-        ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
-        url: String(url),
-        phone_live: phoneLive === true,
-        phone_connected: phoneConnected === true,
-        at: Date.now(),
-        source: "antigravity-sidecar",
-      }),
-      { mode: 0o600 },
-    );
-  } catch {
-    // Non-fatal.
-  }
+  writePresenceCache(url, phoneLive, phoneConnected, { source: "antigravity-sidecar", dir: join(home, ".jynx") });
 }
 
 export function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands, stateRef = null, home = homedir(), WebSocketImpl = globalThis.WebSocket } = {}) {
@@ -2175,7 +2011,16 @@ export function listenOverWebSocket(conn, { clientId, onNotes, onSessionCommands
       if (!Array.isArray(notes) || notes.length === 0) return;
       for (const note of notes) {
         const key = resolveNoteQueueKey(note, stateRef?.lastState || null, home);
-        enqueueSafe(key, label, () => onNotes([note], persona));
+        if (isStopCommandText(note?.text)) {
+          convQueue.cancel(key);
+          Promise.resolve()
+            .then(() => onNotes([note], persona, { convQueue }))
+            .catch((err) => {
+              log(`WebSocket ${label} stop handler error: ${err?.message || err}`);
+            });
+          continue;
+        }
+        enqueueSafe(key, label, () => onNotes([note], persona, { convQueue }));
       }
     };
 
@@ -2300,6 +2145,16 @@ async function runInProcessHistorySweep(home = homedir(), { force = false } = {}
   }
 }
 
+/** Returns true when the sidecar script on disk has been replaced since startup. */
+export function hasScriptChangedOnDisk(scriptPath, initialMtimeMs) {
+  if (!scriptPath || !Number.isFinite(initialMtimeMs)) return false;
+  try {
+    return statSync(scriptPath).mtimeMs !== initialMtimeMs;
+  } catch {
+    return false;
+  }
+}
+
 async function runLoop() {
   process.on("SIGTERM", () => {
     stopRequested = true;
@@ -2318,9 +2173,32 @@ async function runLoop() {
   const stateRef = { lastState: loadLastState() };
   const seenNoteIds = loadSeenNoteIds();
 
+  // Record this script's mtime so an in-place upgrade (e.g. `jynx setup` or npm update)
+  // triggers a clean self-exit and automatic respawn via Antigravity's `restart_policy: "always"`.
+  const selfScriptPath = (() => {
+    try {
+      return realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+      return "";
+    }
+  })();
+  const initialScriptMtimeMs = (() => {
+    if (!selfScriptPath) return NaN;
+    try {
+      return statSync(selfScriptPath).mtimeMs;
+    } catch {
+      return NaN;
+    }
+  })();
+
   // Periodically sync unarchived Antigravity sessions and run lease-guarded history sweep.
   const syncTimer = setInterval(() => {
     if (stopRequested) return;
+    if (hasScriptChangedOnDisk(selfScriptPath, initialScriptMtimeMs)) {
+      log("Sidecar script updated on disk; exiting cleanly so Antigravity respawns the latest version.");
+      stopRequested = true;
+      process.exit(0);
+    }
     runInProcessHistorySweep().catch(() => {});
     const c = loadConnection();
     if (!c) return;
@@ -2352,7 +2230,7 @@ async function runLoop() {
         const wsOutcome = await listenOverWebSocket(conn, {
           clientId,
           stateRef,
-          onNotes: (notes, persona) => processNotes(conn, notes, persona, seenNoteIds, stateRef),
+          onNotes: (notes, persona, opts) => processNotes(conn, notes, persona, seenNoteIds, stateRef, opts),
           onSessionCommands: (cmds) => handleAntigravitySessionCommands(conn, cmds, { stateRef }),
         });
         if (stopRequested) break;

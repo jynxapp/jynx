@@ -1,0 +1,1021 @@
+{
+  "schema_version": 1,
+  "pathVariables": {
+    "<VSCODE_USER_DIR>": {
+      "darwin": "~/Library/Application Support/Code/User",
+      "win32": "~/AppData/Roaming/Code/User",
+      "linux": "~/.config/Code/User"
+    },
+    "<CLAUDE_DESKTOP_DIR>": {
+      "darwin": "~/Library/Application Support/Claude",
+      "win32": "~/AppData/Roaming/Claude",
+      "linux": "~/.config/Claude"
+    }
+  },
+  "harnesses": [
+    {
+      "id": "claude",
+      "displayName": "Claude Code",
+      "shortName": "Claude",
+      "aliases": [
+        "claude",
+        "claude-code",
+        "claude_code",
+        "claudecode",
+        "claude code"
+      ],
+      "spokenAliases": [
+        "claude code",
+        "claude"
+      ],
+      "sttCorrections": {
+        "cloud code": "claude code",
+        "clod code": "claude code",
+        "claud code": "claude code",
+        "clawed code": "claude code"
+      },
+      "placeholderSessionNames": [
+        "claude",
+        "claude chat",
+        "claude code",
+        "claude code chat",
+        "claude session"
+      ],
+      "brand": {
+        "iconKey": "claude",
+        "sfSymbol": "sparkles",
+        "earconSignature": "crystal"
+      },
+      "detection": {
+        "binaries": ["claude"],
+        "headlessBinaries": ["claude"],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.claude"],
+        "sensitivePathSegments": [".claude", ".claude.json"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": true,
+        "supportsEffort": true,
+        "supportsPermissions": true,
+        "supportsPlanMode": true,
+        "hasNativeHooks": true,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [
+          "claude-opus-4-6",
+          "claude-sonnet-4-6",
+          "claude-haiku-4-5"
+        ],
+        "supportsCrossHarnessFailover": true
+      },
+      "setup": {
+        "mcpConfigPath": "~/.claude.json",
+        "mcpFormat": "json_mcpServers_http",
+        "skillDir": "~/.claude/skills",
+        "rulesPath": "~/.claude/CLAUDE.md",
+        "hookSupport": "native",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "antigravity",
+      "displayName": "Antigravity",
+      "shortName": "Antigravity",
+      "aliases": [
+        "antigravity",
+        "agy",
+        "anti-gravity",
+        "anti_gravity",
+        "anti gravity"
+      ],
+      "spokenAliases": [
+        "antigravity",
+        "anti gravity",
+        "agy"
+      ],
+      "sttCorrections": {
+        "anti gravity": "antigravity",
+        "auntie gravity": "antigravity",
+        "ante gravity": "antigravity"
+      },
+      "placeholderSessionNames": [
+        "antigravity",
+        "antigravity chat",
+        "agy",
+        "agy chat",
+        "antigravity session"
+      ],
+      "brand": {
+        "iconKey": "antigravity",
+        "sfSymbol": "wand.and.stars",
+        "earconSignature": "bell"
+      },
+      "detection": {
+        "binaries": ["agy", "antigravity"],
+        "headlessBinaries": ["agy"],
+        "macAppBundles": ["Antigravity.app"],
+        "processBundleMarkers": ["/antigravity.app/"],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.gemini/config", "~/.gemini/antigravity"],
+        "sensitivePathSegments": [".gemini/config", ".gemini/antigravity"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": true,
+        "ownsSessionLifecycle": true,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "~/.gemini/config/mcp_config.json",
+        "mcpFormat": "json_mcpServers_serverUrl",
+        "skillDir": "~/.gemini/config/skills",
+        "rulesPath": "~/.gemini/config/AGENTS.md",
+        "hookSupport": "sidecar",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "shortName": "Codex",
+      "aliases": [
+        "codex",
+        "codex-cli",
+        "codex_cli",
+        "codex cli",
+        "openai-codex",
+        "openai_codex",
+        "openai codex"
+      ],
+      "spokenAliases": [
+        "openai codex",
+        "codex cli",
+        "codex"
+      ],
+      "sttCorrections": {
+        "code ex": "codex",
+        "code x": "codex",
+        "cod x": "codex",
+        "co decks": "codex",
+        "codex c l i": "codex cli"
+      },
+      "placeholderSessionNames": [
+        "codex",
+        "codex chat",
+        "codex cli",
+        "codex session"
+      ],
+      "brand": {
+        "iconKey": "codex",
+        "sfSymbol": "terminal.fill",
+        "earconSignature": "marimba"
+      },
+      "detection": {
+        "binaries": ["codex"],
+        "headlessBinaries": ["codex"],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.codex"],
+        "sensitivePathSegments": [".codex"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": true,
+        "supportsPermissions": true,
+        "supportsPlanMode": false,
+        "hasNativeHooks": true,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [
+          "gpt-5",
+          "gpt-5-mini"
+        ],
+        "supportsCrossHarnessFailover": true
+      },
+      "setup": {
+        "mcpConfigPath": "~/.codex/config.toml",
+        "mcpFormat": "toml_mcp_servers",
+        "skillDir": "~/.codex/skills",
+        "rulesPath": "~/.codex/AGENTS.md",
+        "hookSupport": "notify",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "grok-build",
+      "displayName": "Grok Build",
+      "shortName": "Grok Build",
+      "aliases": [
+        "grok-build",
+        "grok_build",
+        "grokbuild",
+        "grok build",
+        "grok",
+        "cursor",
+        "cursor-agent",
+        "cursor_agent",
+        "cursor agent",
+        "cursor-cli",
+        "cursor_cli"
+      ],
+      "spokenAliases": [
+        "grok build",
+        "cursor agent",
+        "grok",
+        "cursor"
+      ],
+      "sttCorrections": {
+        "grog build": "grok build",
+        "brock build": "grok build",
+        "crock build": "grok build",
+        "grok billed": "grok build",
+        "curser": "cursor"
+      },
+      "placeholderSessionNames": [
+        "grok build",
+        "grok-build",
+        "grok",
+        "grok chat",
+        "cursor",
+        "cursor chat",
+        "cursor session"
+      ],
+      "brand": {
+        "iconKey": "grok-build",
+        "sfSymbol": "bolt.fill",
+        "earconSignature": "aurora"
+      },
+      "detection": {
+        "binaries": ["agent", "cursor-agent", "cursor"],
+        "headlessBinaries": ["agent", "cursor-agent"],
+        "macAppBundles": ["Grok Build.app", "Cursor.app"],
+        "processBundleMarkers": ["/grok build.app/", "/cursor.app/"],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.cursor"],
+        "sensitivePathSegments": [".cursor"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": true,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [
+          "grok-4",
+          "grok-3-mini"
+        ],
+        "supportsCrossHarnessFailover": true
+      },
+      "setup": {
+        "mcpConfigPath": "~/.cursor/mcp.json",
+        "mcpFormat": "json_mcpServers_url",
+        "skillDir": "~/.cursor/skills",
+        "rulesPath": "~/.cursor/rules/jynx.mdc",
+        "hookSupport": "native",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "gemini",
+      "displayName": "Gemini CLI",
+      "shortName": "Gemini",
+      "aliases": [
+        "gemini",
+        "gemini-cli",
+        "gemini_cli",
+        "gemini cli"
+      ],
+      "spokenAliases": [
+        "gemini cli",
+        "gemini"
+      ],
+      "sttCorrections": {
+        "gem in eye": "gemini",
+        "gem and i": "gemini",
+        "gemini c l i": "gemini cli",
+        "jiminy cli": "gemini cli"
+      },
+      "placeholderSessionNames": [
+        "gemini",
+        "gemini chat",
+        "gemini cli",
+        "gemini session"
+      ],
+      "brand": {
+        "iconKey": "gemini",
+        "sfSymbol": "waveform.and.magnifyingglass",
+        "earconSignature": "bell"
+      },
+      "detection": {
+        "binaries": ["gemini"],
+        "headlessBinaries": ["gemini"],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.gemini/settings.json"],
+        "sensitivePathSegments": [".gemini"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": true,
+        "supportsPlanMode": true,
+        "hasNativeHooks": true,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [
+          "gemini-2.5-pro",
+          "gemini-2.5-flash"
+        ],
+        "supportsCrossHarnessFailover": true
+      },
+      "setup": {
+        "mcpConfigPath": "~/.gemini/settings.json",
+        "mcpFormat": "json_mcpServers_httpUrl",
+        "skillDir": "~/.gemini/skills",
+        "rulesPath": "~/.gemini/GEMINI.md",
+        "hookSupport": "native",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "opencode",
+      "displayName": "OpenCode",
+      "shortName": "OpenCode",
+      "aliases": [
+        "opencode",
+        "open-code",
+        "open_code",
+        "open code"
+      ],
+      "spokenAliases": [
+        "open code",
+        "opencode"
+      ],
+      "sttCorrections": {
+        "open code": "opencode",
+        "open coat": "opencode"
+      },
+      "placeholderSessionNames": [
+        "opencode",
+        "open code",
+        "opencode chat",
+        "opencode session"
+      ],
+      "brand": {
+        "iconKey": "opencode",
+        "sfSymbol": "chevron.left.forwardslash.chevron.right",
+        "earconSignature": "marimba"
+      },
+      "detection": {
+        "binaries": ["opencode"],
+        "headlessBinaries": ["opencode"],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.config/opencode"],
+        "sensitivePathSegments": [".config/opencode"]
+      },
+      "capabilities": {
+        "supportsHeadless": true,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [
+          "claude-sonnet-4-6",
+          "gpt-5-mini"
+        ],
+        "supportsCrossHarnessFailover": true
+      },
+      "setup": {
+        "mcpConfigPath": "~/.config/opencode/opencode.json",
+        "mcpFormat": "json_mcp_remote",
+        "skillDir": null,
+        "rulesPath": null,
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "windsurf",
+      "displayName": "Windsurf",
+      "shortName": "Windsurf",
+      "aliases": [
+        "windsurf",
+        "wind-surf",
+        "wind_surf",
+        "wind surf",
+        "codeium",
+        "cascade"
+      ],
+      "spokenAliases": [
+        "wind surf",
+        "windsurf"
+      ],
+      "sttCorrections": {
+        "wind surf": "windsurf",
+        "wind serve": "windsurf",
+        "win surf": "windsurf"
+      },
+      "placeholderSessionNames": [
+        "windsurf",
+        "windsurf chat",
+        "cascade",
+        "cascade chat"
+      ],
+      "brand": {
+        "iconKey": "windsurf",
+        "sfSymbol": "wind",
+        "earconSignature": "pulse"
+      },
+      "detection": {
+        "binaries": ["windsurf"],
+        "headlessBinaries": [],
+        "macAppBundles": ["Windsurf.app"],
+        "processBundleMarkers": ["/windsurf.app/"],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["~/.codeium/windsurf"],
+        "sensitivePathSegments": [".codeium/windsurf"]
+      },
+      "capabilities": {
+        "supportsHeadless": false,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "~/.codeium/windsurf/mcp_config.json",
+        "mcpFormat": "json_mcpServers_serverUrl",
+        "skillDir": null,
+        "rulesPath": null,
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "vscode",
+      "displayName": "VS Code Copilot",
+      "shortName": "VS Code",
+      "aliases": [
+        "vscode",
+        "vs-code",
+        "vs_code",
+        "vs code",
+        "visual-studio-code",
+        "visual_studio_code",
+        "visual studio code",
+        "copilot",
+        "github-copilot",
+        "github_copilot",
+        "github copilot",
+        "vscode-copilot",
+        "vs-code-copilot",
+        "vs code copilot"
+      ],
+      "spokenAliases": [
+        "vs code copilot",
+        "visual studio code",
+        "github copilot",
+        "vs code",
+        "vscode",
+        "copilot"
+      ],
+      "sttCorrections": {
+        "v s code": "vs code",
+        "vee ess code": "vs code",
+        "co pilot": "copilot"
+      },
+      "placeholderSessionNames": [
+        "vscode",
+        "vs code",
+        "vs code chat",
+        "copilot",
+        "copilot chat",
+        "github copilot"
+      ],
+      "brand": {
+        "iconKey": "vscode",
+        "sfSymbol": "hammer.fill",
+        "earconSignature": "pulse"
+      },
+      "detection": {
+        "binaries": ["code"],
+        "headlessBinaries": [],
+        "macAppBundles": ["Visual Studio Code.app"],
+        "processBundleMarkers": ["/visual studio code.app/"],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["<VSCODE_USER_DIR>"],
+        "sensitivePathSegments": ["Code/User/mcp.json"]
+      },
+      "capabilities": {
+        "supportsHeadless": false,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "<VSCODE_USER_DIR>/mcp.json",
+        "mcpFormat": "json_servers_http",
+        "skillDir": null,
+        "rulesPath": null,
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "cline",
+      "displayName": "Cline",
+      "shortName": "Cline",
+      "aliases": [
+        "cline",
+        "cline-vscode",
+        "cline_vscode",
+        "claude-dev",
+        "claude_dev"
+      ],
+      "spokenAliases": [
+        "cline"
+      ],
+      "sttCorrections": {
+        "c line": "cline",
+        "see line": "cline",
+        "kline": "cline"
+      },
+      "placeholderSessionNames": [
+        "cline",
+        "cline chat",
+        "cline task"
+      ],
+      "brand": {
+        "iconKey": "cline",
+        "sfSymbol": "cpu",
+        "earconSignature": "crystal"
+      },
+      "detection": {
+        "binaries": [],
+        "headlessBinaries": [],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": "saoudrizwan.claude-dev",
+        "configDirs": ["<VSCODE_USER_DIR>/globalStorage/saoudrizwan.claude-dev"],
+        "sensitivePathSegments": ["saoudrizwan.claude-dev"]
+      },
+      "capabilities": {
+        "supportsHeadless": false,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "<VSCODE_USER_DIR>/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+        "mcpFormat": "json_mcpServers_streamableHttp",
+        "skillDir": null,
+        "rulesPath": "~/Documents/Cline/Rules/jynx.md",
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "roo",
+      "displayName": "Roo Code",
+      "shortName": "Roo",
+      "aliases": [
+        "roo",
+        "roo-code",
+        "roo_code",
+        "roo code",
+        "roo-cline",
+        "roo_cline",
+        "roo cline",
+        "roocode"
+      ],
+      "spokenAliases": [
+        "roo code",
+        "roo cline",
+        "roo"
+      ],
+      "sttCorrections": {
+        "roo cline": "roo code",
+        "rue code": "roo code",
+        "ru code": "roo code",
+        "rude code": "roo code"
+      },
+      "placeholderSessionNames": [
+        "roo",
+        "roo code",
+        "roo chat",
+        "roo task"
+      ],
+      "brand": {
+        "iconKey": "roo",
+        "sfSymbol": "hare.fill",
+        "earconSignature": "aurora"
+      },
+      "detection": {
+        "binaries": [],
+        "headlessBinaries": [],
+        "macAppBundles": [],
+        "processBundleMarkers": [],
+        "vscodeExtensionPrefix": "rooveterinaryinc.roo-cline",
+        "configDirs": ["<VSCODE_USER_DIR>/globalStorage/rooveterinaryinc.roo-cline"],
+        "sensitivePathSegments": ["rooveterinaryinc.roo-cline"]
+      },
+      "capabilities": {
+        "supportsHeadless": false,
+        "supportsRemoteLaunch": true,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": true,
+        "isRemoteMcpOnly": false,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "<VSCODE_USER_DIR>/globalStorage/rooveterinaryinc.roo-cline/settings/mcp_settings.json",
+        "mcpFormat": "json_mcpServers_streamableHttp",
+        "skillDir": null,
+        "rulesPath": "~/.roo/rules/jynx.md",
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    },
+    {
+      "id": "claude-desktop",
+      "displayName": "Claude Desktop",
+      "shortName": "Claude Desktop",
+      "aliases": [
+        "claude-desktop",
+        "claude_desktop",
+        "claudedesktop",
+        "claude desktop",
+        "claude-app",
+        "claude_app",
+        "claude app"
+      ],
+      "spokenAliases": [
+        "claude desktop",
+        "claude app"
+      ],
+      "sttCorrections": {
+        "cloud desktop": "claude desktop",
+        "clod desktop": "claude desktop",
+        "claud desktop": "claude desktop",
+        "clawed desktop": "claude desktop"
+      },
+      "placeholderSessionNames": [
+        "claude desktop",
+        "claude desktop chat",
+        "claude app"
+      ],
+      "brand": {
+        "iconKey": "claude-desktop",
+        "sfSymbol": "macwindow",
+        "earconSignature": "crystal"
+      },
+      "detection": {
+        "binaries": [],
+        "headlessBinaries": [],
+        "macAppBundles": ["Claude.app"],
+        "processBundleMarkers": ["/claude.app/"],
+        "vscodeExtensionPrefix": null,
+        "configDirs": ["<CLAUDE_DESKTOP_DIR>"],
+        "sensitivePathSegments": ["Claude/claude_desktop_config.json"]
+      },
+      "capabilities": {
+        "supportsHeadless": false,
+        "supportsRemoteLaunch": false,
+        "supportsAttachments": false,
+        "supportsEffort": false,
+        "supportsPermissions": false,
+        "supportsPlanMode": false,
+        "hasNativeHooks": false,
+        "ownsSessionLifecycle": false,
+        "hasLocalHistorySync": false,
+        "isRemoteMcpOnly": true,
+        "defaultFailoverTier1Models": [],
+        "supportsCrossHarnessFailover": false
+      },
+      "setup": {
+        "mcpConfigPath": "<CLAUDE_DESKTOP_DIR>/claude_desktop_config.json",
+        "mcpFormat": "json_mcpServers_url",
+        "skillDir": null,
+        "rulesPath": null,
+        "hookSupport": "none",
+        "isOAuthWeb": false
+      }
+    }
+  ],
+  "genericMcp": {
+    "id": "generic-mcp",
+    "displayName": "MCP Agent",
+    "shortName": "MCP",
+    "aliases": [
+      "generic-mcp",
+      "generic_mcp",
+      "mcp",
+      "mcp-agent",
+      "mcp_agent",
+      "custom-mcp",
+      "custom_mcp",
+      "custom",
+      "remote-mcp"
+    ],
+    "spokenAliases": [
+      "mcp agent",
+      "custom agent"
+    ],
+    "sttCorrections": {},
+    "placeholderSessionNames": [
+      "voice",
+      "voice chat",
+      "voice request",
+      "session",
+      "new session",
+      "new chat",
+      "chat",
+      "scratch",
+      "your project",
+      "mcp agent",
+      "agent"
+    ],
+    "brand": {
+      "iconKey": "mcp",
+      "sfSymbol": "chevron.left.forwardslash.chevron.right",
+      "earconSignature": "pulse"
+    },
+    "detection": {
+      "binaries": [],
+      "headlessBinaries": [],
+      "macAppBundles": [],
+      "processBundleMarkers": [],
+      "vscodeExtensionPrefix": null,
+      "configDirs": [],
+      "sensitivePathSegments": []
+    },
+    "capabilities": {
+      "supportsHeadless": false,
+      "supportsRemoteLaunch": false,
+      "supportsAttachments": false,
+      "supportsEffort": false,
+      "supportsPermissions": false,
+      "supportsPlanMode": false,
+      "hasNativeHooks": false,
+      "ownsSessionLifecycle": false,
+      "hasLocalHistorySync": false,
+      "isRemoteMcpOnly": true,
+      "defaultFailoverTier1Models": [],
+      "supportsCrossHarnessFailover": false
+    },
+    "setup": {
+      "mcpConfigPath": null,
+      "mcpFormat": "streamable_http_oauth",
+      "skillDir": "~/.agents/skills",
+      "rulesPath": null,
+      "hookSupport": "none",
+      "isOAuthWeb": true
+    }
+  },
+  "companions": {
+    "ids": ["mac", "windows", "linux", "desktop", "bridge"],
+    "displayNames": {
+      "mac": "Mac",
+      "windows": "Windows",
+      "linux": "Linux",
+      "desktop": "Desktop",
+      "bridge": "Jynx Bridge"
+    },
+    "aliases": {
+      "mac": [
+        "mac",
+        "jynx mac",
+        "jynx-mac",
+        "mac companion",
+        "macos"
+      ],
+      "windows": [
+        "windows",
+        "jynx windows",
+        "jynx-windows",
+        "windows companion",
+        "windows pc",
+        "pc",
+        "jynx pc"
+      ],
+      "linux": [
+        "linux",
+        "jynx linux",
+        "jynx-linux",
+        "linux companion"
+      ],
+      "desktop": [
+        "desktop",
+        "desktop companion",
+        "jynx desktop",
+        "jynx-desktop"
+      ],
+      "bridge": [
+        "bridge",
+        "jynx bridge",
+        "jynx-bridge",
+        "desktop bridge"
+      ]
+    },
+    "namePatterns": {
+      "normalize": "lowercase, strip ASCII/curly apostrophes, replace non-alphanumerics with spaces, collapse and trim",
+      "excludePrefixes": ["wh_"],
+      "excludeHarnessAliases": true,
+      "byId": {
+        "mac": {
+          "exact": ["mac", "jynx mac", "mac companion"],
+          "containsSubstrings": ["macbook"],
+          "containsWords": ["imac", "mac studio", "mac mini", "mac pro"],
+          "suffixes": [" mac"]
+        },
+        "windows": {
+          "exact": ["windows", "jynx windows", "windows companion", "windows pc", "pc", "jynx pc"],
+          "containsSubstrings": [],
+          "containsWords": [],
+          "suffixes": [" windows", " pc"]
+        },
+        "linux": {
+          "exact": ["linux", "jynx linux", "linux companion"],
+          "containsSubstrings": [],
+          "containsWords": [],
+          "suffixes": [" linux"]
+        },
+        "desktop": {
+          "exact": ["desktop", "desktop companion", "jynx desktop"],
+          "containsSubstrings": [],
+          "containsWords": [],
+          "suffixes": [" desktop"]
+        },
+        "bridge": {
+          "exact": ["bridge", "jynx bridge", "desktop bridge"],
+          "containsSubstrings": [],
+          "containsWords": [],
+          "suffixes": [" bridge"]
+        }
+      }
+    },
+    "platformRoutes": {
+      "darwin": {
+        "companionId": "mac",
+        "displayName": "Mac",
+        "devicePhrase": "your Mac",
+        "supportsMacOSNativeActions": true
+      },
+      "win32": {
+        "companionId": "windows",
+        "displayName": "Windows",
+        "devicePhrase": "your PC",
+        "supportsMacOSNativeActions": false
+      },
+      "linux": {
+        "companionId": "linux",
+        "displayName": "Linux",
+        "devicePhrase": "your Linux machine",
+        "supportsMacOSNativeActions": false
+      }
+    }
+  },
+  "stateFiles": {
+    "rootDir": "~/.jynx",
+    "dirMode": "0700",
+    "fileMode": "0600",
+    "idSanitizer": {
+      "pattern": "[^a-zA-Z0-9._-]",
+      "replacement": "_"
+    },
+    "deletedSessions": {
+      "filename": "deleted-sessions.json",
+      "version": 2,
+      "canonicalKey": "deleted",
+      "legacyReadKeys": ["names", "ids"],
+      "keyFormat": "<harnessId>:<sessionId>",
+      "retentionDays": 7,
+      "maxEntries": 200
+    },
+    "hookStop": {
+      "template": "stop-<sanitizedId>.json",
+      "prefix": "stop-",
+      "extension": ".json",
+      "idSanitizerPattern": "[^a-zA-Z0-9._-]",
+      "idSanitizerReplacement": "_",
+      "legacyCleanupPrefixes": ["guard-"]
+    },
+    "hookName": {
+      "template": "name-<sanitizedId>.txt",
+      "prefix": "name-",
+      "extension": ".txt",
+      "idSanitizerPattern": "[^a-zA-Z0-9._-]",
+      "idSanitizerReplacement": "_",
+      "legacyCleanupPrefixes": ["session-name-"]
+    },
+    "sessionsRegistry": {
+      "filename": "sessions.json",
+      "lockFilename": "sessions.lock",
+      "version": 1,
+      "maxTitleLength": 120,
+      "retentionDays": 7,
+      "maxSessions": 40
+    },
+    "companionConfig": {
+      "primary": "keys/companion.json",
+      "fallback": "config.json"
+    },
+    "projectsRegistry": {
+      "primary": "projects.json",
+      "legacyFallbacks": ["bridge-projects.json", "mac-projects.json"]
+    },
+    "principalKeysDir": "keys",
+    "principalKeyTemplate": "keys/<sanitizedPrincipal>.json",
+    "sharedConfig": "config.json",
+    "legacyHarnessKeys": "harness-keys.json"
+  },
+  "fallbackPolicy": {
+    "steps": [
+      "explicit_default",
+      "most_recently_active_coding_harness",
+      "highest_capability_installed_alphabetical"
+    ],
+    "capabilityRankCriteria": [
+      "supportsHeadless",
+      "supportsRemoteLaunch",
+      "hasLocalHistorySync",
+      "notRemoteMcpOnly"
+    ],
+    "tieBreaker": "canonical_id_asc",
+    "unknownClientAdapter": "generic-mcp",
+    "neverDefaultTo": ["claude", "antigravity"]
+  },
+  "mcpTools": [
+    "tell",
+    "ask",
+    "get_answer",
+    "cancel",
+    "listen",
+    "presence",
+    "status",
+    "sync_history",
+    "register_capabilities"
+  ]
+}

@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "app.getjynx/jynx",
   "title": "Jynx: Voice for AI Coding Agents",
-  "description": "Hands-free voice layer for AI coding agents: silent history sync, dynamic controls & 9 MCP tools.",
+  "description": "Voice layer for 11+ coding harnesses: silent history sync, dynamic controls & 9 MCP tools.",
   "websiteUrl": "https://getjynx.app",
   "icons": [
     {

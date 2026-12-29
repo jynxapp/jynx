@@ -13,38 +13,75 @@
  */
 
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  isSymbolicLinkPath,
+  recordDeletedSession,
+  stageCoreModules,
+  updateSessionsRegistry,
+} from "./core/fs-atomic.mjs";
+import { claudeDesktopDir, vsCodeUserDir } from "./core/paths.mjs";
+import {
+  classifyFailure,
+  CONTROL_META_KEYS,
+  E2EE_ENVELOPE_PREFIX,
+  E2EE_KEY_MISMATCH_MARKER,
+  isEncryptedEnvelope,
+  isValidEffortToken,
+  redactSecrets,
+  validateControlMeta as validateControlMetaCore,
+} from "./core/security.mjs";
+import {
+  apiOriginFromMcpUrl,
+  callMcpTool as callMcpToolCore,
+  materializeAttachments,
+  writePresenceCache as writeSharedPresenceCache,
+} from "./core/transport.mjs";
+import {
+  buildHeadlessArgsForHarness,
+  buildInteractiveLaunchCommandForHarness,
+  cleanupNativeSessionForHarness,
+  setNativeSessionArchivedForHarness,
+  shellQuotePosix,
+  shellQuotePowerShell,
+} from "./harnesses/adapters.mjs";
+import {
+  canonicalHarnessId,
+  detectActiveHarnessesFromProcesses,
+  getAllBackupModelChains,
+  getCrossHarnessFailoverOrder,
+  getHarness,
+  getHarnessDisplayName,
+  HARNESSES,
+  inferHarnessFromAgentName,
+  platformCompanionRoute,
+  resolveDefaultHarness,
+  resolveSpokenHarness,
+} from "./harnesses/registry.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-/** Supported coding agents that Jynx Desktop Bridge can detect and launch via voice. */
-export const SUPPORTED_AGENT_TOOLS = [
-  { id: "claude", displayName: "Claude Code", candidateBinaries: ["claude"] },
-  { id: "antigravity", displayName: "Antigravity", candidateBinaries: ["agy", "antigravity"] },
-  { id: "codex", displayName: "Codex", candidateBinaries: ["codex"] },
-  { id: "grok-build", displayName: "Grok Build", candidateBinaries: ["agent", "cursor-agent", "cursor"] },
-  { id: "gemini", displayName: "Gemini CLI", candidateBinaries: ["gemini"] },
-  { id: "opencode", displayName: "OpenCode", candidateBinaries: ["opencode"] },
-  { id: "windsurf", displayName: "Windsurf", candidateBinaries: ["windsurf"] },
-  { id: "vscode", displayName: "VS Code", candidateBinaries: ["code"] },
-  { id: "cline", displayName: "Cline", candidateBinaries: ["code"] },
-  { id: "roo", displayName: "Roo Code", candidateBinaries: ["code"] },
-  { id: "claude-desktop", displayName: "Claude Desktop", candidateBinaries: ["claude"] },
-];
+/** Supported coding agents driven directly from canonical `harnesses.json`. */
+export const SUPPORTED_AGENT_TOOLS = HARNESSES.map((h) => ({
+  id: h.id,
+  displayName: h.displayName,
+  candidateBinaries: [...(h.detection?.binaries || [])],
+}));
 
 const TOOL_BY_ID = new Map(SUPPORTED_AGENT_TOOLS.map((t) => [t.id, t]));
 
 export function getAgentTool(id) {
-  return TOOL_BY_ID.get(String(id || "").toLowerCase()) || null;
+  const canonical = canonicalHarnessId(id);
+  return canonical ? TOOL_BY_ID.get(canonical) || null : null;
 }
 
 export function agentDisplayName(id) {
-  const tool = getAgentTool(id);
-  if (tool) return tool.displayName;
+  const canonical = canonicalHarnessId(id);
+  if (canonical) return getHarnessDisplayName(canonical);
   const s = String(id || "").trim();
   return s ? s[0].toUpperCase() + s.slice(1) : "Agent";
 }
@@ -59,31 +96,15 @@ export function normalizeSpokenText(s) {
 }
 
 export function toolFromSpoken(normalizedText) {
-  const padded = ` ${normalizeSpokenText(normalizedText)} `;
-  if (padded.includes(" claude desktop ")) return "claude-desktop";
-  if (padded.includes(" claude code ") || padded.includes(" claude ")) return "claude";
-  if (padded.includes(" antigravity ") || padded.includes(" anti gravity ") || padded.includes(" agy ")) return "antigravity";
-  if (padded.includes(" codex ")) return "codex";
-  if (padded.includes(" grok build ") || padded.includes(" grok ") || padded.includes(" cursor ")) return "grok-build";
-  if (padded.includes(" gemini ")) return "gemini";
-  if (padded.includes(" opencode ") || padded.includes(" open code ")) return "opencode";
-  if (padded.includes(" windsurf ") || padded.includes(" wind surf ")) return "windsurf";
-  if (padded.includes(" vscode ") || padded.includes(" vs code ") || padded.includes(" visual studio code ")) return "vscode";
-  if (padded.includes(" cline ")) return "cline";
-  if (padded.includes(" roo code ") || padded.includes(" roo ")) return "roo";
-  return null;
+  return resolveSpokenHarness(normalizedText);
 }
 
 export function defaultCompanionLabel(plat = platform()) {
-  if (plat === "win32") return "Windows";
-  if (plat === "darwin") return "Mac";
-  return "Linux";
+  return platformCompanionRoute(plat).displayName;
 }
 
 export function defaultDevicePhrase(plat = platform()) {
-  if (plat === "win32") return "your PC";
-  if (plat === "darwin") return "your Mac";
-  return "your Linux machine";
+  return platformCompanionRoute(plat).devicePhrase;
 }
 
 export function defaultConfigPath(home = homedir()) {
@@ -123,7 +144,7 @@ export function loadApprovedProjects({ home = homedir(), projectsPath } = {}) {
             id: typeof p.id === "string" && p.id ? p.id : randomUUID(),
             name: p.name.trim(),
             path: p.path,
-            defaultTool: getAgentTool(p.defaultTool)?.id || "claude",
+            defaultTool: getAgentTool(p.defaultTool)?.id || null,
           }));
       }
     } catch {
@@ -163,13 +184,16 @@ export function saveApprovedProjects(projects, { home = homedir(), projectsPath 
 
 export function addApprovedProject(
   dirPath,
-  { name, defaultTool = "claude", home = homedir(), projectsPath, allowMissing = false } = {},
+  { name, defaultTool = null, home = homedir(), projectsPath, allowMissing = false } = {},
 ) {
   const resolved = resolve(dirPath);
   if (!allowMissing && !existsSync(resolved)) {
     throw new Error(`Folder does not exist: ${resolved}`);
   }
-  const toolId = getAgentTool(defaultTool)?.id || "claude";
+  const toolId =
+    getAgentTool(defaultTool)?.id ||
+    resolveDefaultHarness({ installedTools: detectInstalledTools({ home }) }) ||
+    null;
   const projects = loadApprovedProjects({ home, projectsPath });
   const existing = projects.find((p) => p.path.toLowerCase() === resolved.toLowerCase());
   if (existing) {
@@ -229,29 +253,9 @@ function mentionsUnknownProject(normalizedText) {
   if (after === null) return false;
 
   const firstTokens = after.split(" ").filter(Boolean).slice(0, 3).join(" ");
-  const toolNames = [
-    "claude",
-    "claude code",
-    "claude desktop",
-    "antigravity",
-    "anti gravity",
-    "agy",
-    "codex",
-    "grok",
-    "grok build",
-    "cursor",
-    "gemini",
-    "opencode",
-    "open code",
-    "windsurf",
-    "wind surf",
-    "vscode",
-    "vs code",
-    "visual studio code",
-    "cline",
-    "roo",
-    "roo code",
-  ];
+  const toolNames = HARNESSES.flatMap((h) => [h.id, h.displayName, ...(h.spokenAliases || []), ...(h.aliases || [])])
+    .map(normalizeSpokenText)
+    .filter(Boolean);
   if (toolNames.some((t) => firstTokens === t || firstTokens.startsWith(`${t} `))) {
     return false;
   }
@@ -295,9 +299,13 @@ export function parseLaunchCommand(rawText, approvedProjects) {
     const sorted = [...projects].sort((a, b) => b.name.length - a.name.length);
     const project = sorted.find((p) => norm.includes(normalizeSpokenText(p.name))) || projects[0];
     const explicitTool = toolFromSpoken(norm);
-    const fallbackTool = getAgentTool(project.defaultTool)?.id || "claude";
+    const fallbackTool =
+      getAgentTool(project.defaultTool)?.id ||
+      resolveDefaultHarness({ installedTools: detectInstalledTools() });
+    const tool = explicitTool || fallbackTool;
+    if (!tool) return null;
     return {
-      tool: explicitTool || fallbackTool,
+      tool,
       project,
       initialPrompt: body,
     };
@@ -321,8 +329,11 @@ export function parseLaunchCommand(rawText, approvedProjects) {
     return null;
   }
 
-  const fallbackTool = getAgentTool(project.defaultTool)?.id || "claude";
+  const fallbackTool =
+    getAgentTool(project.defaultTool)?.id ||
+    resolveDefaultHarness({ installedTools: detectInstalledTools() });
   const tool = explicitTool || fallbackTool;
+  if (!tool) return null;
   const initialPrompt = extractLaunchPrompt(trimmed, lower);
   return { tool, project, initialPrompt };
 }
@@ -342,146 +353,22 @@ export function loadRegisteredSessions(sessionsPath = join(homedir(), ".jynx", "
   }
 }
 
-const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
-
 export function inferHarnessToolFromAgentName(agentName) {
-  const low = normalizeSpokenText(agentName);
-  if (!low) return null;
-  if (low.includes("claude")) return "claude";
-  if (low.includes("codex") || low.includes("openai")) return "codex";
-  if (low.includes("grok") || low.includes("cursor")) return "grok-build";
-  if (low.includes("gemini")) return "gemini";
-  if (low.includes("opencode") || low.includes("open code")) return "opencode";
-  if (low.includes("antigravity") || low === "agy") return "antigravity";
-  return null;
+  return inferHarnessFromAgentName(agentName);
 }
 
 function recordLocalDeletedSession(tool, id, home = homedir(), now = Date.now()) {
-  if (!tool || !id) return;
-  const path = join(home, ".jynx", "deleted-sessions.json");
-  let doc = { version: 1, deleted: {} };
-  try {
-    if (existsSync(path)) {
-      const parsed = JSON.parse(readFileSync(path, "utf8"));
-      if (parsed && typeof parsed.deleted === "object") doc = parsed;
-    }
-  } catch {
-    // Recreate cleanly.
-  }
-  doc.deleted[`${tool}:${id}`] = now;
-  const cutoff = now - 7 * 24 * 60 * 60 * 1000;
-  doc.deleted = Object.fromEntries(
-    Object.entries(doc.deleted)
-      .filter(([, ts]) => Number(ts) >= cutoff)
-      .sort((a, b) => Number(b[1]) - Number(a[1]))
-      .slice(0, 200),
-  );
-  mkdirSync(join(home, ".jynx"), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+  return recordDeletedSession(tool, id, home, now);
 }
 
-function removeClaudeHistoryEntries(historyPath, sessionId) {
-  if (!existsSync(historyPath) || !sessionId) return;
-  try {
-    const raw = readFileSync(historyPath, "utf8");
-    const lines = raw.split(/\r?\n/);
-    const kept = [];
-    let removed = false;
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const parsed = JSON.parse(line);
-        if (parsed && (parsed.sessionId === sessionId || parsed.session_id === sessionId)) {
-          removed = true;
-          continue;
-        }
-      } catch {
-        // Preserve unparseable lines.
-      }
-      kept.push(line);
-    }
-    if (removed) {
-      writeFileSync(historyPath, kept.length > 0 ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
-    }
-  } catch {
-    // Non-fatal.
-  }
-}
-
-function removeMatchingFilesRecursive(dir, predicate, maxDepth = 4, depth = 0) {
-  if (depth > maxDepth || !existsSync(dir)) return 0;
-  let removed = 0;
-  try {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        removed += removeMatchingFilesRecursive(full, predicate, maxDepth, depth + 1);
-      } else if (predicate(entry.name, full)) {
-        rmSync(full, { force: true });
-        removed += 1;
-      }
-    }
-  } catch {
-    // Non-fatal.
-  }
-  return removed;
+/** Mirrors Jynx archive/unarchive natively for harnesses with an on-disk archive representation (Codex, OpenCode). */
+export function setNativeHarnessSessionArchived({ tool, id, archived = true, home = homedir() }) {
+  return setNativeSessionArchivedForHarness({ tool, id, archived, home });
 }
 
 /** Clears a deleted session from Jynx hook state and the owning harness's local session store. */
 export function cleanupNativeHarnessSession({ tool, id, home = homedir() }) {
-  const safeTool = String(tool || "").trim().toLowerCase();
-  const safeId = String(id || "").trim();
-  if (!safeTool || !SAFE_SESSION_ID_RE.test(safeId) || safeId === "." || safeId === "..") return 0;
-
-  let removed = 0;
-  const jynxDir = join(home, ".jynx");
-  for (const stateFile of [`guard-${safeId}.json`, `name-${safeId}.txt`]) {
-    const p = join(jynxDir, stateFile);
-    if (existsSync(p)) {
-      rmSync(p, { force: true });
-      removed += 1;
-    }
-  }
-
-  if (safeTool === "claude") {
-    const claudeProjects = join(home, ".claude", "projects");
-    if (existsSync(claudeProjects)) {
-      for (const entry of readdirSync(claudeProjects, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        const projDir = join(claudeProjects, entry.name);
-        for (const f of readdirSync(projDir, { withFileTypes: true })) {
-          if (f.name === `${safeId}.jsonl` || f.name.startsWith(`${safeId}.`)) {
-            rmSync(join(projDir, f.name), { recursive: true, force: true });
-            removed += 1;
-          }
-        }
-      }
-    }
-    for (const sub of ["session-env", "file-history"]) {
-      const target = join(home, ".claude", sub, safeId);
-      if (existsSync(target)) {
-        rmSync(target, { recursive: true, force: true });
-        removed += 1;
-      }
-    }
-    removeClaudeHistoryEntries(join(home, ".claude", "history.jsonl"), safeId);
-  } else if (safeTool === "codex") {
-    removed += removeMatchingFilesRecursive(join(home, ".codex", "sessions"), (name) => name.includes(safeId));
-    removeClaudeHistoryEntries(join(home, ".codex", "history.jsonl"), safeId);
-  } else if (safeTool === "gemini") {
-    const geminiTmp = join(home, ".gemini", "tmp");
-    if (existsSync(geminiTmp)) {
-      for (const entry of readdirSync(geminiTmp, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        removed += removeMatchingFilesRecursive(join(geminiTmp, entry.name, "chats"), (name) => name.includes(safeId), 2);
-      }
-    }
-  } else if (safeTool === "opencode") {
-    removed += removeMatchingFilesRecursive(join(home, ".local", "share", "opencode", "storage", "session"), (name) => name.includes(safeId));
-  } else if (safeTool === "grok-build") {
-    removed += removeMatchingFilesRecursive(join(home, ".cursor", "chats"), (name) => name.includes(safeId));
-  }
-  return removed;
+  return cleanupNativeSessionForHarness({ tool, id, home });
 }
 
 /** Applies delete/archive/unarchive session commands to ~/.jynx/sessions.json and native harness files. */
@@ -491,75 +378,68 @@ export function applyLocalSessionCommands(
 ) {
   if (!Array.isArray(commands) || commands.length === 0) return [];
   const ackedIds = [];
-  let doc = { version: 1, sessions: {} };
-  try {
-    if (existsSync(sessionsPath)) {
-      const parsed = JSON.parse(readFileSync(sessionsPath, "utf8"));
-      if (parsed && typeof parsed.sessions === "object") doc = parsed;
-    }
-  } catch {
-    // Fresh doc.
-  }
-  let dirty = false;
+  const regDir = dirname(sessionsPath);
 
-  for (const cmd of commands) {
-    const cmdId = String(cmd?.id || "").trim();
-    const action = String(cmd?.action || "").trim().toLowerCase();
-    const sessionName = String(cmd?.session_name || "").trim();
-    const agentName = String(cmd?.agent_name || "").trim();
-    if (!cmdId || !sessionName || !["delete", "archive", "unarchive"].includes(action)) continue;
+  updateSessionsRegistry(
+    home,
+    (doc) => {
+      for (const cmd of commands) {
+        const cmdId = String(cmd?.id || "").trim();
+        const action = String(cmd?.action || "").trim().toLowerCase();
+        const sessionName = String(cmd?.session_name || "").trim();
+        const agentName = String(cmd?.agent_name || "").trim();
+        if (!cmdId || !sessionName || !["delete", "archive", "unarchive"].includes(action)) continue;
 
-    const toolHint = inferHarnessToolFromAgentName(agentName);
-    if (toolHint === "antigravity") {
-      // Antigravity's native sidecar owns ConversationService archive/delete.
-      continue;
-    }
-    const normQuery = normalizeSessionKey(sessionName);
-    const matchedKeys = [];
-    for (const [key, entry] of Object.entries(doc.sessions || {})) {
-      if (!entry || typeof entry !== "object") continue;
-      const entryTool = String(entry.tool || "").toLowerCase();
-      if (entryTool === "antigravity") continue;
-      if (toolHint && entryTool !== toolHint) continue;
-      const candidates = [
-        entry.name,
-        ...(Array.isArray(entry.aliases) ? entry.aliases : []),
-        entry.cwd ? basename(String(entry.cwd)) : "",
-      ]
-        .map(normalizeSessionKey)
-        .filter(Boolean);
-      if (candidates.includes(normQuery)) {
-        matchedKeys.push(key);
-      }
-    }
-
-    for (const key of matchedKeys) {
-      const entry = doc.sessions[key];
-      if (action === "delete") {
-        cleanupNativeHarnessSession({ tool: entry.tool, id: entry.id, home });
-        recordLocalDeletedSession(entry.tool, entry.id, home);
-        delete doc.sessions[key];
-        dirty = true;
-        logger(`Cleared deleted ${entry.tool} session "${entry.name}" (${entry.id}) from harness.`);
-      } else if (action === "archive") {
-        entry.archived = true;
-        dirty = true;
-        logger(`Archived ${entry.tool} session "${entry.name}" (${entry.id}) in harness registry.`);
-      } else if (action === "unarchive") {
-        if ("archived" in entry) {
-          delete entry.archived;
-          dirty = true;
+        const toolHint = inferHarnessToolFromAgentName(agentName);
+        if (toolHint && getHarness(toolHint)?.capabilities?.ownsSessionLifecycle) {
+          // Harnesses that own their own lifecycle (e.g. Antigravity sidecar) handle ConversationService archive/delete.
+          continue;
         }
+        const normQuery = normalizeSessionKey(sessionName);
+        const matchedKeys = [];
+        for (const [key, entry] of Object.entries(doc.sessions || {})) {
+          if (!entry || typeof entry !== "object") continue;
+          const entryTool = canonicalHarnessId(entry.tool) || String(entry.tool || "").toLowerCase();
+          if (getHarness(entryTool)?.capabilities?.ownsSessionLifecycle) continue;
+          if (toolHint && entryTool !== toolHint) continue;
+          const candidates = [
+            entry.name,
+            ...(Array.isArray(entry.aliases) ? entry.aliases : []),
+            entry.cwd ? basename(String(entry.cwd)) : "",
+          ]
+            .map(normalizeSessionKey)
+            .filter(Boolean);
+          if (candidates.includes(normQuery)) {
+            matchedKeys.push(key);
+          }
+        }
+
+        for (const key of matchedKeys) {
+          const entry = doc.sessions[key];
+          if (action === "delete") {
+            cleanupNativeHarnessSession({ tool: entry.tool, id: entry.id, home });
+            recordLocalDeletedSession(entry.tool, entry.id, home);
+            delete doc.sessions[key];
+            logger(`Cleared deleted ${entry.tool} session "${entry.name}" (${entry.id}) from harness.`);
+          } else if (action === "archive") {
+            setNativeHarnessSessionArchived({ tool: entry.tool, id: entry.id, archived: true, home });
+            entry.archived = true;
+            logger(`Archived ${entry.tool} session "${entry.name}" (${entry.id}) in harness registry.`);
+          } else if (action === "unarchive") {
+            setNativeHarnessSessionArchived({ tool: entry.tool, id: entry.id, archived: false, home });
+            if ("archived" in entry) {
+              delete entry.archived;
+            }
+          }
+        }
+
+        ackedIds.push(cmdId);
       }
-    }
+      return doc;
+    },
+    { dir: regDir, skipIfUnchanged: true },
+  );
 
-    ackedIds.push(cmdId);
-  }
-
-  if (dirty) {
-    mkdirSync(dirname(sessionsPath), { recursive: true, mode: 0o700 });
-    writeFileSync(sessionsPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
-  }
   return ackedIds;
 }
 
@@ -608,25 +488,19 @@ export function findRegisteredSession(query, { preferredTool = null, sessions = 
 
 /** Parses active coding agent process names from `tasklist /FO CSV /NH` (Windows) or `ps -eo comm=` (POSIX). */
 export function parseActiveToolsFromProcessOutput(output, plat = platform()) {
-  const names = new Set();
-  for (const rawLine of String(output || "").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    let name = line;
-    if (plat === "win32" && line.startsWith('"')) {
-      const m = line.match(/^"([^"]+)"/);
-      if (m) name = m[1];
-    }
-    const base = name.replace(/^.*[\\/]/, "").toLowerCase();
-    names.add(base);
-    const stripped = base.replace(/\.(exe|cmd|bat|com)$/i, "");
-    names.add(stripped);
-  }
-  // Extension/desktop entries share binaries ("code", "claude") with primary CLIs, so exclude them from process matching.
-  const sharedProcessAliases = new Set(["cline", "roo", "claude-desktop"]);
-  return SUPPORTED_AGENT_TOOLS.filter(
-    (tool) => !sharedProcessAliases.has(tool.id) && tool.candidateBinaries.some((bin) => names.has(bin)),
-  ).map((t) => t.id);
+  const lines = String(output || "")
+    .split(/\r?\n/)
+    .map((raw) => {
+      const line = raw.trim();
+      if (!line) return "";
+      if (plat === "win32" && line.startsWith('"')) {
+        const m = line.match(/^"([^"]+)"/);
+        if (m) return m[1];
+      }
+      return line;
+    })
+    .filter(Boolean);
+  return detectActiveHarnessesFromProcesses(lines);
 }
 
 export function detectActiveTools({ plat = platform(), execFileSyncImpl = execFileSync } = {}) {
@@ -706,31 +580,10 @@ export class SleepGuard {
   }
 }
 
-export function shellQuotePosix(value) {
-  const singleLine = String(value ?? "").replace(/\0/g, "").replace(/\r\n|\r|\n/g, " ");
-  return `'${singleLine.replace(/'/g, "'\\''")}'`;
-}
-
-export function shellQuotePowerShell(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
-}
+export { CONTROL_META_KEYS, isValidEffortToken, shellQuotePosix, shellQuotePowerShell };
 
 export function encodePowerShellCommand(script) {
   return Buffer.from(String(script), "utf16le").toString("base64");
-}
-
-const CONTROL_TOKEN_RE = /^[a-zA-Z0-9._:/@\[\]-]{1,80}$/;
-const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
-const CONTROL_PROJECT_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
-
-/** Strict whitelist of allowed keys inside `control_meta` (mirrors server/src/index.ts). */
-export const CONTROL_META_KEYS = new Set(["model", "effort", "mode_values", "project_id", "plugin", "command"]);
-
-/** Strictly validates `control_meta.effort` (`^[a-zA-Z0-9._-]{1,32}$`, rejecting leading `-` and `..`). */
-export function isValidEffortToken(value) {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return Boolean(trimmed) && !trimmed.startsWith("-") && !trimmed.includes("..") && EFFORT_TOKEN_RE.test(trimmed);
 }
 
 function resolveValidatedEffort(meta) {
@@ -744,22 +597,97 @@ function resolveValidatedEffort(meta) {
   const trimmed = raw.trim();
   return isValidEffortToken(trimmed) ? trimmed.toLowerCase() : null;
 }
-const UNSAFE_REMOTE_MODE_KEYS = new Set([
-  "sandbox_mode",
-  "sandbox",
-  "permission_mode",
-  "approval_policy",
-  "auto_approve",
-  "dangerously_skip_permissions",
-  "bypass_permissions",
-]);
 
-function opaqueProjectHash(dirPath) {
+const SKILL_NAME_RE = /^[a-zA-Z0-9._-]{1,60}$/;
+
+/**
+ * Resolves an opaque `skill:<name>` token to a local non-symlink `SKILL.md` file
+ * across all installed coding harness skill roots on this machine.
+ * Never accepts raw paths from the network.
+ */
+export function resolveCrossHarnessSkillFile(pluginToken, home = homedir()) {
+  if (typeof pluginToken !== "string") return null;
+  const trimmed = pluginToken.trim();
+  const rawName = trimmed.startsWith("skill:") ? trimmed.slice(6) : trimmed;
+  if (!SKILL_NAME_RE.test(rawName)) return null;
+
+  const targetLower = rawName.toLowerCase();
+  const roots = [
+    join(home, ".claude", "skills"),
+    join(home, ".agents", "skills"),
+    join(home, ".gemini", "config", "skills"),
+    join(home, ".gemini", "antigravity", "builtin", "skills"),
+    join(home, ".codex", "skills"),
+    join(home, ".cursor", "skills"),
+    join(home, ".gemini", "skills"),
+  ];
+  // Also include installed Antigravity plugin skill folders (~/.gemini/config/plugins/*/skills).
   try {
-    return createHash("sha256").update(realpathSync(dirPath)).digest("hex").slice(0, 16);
+    const pluginsRoot = join(home, ".gemini", "config", "plugins");
+    const pst = lstatSync(pluginsRoot);
+    if (pst.isDirectory() && !pst.isSymbolicLink()) {
+      for (const d of readdirSync(pluginsRoot, { withFileTypes: true })) {
+        if (d.isDirectory() && !d.isSymbolicLink() && !d.name.startsWith(".")) {
+          roots.push(join(pluginsRoot, d.name, "skills"));
+        }
+      }
+    }
   } catch {
-    return createHash("sha256").update(resolve(dirPath)).digest("hex").slice(0, 16);
+    // Ignore missing plugins root.
   }
+
+  const findInDir = (dirPath, depth) => {
+    if (depth > 3) return null;
+    let entries;
+    try {
+      const st = lstatSync(dirPath);
+      if (!st.isDirectory() || st.isSymbolicLink()) return null;
+      entries = readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    for (const d of entries) {
+      if (!d.isDirectory() || d.isSymbolicLink() || d.name.startsWith(".")) continue;
+      const childPath = join(dirPath, d.name);
+      const skillMd = join(childPath, "SKILL.md");
+      let hasSkillMd = false;
+      try {
+        const sst = lstatSync(skillMd);
+        hasSkillMd = sst.isFile() && !sst.isSymbolicLink();
+      } catch {
+        hasSkillMd = false;
+      }
+      if (hasSkillMd) {
+        if (d.name.toLowerCase() === targetLower) {
+          try {
+            return { name: d.name, path: realpathSync(skillMd) };
+          } catch {
+            return { name: d.name, path: skillMd };
+          }
+        }
+        continue;
+      }
+      if (depth < 3) {
+        const nested = findInDir(childPath, depth + 1);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+
+  for (const root of roots) {
+    const found = findInDir(root, 0);
+    if (found) return found;
+  }
+  return null;
+}
+
+function applyCrossHarnessSkillPrompt(basePrompt, meta, home = homedir()) {
+  if (!meta?.plugin || !String(meta.plugin).startsWith("skill:")) return basePrompt;
+  const resolved = resolveCrossHarnessSkillFile(meta.plugin, home);
+  if (!resolved) return basePrompt;
+  const directive = `First read and follow the skill instructions in ${resolved.path} before answering.`;
+  return basePrompt ? `${directive}\n\n${basePrompt}` : directive;
 }
 
 /**
@@ -767,119 +695,20 @@ function opaqueProjectHash(dirPath) {
  * capabilities (`controllable === true`), and explicitly user-approved projects ONLY.
  */
 export function validateControlMeta(rawMeta, { approvedProjects = [], capabilities = null } = {}) {
-  if (rawMeta === undefined || rawMeta === null || rawMeta === "") {
-    return { ok: true, value: null };
-  }
-  let meta = rawMeta;
-  if (typeof meta === "string") {
-    if (meta.length > 4096) return { ok: false, reason: "control_meta_too_large" };
-    try {
-      meta = JSON.parse(meta);
-    } catch {
-      return { ok: false, reason: "invalid_control_meta_json" };
-    }
-  }
-  if (!meta || typeof meta !== "object" || Array.isArray(meta)) {
-    return { ok: false, reason: "invalid_control_meta" };
-  }
-  for (const key of Object.keys(meta)) {
-    if (key === "project" && meta.project_id) continue;
-    if (!CONTROL_META_KEYS.has(key)) {
-      return { ok: false, reason: "unknown_control_meta_key" };
-    }
-  }
-
-  const out = {};
-  for (const field of ["model", "plugin", "command"]) {
-    if (meta[field] !== undefined && meta[field] !== null && meta[field] !== "") {
-      const val = String(meta[field]).trim();
-      if (val.startsWith("-") || val.includes("..") || !CONTROL_TOKEN_RE.test(val)) {
-        return { ok: false, reason: `invalid_${field}` };
-      }
-      if (field === "model" && Array.isArray(capabilities?.models)) {
-        const allowed = capabilities.models.some((m) => m && m.id === val && m.controllable === true);
-        if (!allowed) return { ok: false, reason: "model_not_controllable" };
-      }
-      if (field === "plugin" && Array.isArray(capabilities?.plugins)) {
-        const allowed = capabilities.plugins.some((p) => p && (p.id === val || p.name === val));
-        if (!allowed) return { ok: false, reason: "plugin_not_registered" };
-      }
-      out[field] = val;
-    }
-  }
-
-  if (meta.effort !== undefined && meta.effort !== null && meta.effort !== "") {
-    const eff = String(meta.effort).trim();
-    if (!isValidEffortToken(eff)) {
-      return { ok: false, reason: "invalid_effort" };
-    }
-    if (out.model && Array.isArray(capabilities?.models)) {
-      const matched = capabilities.models.find((m) => m && m.id === out.model);
-      if (matched) {
-        if (matched.effort_controllable === false) {
-          return { ok: false, reason: "effort_not_controllable" };
-        }
-        if (Array.isArray(matched.efforts) && matched.efforts.length > 0) {
-          const allowedEff = matched.efforts.some((e) => typeof e === "string" && e.toLowerCase() === eff.toLowerCase());
-          if (!allowedEff) return { ok: false, reason: "effort_not_supported" };
-        }
-      }
-    }
-    out.effort = eff;
-  }
-
-  if (meta.project_id !== undefined && meta.project_id !== null && meta.project_id !== "") {
-    const pid = String(meta.project_id).trim();
-    if (!CONTROL_PROJECT_ID_RE.test(pid)) {
-      return { ok: false, reason: "invalid_project_id" };
-    }
-    const match = (Array.isArray(approvedProjects) ? approvedProjects : []).find(
-      (p) => p && typeof p.path === "string" && (p.id === pid || opaqueProjectHash(p.path) === pid),
-    );
-    if (!match || !existsSync(match.path)) {
-      return { ok: false, reason: "unapproved_project" };
-    }
-    try {
-      const real = realpathSync(match.path);
-      out.project = { ...match, path: real };
-      out.project_id = pid;
-    } catch {
-      return { ok: false, reason: "unapproved_project" };
-    }
-  }
-
-  if (meta.mode_values !== undefined && meta.mode_values !== null) {
-    if (typeof meta.mode_values !== "object" || Array.isArray(meta.mode_values)) {
-      return { ok: false, reason: "invalid_mode_values" };
-    }
-    const safeModes = {};
-    for (const [k, v] of Object.entries(meta.mode_values).slice(0, 20)) {
-      if (!/^[a-zA-Z0-9._-]{1,60}$/.test(k)) return { ok: false, reason: "invalid_mode_key" };
-      if (UNSAFE_REMOTE_MODE_KEYS.has(k.toLowerCase())) {
-        return { ok: false, reason: "unsafe_mode_override" };
-      }
-      if (typeof v === "boolean") {
-        safeModes[k] = v;
-      } else if (typeof v === "string") {
-        const sv = v.trim();
-        if (sv.startsWith("-") || !CONTROL_TOKEN_RE.test(sv)) {
-          return { ok: false, reason: "invalid_mode_value" };
-        }
-        safeModes[k] = sv;
-      } else {
-        return { ok: false, reason: "invalid_mode_value" };
-      }
-    }
-    if (Object.keys(safeModes).length > 0) out.mode_values = safeModes;
-  }
-
-  return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+  return validateControlMetaCore(rawMeta, {
+    approvedProjects,
+    capabilities,
+    resolveSkillFile: resolveCrossHarnessSkillFile,
+  });
 }
 
 /** Builds an injection-safe terminal launch command for Windows PowerShell or POSIX shells. */
 export function buildLaunchCommand(request, plat = platform()) {
   const basePrompt = String(request?.initialPrompt || "").trim();
-  const tool = getAgentTool(request?.tool)?.id || "claude";
+  const tool = getAgentTool(request?.tool)?.id;
+  if (!tool) {
+    throw new Error(`Unsupported or missing harness for launch: ${request?.tool || "(none)"}`);
+  }
   const dirPath = String(request?.project?.path || "");
   const validatedMeta = request?.controlMeta
     ? validateControlMeta(request.controlMeta, {
@@ -890,109 +719,15 @@ export function buildLaunchCommand(request, plat = platform()) {
     throw new Error(`Unsafe control_meta: ${validatedMeta.reason}`);
   }
   const meta = validatedMeta.value;
-  const prompt = meta?.command
+  const commandPrompt = meta?.command
     ? basePrompt
       ? `/${meta.command} ${basePrompt}`
       : `/${meta.command}`
     : basePrompt;
-  const hasControls = Boolean(meta?.model || meta?.effort || meta?.mode_values);
+  const prompt = applyCrossHarnessSkillPrompt(commandPrompt, meta);
   const safeEffort = resolveValidatedEffort(meta);
 
-  if (plat === "win32") {
-    const dir = shellQuotePowerShell(dirPath);
-    const p = shellQuotePowerShell(prompt);
-    const modelFlag = meta?.model ? `--model ${shellQuotePowerShell(meta.model)} ` : "";
-    const claudeEffortFlag = safeEffort ? `--effort ${shellQuotePowerShell(safeEffort)} ` : "";
-    const codexEffortFlag = safeEffort ? `-c ${shellQuotePowerShell(`model_reasoning_effort=${safeEffort}`)} ` : "";
-    const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
-    switch (tool) {
-      case "claude":
-        return prompt
-          ? hasControls
-            ? `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${claudeEffortFlag}${planFlag}-- ${p}`
-            : `Set-Location -LiteralPath ${dir}; claude ${p}`
-          : `Set-Location -LiteralPath ${dir}; claude ${modelFlag}${claudeEffortFlag}${planFlag}`.trimEnd();
-      case "codex":
-        return prompt
-          ? hasControls
-            ? `Set-Location -LiteralPath ${dir}; codex ${modelFlag}${codexEffortFlag}-- ${p}`
-            : `Set-Location -LiteralPath ${dir}; codex ${p}`
-          : `Set-Location -LiteralPath ${dir}; codex ${modelFlag}${codexEffortFlag}`.trimEnd();
-      case "antigravity":
-        return prompt
-          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy ${modelFlag}-- ${p} } else { antigravity . }`
-          : `Set-Location -LiteralPath ${dir}; if (Get-Command agy -ErrorAction SilentlyContinue) { agy ${modelFlag}. } else { antigravity . }`;
-      case "grok-build":
-        return prompt
-          ? `Set-Location -LiteralPath ${dir}; if (Get-Command agent -ErrorAction SilentlyContinue) { agent ${modelFlag}-- ${p} } elseif (Get-Command cursor-agent -ErrorAction SilentlyContinue) { cursor-agent -- ${p} } else { cursor . }`
-          : `Set-Location -LiteralPath ${dir}; cursor .`;
-      case "gemini":
-        return prompt ? `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}-i ${p}` : `Set-Location -LiteralPath ${dir}; gemini ${modelFlag}`.trimEnd();
-      case "opencode":
-        return prompt ? `Set-Location -LiteralPath ${dir}; opencode run ${modelFlag}-- ${p}` : `Set-Location -LiteralPath ${dir}; opencode ${modelFlag}`.trimEnd();
-      case "windsurf":
-        return `Set-Location -LiteralPath ${dir}; windsurf .`;
-      case "vscode":
-      case "cline":
-      case "roo":
-        return `Set-Location -LiteralPath ${dir}; code .`;
-      case "claude-desktop":
-        return `Set-Location -LiteralPath ${dir}; if (Test-Path "$env:LOCALAPPDATA\\AnthropicClaude\\claude.exe") { & "$env:LOCALAPPDATA\\AnthropicClaude\\claude.exe" } else { Start-Process 'claude:' }`;
-      default:
-        return `Set-Location -LiteralPath ${dir}; claude`;
-    }
-  }
-
-  const dir = shellQuotePosix(dirPath);
-  const p = shellQuotePosix(prompt);
-  const modelFlag = meta?.model ? `--model ${shellQuotePosix(meta.model)} ` : "";
-  const claudeEffortFlag = safeEffort ? `--effort ${shellQuotePosix(safeEffort)} ` : "";
-  const codexEffortFlag = safeEffort ? `-c ${shellQuotePosix(`model_reasoning_effort=${safeEffort}`)} ` : "";
-  const planFlag = tool === "claude" && meta?.mode_values?.plan_mode === true ? "--permission-mode plan " : "";
-  const agyFallback = plat === "darwin" ? "open -a Antigravity ." : "antigravity .";
-  const grokFallback = plat === "darwin" ? "open -a 'Grok Build' ." : "cursor .";
-  switch (tool) {
-    case "claude":
-      return prompt
-        ? hasControls
-          ? `cd ${dir} && claude ${modelFlag}${claudeEffortFlag}${planFlag}-- ${p}`
-          : `cd ${dir} && claude ${p}`
-        : `cd ${dir} && claude ${modelFlag}${claudeEffortFlag}${planFlag}`.trimEnd();
-    case "codex":
-      return prompt
-        ? hasControls
-          ? `cd ${dir} && codex ${modelFlag}${codexEffortFlag}-- ${p}`
-          : `cd ${dir} && codex ${p}`
-        : `cd ${dir} && codex ${modelFlag}${codexEffortFlag}`.trimEnd();
-    case "antigravity":
-      return prompt
-        ? `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy ${modelFlag}-- ${p} || ${agyFallback})`
-        : `cd ${dir} && (command -v agy >/dev/null 2>&1 && agy ${modelFlag}. || ${agyFallback})`;
-    case "grok-build":
-      return prompt
-        ? `cd ${dir} && (command -v agent >/dev/null 2>&1 && agent ${modelFlag}-- ${p} || (command -v cursor-agent >/dev/null 2>&1 && cursor-agent -- ${p} || cursor .))`
-        : `cd ${dir} && (command -v cursor >/dev/null 2>&1 && cursor . || ${grokFallback})`;
-    case "gemini":
-      return prompt ? `cd ${dir} && gemini ${modelFlag}-i ${p}` : `cd ${dir} && gemini ${modelFlag}`.trimEnd();
-    case "opencode":
-      return prompt ? `cd ${dir} && opencode run ${modelFlag}-- ${p}` : `cd ${dir} && opencode ${modelFlag}`.trimEnd();
-    case "windsurf":
-      return plat === "darwin"
-        ? `cd ${dir} && (command -v windsurf >/dev/null 2>&1 && windsurf . || open -a Windsurf .)`
-        : `cd ${dir} && windsurf .`;
-    case "vscode":
-    case "cline":
-    case "roo":
-      return plat === "darwin"
-        ? `cd ${dir} && (command -v code >/dev/null 2>&1 && code . || open -a 'Visual Studio Code' .)`
-        : `cd ${dir} && code .`;
-    case "claude-desktop":
-      return plat === "darwin"
-        ? `cd ${dir} && open -a Claude`
-        : `cd ${dir} && (command -v claude-desktop >/dev/null 2>&1 && claude-desktop || claude)`;
-    default:
-      return `cd ${dir} && claude`;
-  }
+  return buildInteractiveLaunchCommandForHarness({ tool, dirPath, prompt, meta, safeEffort, plat });
 }
 
 export function defaultSearchDirs({ plat = platform(), home = homedir(), env = process.env } = {}) {
@@ -1037,73 +772,57 @@ export function findBinaryInDirs(binName, { dirs, plat = platform(), existsSyncI
   return null;
 }
 
-function bridgeVsCodeUserDir(home = homedir(), plat = platform(), env = process.env) {
-  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
-  if (plat === "win32") return join(env?.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
-  return join(home, ".config", "Code", "User");
-}
-
 export function detectInstalledTools({ plat = platform(), home = homedir(), env = process.env, existsSyncImpl = existsSync } = {}) {
   const dirs = defaultSearchDirs({ plat, home, env });
   const localAppData = env?.LOCALAPPDATA || join(home, "AppData", "Local");
-  const appData = env?.APPDATA || join(home, "AppData", "Roaming");
-  const codeUserDir = bridgeVsCodeUserDir(home, plat, env);
+  const codeUserDir = vsCodeUserDir(home, plat, env);
+  const claudeDeskDir = claudeDesktopDir(home, plat, env);
 
-  return SUPPORTED_AGENT_TOOLS.filter((tool) => {
-    // VS Code extensions and Claude Desktop are detected by their own extension/app footprint,
-    // not by sharing `code` or `claude` CLI binaries.
-    if (tool.id === "cline") {
-      return existsSyncImpl(join(codeUserDir, "globalStorage", "saoudrizwan.claude-dev"));
+  return HARNESSES.filter((h) => {
+    const det = h.detection || {};
+    if (det.vscodeExtensionPrefix) {
+      return existsSyncImpl(join(codeUserDir, "globalStorage", det.vscodeExtensionPrefix));
     }
-    if (tool.id === "roo") {
-      return existsSyncImpl(join(codeUserDir, "globalStorage", "rooveterinaryinc.roo-cline"));
-    }
-    if (tool.id === "claude-desktop") {
+    if (h.id === "claude-desktop") {
       if (plat === "darwin") {
         return (
-          existsSyncImpl("/Applications/Claude.app") ||
-          existsSyncImpl(join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"))
+          (det.macAppBundles || []).some((app) => existsSyncImpl(`/Applications/${app}`)) ||
+          existsSyncImpl(join(claudeDeskDir, "claude_desktop_config.json"))
         );
       }
       if (plat === "win32") {
         return (
           existsSyncImpl(join(localAppData, "AnthropicClaude", "claude.exe")) ||
-          existsSyncImpl(join(appData, "Claude", "claude_desktop_config.json"))
+          existsSyncImpl(join(claudeDeskDir, "claude_desktop_config.json"))
         );
       }
       return (
         Boolean(findBinaryInDirs("claude-desktop", { dirs, plat, existsSyncImpl })) ||
-        existsSyncImpl(join(home, ".config", "Claude", "claude_desktop_config.json"))
+        existsSyncImpl(join(claudeDeskDir, "claude_desktop_config.json"))
       );
     }
 
-    for (const bin of tool.candidateBinaries) {
+    for (const bin of det.binaries || []) {
       if (findBinaryInDirs(bin, { dirs, plat, existsSyncImpl })) return true;
     }
     if (plat === "darwin") {
-      if (tool.id === "antigravity" && existsSyncImpl("/Applications/Antigravity.app")) return true;
-      if (
-        tool.id === "grok-build" &&
-        (existsSyncImpl("/Applications/Cursor.app") || existsSyncImpl("/Applications/Grok Build.app"))
-      ) {
-        return true;
+      for (const app of det.macAppBundles || []) {
+        if (existsSyncImpl(`/Applications/${app}`)) return true;
       }
-      if (tool.id === "windsurf" && existsSyncImpl("/Applications/Windsurf.app")) return true;
-      if (tool.id === "vscode" && existsSyncImpl("/Applications/Visual Studio Code.app")) return true;
     } else if (plat === "win32") {
       if (
-        tool.id === "windsurf" &&
+        h.id === "windsurf" &&
         (existsSyncImpl(join(localAppData, "Programs", "windsurf", "Windsurf.exe")) ||
           existsSyncImpl(join(localAppData, "Programs", "Windsurf", "Windsurf.exe")))
       ) {
         return true;
       }
-      if (tool.id === "vscode" && existsSyncImpl(join(localAppData, "Programs", "Microsoft VS Code", "Code.exe"))) {
+      if (h.id === "vscode" && existsSyncImpl(join(localAppData, "Programs", "Microsoft VS Code", "Code.exe"))) {
         return true;
       }
     }
     return false;
-  }).map((t) => t.id);
+  }).map((h) => h.id);
 }
 
 /** Opens an approved coding agent session in Windows Terminal / PowerShell, tmux / Linux terminal, or macOS Terminal. */
@@ -1364,20 +1083,11 @@ export function formatStatusReply({ query, activeTools = [], pendingQuestions = 
 }
 
 export const FLOW_ACTION_PREFIX = "[FLOW_ACTION";
-export const E2EE_ENVELOPE_PREFIX = "JYNX_E2EE_V1:";
-export const E2EE_KEY_MISMATCH_MARKER = "[Encrypted message: key mismatch]";
+export { E2EE_ENVELOPE_PREFIX, E2EE_KEY_MISMATCH_MARKER, isEncryptedEnvelope };
 export const FLOW_ACTION_MAX_TTL_SECONDS = 86_400;
 
 export function defaultFlowAllowlistPath(home = homedir()) {
   return join(home, ".jynx", "flow-allowlist.json");
-}
-
-function isSymbolicLinkPath(path) {
-  try {
-    return lstatSync(path).isSymbolicLink();
-  } catch {
-    return false;
-  }
 }
 
 export function loadFlowAllowlist({ home = homedir(), allowlistPath } = {}) {
@@ -1472,11 +1182,6 @@ export function removeFlowRecipient(handle, opts = {}) {
 
 export function isFlowAction(rawText) {
   return String(rawText || "").trim().toUpperCase().startsWith(FLOW_ACTION_PREFIX);
-}
-
-export function isEncryptedEnvelope(rawText) {
-  const s = String(rawText || "");
-  return s.includes(E2EE_ENVELOPE_PREFIX) || s.includes(E2EE_KEY_MISMATCH_MARKER);
 }
 
 export function parseFlowAction(rawText, { defaultCreatedAtMs = null } = {}) {
@@ -1653,7 +1358,13 @@ export function resolveFlowAgentAction(action, approvedProjects = []) {
   if (!matchedProject) {
     return { status: "rejected", summary: "No project folders are approved in Jynx yet." };
   }
-  const tool = toolHint || getAgentTool(matchedProject.defaultTool)?.id || "claude";
+  const tool =
+    toolHint ||
+    getAgentTool(matchedProject.defaultTool)?.id ||
+    resolveDefaultHarness({ installedTools: detectInstalledTools() });
+  if (!tool) {
+    return { status: "rejected", summary: "No coding agent is installed or configured for that project." };
+  }
   return {
     status: "interactive",
     request: { tool, project: matchedProject, initialPrompt: prompt },
@@ -1837,20 +1548,17 @@ export function deriveCanonicalHeadlessTitle(rawText) {
   cleaned = cleaned
     .replace(/^(?:hey|hi|hello)\s+(?:jynx|mac|claude|codex|gemini|opencode)[,!\s]+/i, "")
     .replace(/^(?:please\s+)?(?:can|could|would)\s+you\s+(?:please\s+)?/i, "")
+    .replace(/^(?:start|open|create)\s+a\s+(?:new|fresh)\s+(?:session|chat|thread|conversation)(?:\s+(?:and|to|for|about))?\s+/i, "")
     .replace(/^(?:help\s+me\s+|i\s+want\s+you\s+to\s+)/i, "")
+    .replace(/[`#*_"]/g, "")
+    .replace(/[,.;:!?]+$/g, "")
     .trim();
-  let words = cleaned.replace(/[`#*_"]/g, "").split(/\s+/).filter(Boolean).slice(0, 4);
-  const stopWords = new Set(["and", "or", "for", "to", "in", "on", "of", "the", "a", "an", "with"]);
-  while (words.length > 2 && stopWords.has(words[words.length - 1].toLowerCase())) {
-    words.pop();
-  }
-  const title = words.join(" ").trim();
-  if (!title) return "Voice Request";
-  const titled = title[0].toUpperCase() + title.slice(1);
-  if (titled.length <= 40) return titled;
-  const cut = titled.slice(0, 40);
+  if (!cleaned) return "Voice Request";
+  const titled = cleaned[0].toUpperCase() + cleaned.slice(1);
+  if (titled.length <= 120) return titled;
+  const cut = titled.slice(0, 120);
   const space = cut.lastIndexOf(" ");
-  return (space >= 12 ? cut.slice(0, space) : cut).trim();
+  return (space >= 20 ? cut.slice(0, space) : cut).trim();
 }
 
 const HEADLESS_FOLLOW_UP_WINDOW_MS = 15 * 60 * 1000;
@@ -1879,36 +1587,30 @@ function writeHeadlessContinuity(entry, home = homedir()) {
   }
 }
 
-function recordBridgeLocalSession({ tool, id, name, cwd = "", agentNamed = false, home = homedir() }) {
+function recordBridgeLocalSession({ tool, id, name, cwd = "", agentNamed = false, home = homedir(), sessionsPath = null }) {
   if (!tool || !id || !name) return;
   try {
-    const sessionsFile = join(home, ".jynx", "sessions.json");
-    const dir = dirname(sessionsFile);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    let doc = { version: 1, sessions: {} };
-    if (existsSync(sessionsFile) && !lstatSync(sessionsFile).isSymbolicLink()) {
-      try {
-        const parsed = JSON.parse(readFileSync(sessionsFile, "utf8"));
-        if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
-          doc = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
-        }
-      } catch {
-        // Fresh file.
-      }
-    }
-    const key = `${tool}:${id}`;
-    const prev = doc.sessions[key];
+    const dir = sessionsPath ? dirname(sessionsPath) : join(home, ".jynx");
+    const canonicalTool = canonicalHarnessId(tool) || String(tool).trim().toLowerCase();
+    const key = `${canonicalTool}:${id}`;
     const now = Date.now();
-    doc.sessions[key] = {
-      tool,
-      id: String(id),
-      name: String(name).trim().slice(0, 40),
-      ...(agentNamed || prev?.agentNamed ? { agentNamed: true } : {}),
-      cwd: String(cwd || prev?.cwd || ""),
-      ...(Array.isArray(prev?.aliases) && prev.aliases.length > 0 ? { aliases: prev.aliases } : {}),
-      updatedAt: now,
-    };
-    writeFileSync(sessionsFile, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 });
+    updateSessionsRegistry(
+      home,
+      (doc) => {
+        const prev = doc.sessions[key];
+        doc.sessions[key] = {
+          tool: canonicalTool,
+          id: String(id),
+          name: String(name).trim().slice(0, 120),
+          ...(agentNamed || prev?.agentNamed ? { agentNamed: true } : {}),
+          cwd: String(cwd || prev?.cwd || ""),
+          ...(Array.isArray(prev?.aliases) && prev.aliases.length > 0 ? { aliases: prev.aliases } : {}),
+          updatedAt: now,
+        };
+        return doc;
+      },
+      { dir },
+    );
   } catch {
     // Non-fatal.
   }
@@ -1916,62 +1618,13 @@ function recordBridgeLocalSession({ tool, id, name, cwd = "", agentNamed = false
 
 export async function materializeBridgeNoteAttachments(cfg, note, { home = homedir(), fetchImpl = globalThis.fetch } = {}) {
   if (!note || typeof note !== "object") return { lines: [], dirs: [] };
-  let list = Array.isArray(note.attachments) && note.attachments.length > 0
-    ? note.attachments
-    : note.attachment
-      ? [note.attachment]
-      : [];
-  const noteId = String(note.id || `note-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
-  if ((note.attachments_deferred || list.some((a) => !a?.data)) && note.id && cfg?.url && cfg?.key) {
-    try {
-      const origin = apiBaseFromMcpUrl(cfg.url);
-      if (origin) {
-        const res = await fetchImpl(`${origin}/v1/agent/notes/${encodeURIComponent(String(note.id))}/attachments`, {
-          headers: { Authorization: `Bearer ${cfg.key}` },
-        });
-        if (res.ok) {
-          const body = await res.json();
-          if (Array.isArray(body?.attachments) && body.attachments.length > 0) {
-            list = body.attachments;
-          }
-        }
-      }
-    } catch {
-      // Non-fatal.
-    }
-  }
-  const valid = list.filter((att) => att && typeof att.data === "string" && att.data.length > 0);
-  if (valid.length === 0) return { lines: [], dirs: [] };
-  const rootDir = join(home, ".jynx", "attachments");
-  const noteDir = join(rootDir, noteId);
-  const lines = [];
-  try {
-    mkdirSync(rootDir, { recursive: true, mode: 0o700 });
-    mkdirSync(noteDir, { recursive: true, mode: 0o700 });
-    for (let i = 0; i < valid.length; i++) {
-      const att = valid[i];
-      const rawMime = String(att.mime_type || "").split(";")[0].trim().toLowerCase();
-      const ext = rawMime === "image/png" ? "png" : rawMime === "image/jpeg" ? "jpg" : rawMime === "application/pdf" ? "pdf" : rawMime.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "bin";
-      const cleanName = basename(String(att.filename || "").replace(/\\/g, "/"))
-        .replace(/[\u0000-\u001f\u007f]/g, "")
-        .replace(/[^a-zA-Z0-9._-]/g, "_")
-        .replace(/^\.+/, "")
-        .slice(0, 120);
-      let fname = cleanName && cleanName.includes(".") ? cleanName : (cleanName ? `${cleanName}.${ext}` : `attachment-${i + 1}.${ext}`);
-      let dest = join(noteDir, fname);
-      if (existsSync(dest)) {
-        fname = `${i + 1}-${fname}`;
-        dest = join(noteDir, fname);
-      }
-      const buf = Buffer.from(att.data, "base64");
-      writeFileSync(dest, buf, { mode: 0o600 });
-      const cap = att.caption ? `, caption: "${String(att.caption)}"` : "";
-      lines.push(`- ${dest} (${rawMime || "application/octet-stream"}, ${buf.length} bytes${cap})`);
-    }
-  } catch {
-    return { lines: [], dirs: [] };
-  }
-  return { lines, dirs: lines.length > 0 ? [noteDir] : [] };
+  const res = await materializeAttachments([note], cfg, {
+    dir: join(home, ".jynx"),
+    idPrefix: "note",
+    fetchImpl,
+    pruneOld: false,
+  });
+  return { lines: res.lines, dirs: res.dirs };
 }
 
 export function buildHeadlessArguments({
@@ -2004,90 +1657,17 @@ export function buildHeadlessArguments({
   const meta = validatedMeta.value;
   // Security parity with MacBridge: never prepend slash commands in headless runs
   // because custom/plugin command frontmatter (`allowed-tools`) could widen the read-only sandbox.
-  const effectivePrompt = prompt;
-  const safeModel = meta?.model || null;
   const safeEffort = resolveValidatedEffort(meta);
-
-  switch (tool) {
-    case "claude": {
-      const args = resumeSessionId
-        ? ["--resume", resumeSessionId]
-        : newSessionId
-          ? ["--session-id", newSessionId]
-          : ["--no-session-persistence"];
-      if (safeModel) args.push("--model", safeModel);
-      if (safeEffort) args.push("--effort", safeEffort);
-      for (const dir of Array.isArray(addDirs) ? addDirs : []) {
-        if (typeof dir === "string" && dir.trim()) {
-          args.push("--add-dir", dir.trim());
-        }
-      }
-      // Never relax --permission-mode dontAsk remotely; only allow stricter "plan" if requested.
-      const permMode = meta?.mode_values?.plan_mode === true ? "plan" : "dontAsk";
-      args.push(
-        "-p",
-        "--permission-mode",
-        permMode,
-        "--allowedTools",
-        "WebSearch",
-        "WebFetch",
-        "Read",
-        "Glob",
-        "Grep",
-        "--disallowedTools",
-        "mcp__jynx__tell",
-        "mcp__jynx__ask",
-        "mcp__jynx__presence",
-        "mcp__jynx__status",
-        "mcp__jynx__listen",
-        "mcp__jynx__get_answer",
-        "mcp__jynx__cancel",
-        "--append-system-prompt",
-        effectiveSystemPrompt,
-        "--",
-        effectivePrompt,
-      );
-      return args;
-    }
-    case "codex":
-      return resumeSessionId
-        ? [
-            "exec",
-            "resume",
-            "--sandbox",
-            "read-only",
-            resumeSessionId,
-            ...(safeModel ? ["--model", safeModel] : []),
-            ...(safeEffort ? ["-c", `model_reasoning_effort=${safeEffort}`] : []),
-            "--",
-            `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
-          ]
-        : [
-            "exec",
-            "--sandbox",
-            "read-only",
-            ...(safeModel ? ["--model", safeModel] : []),
-            ...(safeEffort ? ["-c", `model_reasoning_effort=${safeEffort}`] : []),
-            "--",
-            `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`,
-          ];
-    case "gemini":
-      return resumeSessionId
-        ? ["--resume", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "-p", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
-        : [...(safeModel ? ["--model", safeModel] : []), "-p", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
-    case "opencode":
-      return resumeSessionId
-        ? ["run", "--session", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
-        : ["run", ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
-    case "grok-build":
-      return resumeSessionId
-        ? ["--resume", resumeSessionId, ...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`]
-        : [...(safeModel ? ["--model", safeModel] : []), "--", `${effectiveSystemPrompt}\n\nUser request: ${effectivePrompt}`];
-    case "antigravity":
-      return ["chat", "--mode", "agent", "--quiet", ...(safeModel ? ["--model", safeModel] : []), "--", effectivePrompt];
-    default:
-      return ["--", effectivePrompt];
-  }
+  return buildHeadlessArgsForHarness({
+    tool,
+    prompt,
+    resumeSessionId,
+    newSessionId,
+    addDirs,
+    effectiveSystemPrompt,
+    meta,
+    safeEffort,
+  });
 }
 
 /** Cleans CLI output into crisp spoken prose safe for AirPods TTS (no markdown, code fences, or em-dashes). */
@@ -2121,19 +1701,19 @@ export function findHeadlessBinary({
   existsSyncImpl = existsSync,
 } = {}) {
   const searchDirs = dirs ?? defaultSearchDirs({ plat, home, env });
-  const order = [
-    ["claude", "claude"],
-    ["codex", "codex"],
-    ["gemini", "gemini"],
-    ["opencode", "opencode"],
-    ["grok-build", "agent"],
-  ];
-  if (preferredTool) {
-    order.sort((a, b) => (a[0] === preferredTool ? 0 : 1) - (b[0] === preferredTool ? 0 : 1));
+  const preferredCanonical = canonicalHarnessId(preferredTool);
+  const headlessHarnesses = HARNESSES.filter(
+    (h) => h.capabilities?.supportsHeadless && Array.isArray(h.detection?.headlessBinaries) && h.detection.headlessBinaries.length > 0,
+  );
+  const order = headlessHarnesses.map((h) => [h.id, h.detection.headlessBinaries]);
+  if (preferredCanonical) {
+    order.sort((a, b) => (a[0] === preferredCanonical ? 0 : 1) - (b[0] === preferredCanonical ? 0 : 1));
   }
-  for (const [tool, bin] of order) {
-    const found = findBinaryInDirs(bin, { dirs: searchDirs, plat, existsSyncImpl });
-    if (found) return { tool, path: found };
+  for (const [tool, bins] of order) {
+    for (const bin of bins) {
+      const found = findBinaryInDirs(bin, { dirs: searchDirs, plat, existsSyncImpl });
+      if (found) return { tool, path: found };
+    }
   }
   return null;
 }
@@ -2258,8 +1838,8 @@ export async function runHeadlessVoiceTask({
     return candidate;
   };
   if (!forceNew && sessionId) {
-    const regSessions = loadLocalSessionsRegistry(sessionsPath);
-    const byId = Object.values(regSessions).find((s) => s && String(s.id || "") === String(sessionId));
+    const regSessions = loadRegisteredSessions(sessionsPath);
+    const byId = regSessions.find((s) => s && String(s.id || "") === String(sessionId));
     resumeSession = acceptCandidate(byId);
   }
   if (!forceNew && !resumeSession && sessionName) {
@@ -2273,15 +1853,15 @@ export async function runHeadlessVoiceTask({
       resumeSession = acceptCandidate(cont);
     }
   }
-  const targetTool = (resumeSession && getAgentTool(resumeSession.tool)?.id) || preferredTool;
+  const targetTool = (resumeSession && getAgentTool(resumeSession.tool)?.id) || canonicalHarnessId(preferredTool) || null;
   const found = findHeadlessBinary({ preferredTool: targetTool, plat, home, existsSyncImpl });
   if (!found) {
     return { status: "noAgentInstalled" };
   }
 
-  const resumeId = resumeSession && resumeSession.tool === found.tool ? resumeSession.id : null;
+  const resumeId = resumeSession && canonicalHarnessId(resumeSession.tool) === found.tool ? resumeSession.id : null;
   const effectiveNewSessionId =
-    !resumeId && persistSession && found.tool === "claude"
+    !resumeId && persistSession
       ? (newSessionId || randomUUID().toLowerCase())
       : null;
   const canonicalTitle =
@@ -2298,6 +1878,7 @@ export async function runHeadlessVoiceTask({
       cwd: effectiveDir || "",
       agentNamed: true,
       home,
+      sessionsPath,
     });
     writeHeadlessContinuity(
       { tool: found.tool, id: activeSessionId, name: canonicalTitle, cwd: effectiveDir || "" },
@@ -2308,7 +1889,7 @@ export async function runHeadlessVoiceTask({
     tool: found.tool,
     prompt,
     resumeSessionId: resumeId,
-    newSessionId: effectiveNewSessionId,
+    newSessionId: found.tool === "claude" ? effectiveNewSessionId : null,
     addDirs,
     personaHint,
     companionName,
@@ -2453,44 +2034,13 @@ export function formatPersonaHint(persona) {
 }
 
 export function apiBaseFromMcpUrl(mcpUrl) {
-  try {
-    const u = new URL(mcpUrl);
-    return u.origin;
-  } catch {
-    return null;
-  }
+  return apiOriginFromMcpUrl(mcpUrl);
 }
 
 export async function callMcpTool({ url, key, tool, args = {}, fetchImpl = globalThis.fetch, timeoutMs = 25000 }) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(url, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Content-Type": "application/json",
-        Accept: "application/json, text/event-stream",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: Date.now(),
-        method: "tools/call",
-        params: { name: tool, arguments: args },
-      }),
-      signal: controller.signal,
-    });
-    if (res.status === 401 || res.status === 403) return { status: "unauthorized" };
-    if (!res.ok) return { status: "failed" };
-    const json = await res.json();
-    const structured = json?.result?.structuredContent;
-    if (!structured || typeof structured !== "object") return { status: "failed" };
-    return { status: "ok", data: structured };
-  } catch {
-    return { status: "failed" };
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await callMcpToolCore({ url, key, tool, args, fetchImpl, timeoutMs });
+  if (res.status === "ok") return { status: "ok", data: res.data };
+  return { status: res.status };
 }
 
 export async function fetchPendingQuestions({ url, key, fetchImpl = globalThis.fetch }) {
@@ -2522,11 +2072,12 @@ export function stageBridgeRuntime({ home = homedir(), sourceDir = __dirname, dr
   const files = ["jynx-setup.mjs", "bridge.mjs", "qr.mjs", "session-history-sync.mjs", "usage-analytics.mjs", "package.json"];
   const destEntry = join(runtimeDir, "jynx-setup.mjs");
   if (!dryRun) {
-    mkdirSync(runtimeDir, { recursive: true });
+    mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
     for (const file of files) {
       const src = join(sourceDir, file);
       if (existsSync(src)) copyFileSync(src, join(runtimeDir, file));
     }
+    stageCoreModules(runtimeDir, sourceDir);
   }
   return { runtimeDir, entryPath: destEntry };
 }
@@ -2867,7 +2418,7 @@ export function discoverHarnessAutomations({ home = homedir() } = {}) {
             is_enabled: obj.enabled !== false,
             can_run: prompt.length > 0,
           },
-          spec: { kind: "antigravity", prompt, workingDirectory: workspace },
+          spec: { kind: "antigravity", tool: "antigravity", prompt, workingDirectory: workspace },
         });
       } catch {
         // Ignore unreadable sidecar
@@ -2876,11 +2427,11 @@ export function discoverHarnessAutomations({ home = homedir() } = {}) {
   }
 
   const folders = [
-    { dir: join(home, ".claude", "scheduled-tasks"), harness: "claude_code", harnessName: "Claude Code", prefix: "claude", tool: "claude" },
+    { dir: join(home, ".claude", "scheduled-tasks"), harness: "claude", harnessName: "Claude Code", prefix: "claude", tool: "claude" },
     { dir: join(home, ".codex", "automations"), harness: "codex", harnessName: "Codex", prefix: "codex", tool: "codex" },
     { dir: join(home, ".gemini", "automations"), harness: "gemini", harnessName: "Gemini CLI", prefix: "gemini", tool: "gemini" },
     { dir: join(home, ".config", "opencode", "automations"), harness: "opencode", harnessName: "OpenCode", prefix: "opencode", tool: "opencode" },
-    { dir: join(home, ".cursor", "automations"), harness: "cursor", harnessName: "Cursor", prefix: "cursor", tool: null },
+    { dir: join(home, ".cursor", "automations"), harness: "grok-build", harnessName: "Grok Build", prefix: "grok-build", tool: "grok-build" },
   ];
   for (const cfg of folders) {
     if (!existsSync(cfg.dir)) continue;
@@ -2922,9 +2473,7 @@ export function discoverHarnessAutomations({ home = homedir() } = {}) {
   }
 
   return results.sort((a, b) => {
-    if (a.metadata.harness !== b.metadata.harness) {
-      if (a.metadata.harness === "antigravity") return -1;
-      if (b.metadata.harness === "antigravity") return 1;
+    if (a.metadata.harness_name !== b.metadata.harness_name) {
       return a.metadata.harness_name.localeCompare(b.metadata.harness_name);
     }
     return a.metadata.title.localeCompare(b.metadata.title);
@@ -3172,13 +2721,13 @@ export function createSessionTaskQueue({
         },
       });
     } catch (err) {
-      result = { status: "failed", tool: entry.toolHint || "claude", detail: err?.message || String(err) };
+      result = { status: "failed", tool: entry.toolHint || null, detail: err?.message || String(err) };
     } finally {
       if (active.get(sessionKey) === record) active.delete(sessionKey);
     }
 
     if (controller.signal.aborted) {
-      result = { status: "cancelled", tool: result?.tool || entry.toolHint || "claude" };
+      result = { status: "cancelled", tool: result?.tool || entry.toolHint || null };
     }
     for (const resolveFn of entry.resolvers) {
       resolveFn(result);
@@ -3294,46 +2843,24 @@ export function createSessionTaskQueue({
   };
 }
 
-const HEADLESS_RATE_LIMIT_RE =
-  /\b(429|rate limit(?:ed)?|rate_limit_error|too many requests|5[- ]hour (?:limit|cap)|weekly (?:limit|cap)|usage limit|usage_limit_reached|quota exceeded|resource_exhausted|insufficient_quota|credit balance|spending limit|hit your limit|limit reached)\b/i;
-const HEADLESS_OVERLOADED_RE =
-  /\b(529|503|overloaded_error|overloaded|service unavailable|temporarily unavailable|capacity)\b/i;
-const HEADLESS_AUTH_RE =
-  /\b(401|403|authentication_error|invalid_api_key|invalid api key|unauthorized|not logged in|oauth token expired)\b/i;
-
 /**
  * Classifies headless CLI failures into structured failover buckets:
  * `rate_limit` (429 / quota / caps), `overloaded` (529 / 503), `auth_error` (401 / 403), or `other`.
  * Never marks `auth_error` or normal coding failures as failover-eligible.
  */
 export function classifyHeadlessFailure(detail = "", stdout = "", exitCode = null) {
-  const combined = `${String(detail || "")}\n${String(stdout || "")}`.trim();
-  if (!combined) return { category: "other", failoverEligible: false, exitCode };
-  if (HEADLESS_AUTH_RE.test(combined)) {
-    return { category: "auth_error", failoverEligible: false, exitCode };
-  }
-  if (HEADLESS_OVERLOADED_RE.test(combined)) {
-    return { category: "overloaded", failoverEligible: true, exitCode };
-  }
-  if (HEADLESS_RATE_LIMIT_RE.test(combined)) {
-    return { category: "rate_limit", failoverEligible: true, exitCode };
-  }
-  return { category: "other", failoverEligible: false, exitCode };
+  const res = classifyFailure(detail, stdout, exitCode);
+  return { category: res.category, failoverEligible: res.failoverEligible, exitCode: res.exitCode };
 }
 
-export const BACKUP_MODEL_CHAINS = {
-  claude: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"],
-  codex: ["gpt-5", "gpt-5-mini"],
-  gemini: ["gemini-2.5-pro", "gemini-2.5-flash"],
-  opencode: ["claude-sonnet-4-6", "gpt-5-mini"],
-  "grok-build": ["grok-4", "grok-3-mini"],
-};
+export const BACKUP_MODEL_CHAINS = getAllBackupModelChains();
 
-export const CROSS_HARNESS_FAILOVER_ORDER = ["claude", "codex", "gemini", "opencode", "grok-build"];
+export const CROSS_HARNESS_FAILOVER_ORDER = getCrossHarnessFailoverOrder();
 
 /** Picks the next untried Tier 1 backup `--model` within the same harness (preserving `--resume`). */
 export function nextBackupModelForTool(tool, currentModel = null, triedModels = new Set()) {
-  const chain = BACKUP_MODEL_CHAINS[String(tool || "").toLowerCase()];
+  const canonical = canonicalHarnessId(tool) || String(tool || "").toLowerCase();
+  const chain = BACKUP_MODEL_CHAINS[canonical];
   if (!Array.isArray(chain) || chain.length === 0) return null;
   const tried = new Set([...triedModels].map((m) => String(m || "").toLowerCase()));
   const cur = String(currentModel || "").trim().toLowerCase();
@@ -3356,25 +2883,9 @@ export function nextBackupModelForTool(tool, currentModel = null, triedModels = 
   return null;
 }
 
-const BRIDGE_SECRET_PATTERNS = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "[REDACTED:PRIVATE_KEY]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
-  [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
-  [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b/g, "[REDACTED:JYNX_TOKEN]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
-  [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^:\s/@]+):([^@\s/]+)@/gi, "$1:[REDACTED:PASSWORD]@"],
-];
-
 /** Redacts credentials and tokens before handing context across harnesses. */
 export function redactBridgeSecrets(raw) {
-  let out = String(raw ?? "");
-  for (const [re, rep] of BRIDGE_SECRET_PATTERNS) {
-    out = out.replace(re, rep);
-  }
-  return out;
+  return redactSecrets(raw);
 }
 
 /** Builds a secret-redacted Tier 2 / phone-handoff prompt with recent turns and optional `git diff --stat`. */
@@ -3461,7 +2972,7 @@ export async function runHeadlessWithFailover({
 } = {}) {
   const primary = await runHeadlessTaskImpl(taskOpts);
   if (taskOpts?.signal?.aborted || primary?.status === "cancelled") {
-    return { status: "cancelled", tool: primary?.tool || taskOpts?.preferredTool || "claude" };
+    return { status: "cancelled", tool: primary?.tool || taskOpts?.preferredTool || null };
   }
   if (!enableFailover || !primary || primary.status !== "failed") {
     return primary;
@@ -3471,7 +2982,7 @@ export async function runHeadlessWithFailover({
     return primary;
   }
 
-  const primaryTool = primary.tool || taskOpts.preferredTool || "claude";
+  const primaryTool = primary.tool || taskOpts.preferredTool || null;
   const reasonPhrase = cls.category === "overloaded" ? "provider overload" : "rate limit";
 
   // Tier 1: Same-harness backup --model preserving --resume continuity
@@ -3776,7 +3287,7 @@ export function createBridgeController({
           projects,
         }).catch((err) => {
           logger(`Handoff headless task error: ${err?.message || err}`);
-          return { status: "failed", tool: toolHint || "claude", detail: String(err?.message || err) };
+          return { status: "failed", tool: toolHint || null, detail: String(err?.message || err) };
         });
         if (awaitHeadlessTasks) {
           handled.push({ kind: "handoff", handoffId: noteHandoffId, outcome: await taskPromise });
@@ -3863,7 +3374,7 @@ export function createBridgeController({
               projects,
             }).catch((err) => {
               logger(`Flow headless task error: ${err?.message || err}`);
-              return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+              return { status: "failed", tool: res.toolHint || null, detail: String(err?.message || err) };
             });
             if (awaitHeadlessTasks) {
               handled.push({ kind: "flow_action", actionKind: "agent", headless: true, outcome: await taskPromise });
@@ -3980,7 +3491,7 @@ export function createBridgeController({
             controlMeta,
           }).catch((err) => {
             logger(`Headless voice task error: ${err?.message || err}`);
-            return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+            return { status: "failed", tool: parsed.toolHint || null, detail: String(err?.message || err) };
           });
           if (awaitHeadlessTasks) {
             handled.push({ kind: "voice_task", outcome: await taskPromise });
@@ -4014,7 +3525,7 @@ export function createBridgeController({
               if (effectiveReq.project?.name) sessions[`project:${String(effectiveReq.project.name).toLowerCase()}`] = ts;
               if (effectiveReq.project?.path) sessions[`cwd:${effectiveReq.project.path}`] = ts;
               sessions["__last_phone_launch__"] = ts;
-              writeFileSync(markerPath, JSON.stringify({ updated_at: ts, sessions }, null, 2));
+              writeFileSync(markerPath, JSON.stringify({ last_dispatch_at: ts, updated_at: ts, sessions }, null, 2));
             } catch {
               // Best-effort marker only.
             }
@@ -4060,7 +3571,7 @@ export function createBridgeController({
               controlMeta,
             }).catch((err) => {
               logger(`Direct voice task error: ${err?.message || err}`);
-              return { status: "failed", tool: "claude", detail: String(err?.message || err) };
+              return { status: "failed", tool: null, detail: String(err?.message || err) };
             });
             if (awaitHeadlessTasks) {
               handled.push({ kind: "direct_task", outcome: await taskPromise });
@@ -4214,46 +3725,12 @@ export function createBridgeController({
       let queue = Promise.resolve();
 
       const writePresenceCache = (deskUpdate = null) => {
-        try {
-          const dir = dirname(configPath);
-          const cacheFile = join(dir, "presence-cache.json");
-          let existing = null;
-          try {
-            if (existsSync(cacheFile) && !lstatSync(cacheFile).isSymbolicLink()) {
-              const parsed = JSON.parse(readFileSync(cacheFile, "utf8"));
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) existing = parsed;
-            }
-          } catch {
-            existing = null;
-          }
-          mkdirSync(dir, { recursive: true, mode: 0o700 });
-          const nextDesk = deskUpdate
-            ? {
-                desk_state: deskUpdate.desk_state,
-                idle_seconds: deskUpdate.idle_seconds,
-                desk_updated_at: deskUpdate.desk_updated_at,
-              }
-            : {
-                ...(existing?.desk_state !== undefined ? { desk_state: existing.desk_state } : {}),
-                ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
-                ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
-              };
-          writeFileSync(
-            cacheFile,
-            JSON.stringify({
-              ...nextDesk,
-              url: String(cfg.url || ""),
-              phone_live: phoneLive === true,
-              phone_connected: phoneConnected === true,
-              at: Date.now(),
-              source: "desktop-bridge",
-            }),
-            { mode: 0o600 },
-          );
-          lastPresenceWrite = Date.now();
-        } catch {
-          // Non-fatal.
-        }
+        writeSharedPresenceCache(cfg.url, phoneLive, phoneConnected, {
+          dir: dirname(configPath),
+          source: "desktop-bridge",
+          deskUpdate,
+        });
+        lastPresenceWrite = Date.now();
       };
 
       const sampleAndReportDeskPresence = () => {

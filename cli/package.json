@@ -1,7 +1,7 @@
 {
   "name": "getjynx",
-  "version": "2.1.1",
-  "description": "Layer Jynx hands-free voice control, Composable Automation Chains ([FLOW_ACTION] bridge), and per-session routing on top of Claude, Codex, Antigravity, Grok Build (Cursor), Windsurf, VS Code, Gemini, and OpenCode in one command",
+  "version": "2.2.0",
+  "description": "Layer Jynx hands-free voice control, Composable Automation Chains ([FLOW_ACTION] bridge), and per-session routing on top of Claude Code, Antigravity, Codex, Grok Build (Cursor), Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, and Claude Desktop in one command",
   "type": "module",
   "license": "MIT",
   "homepage": "https://getjynx.app",
@@ -15,6 +15,9 @@
     "jynx-setup": "jynx-setup.mjs"
   },
   "files": [
+    "harnesses.json",
+    "core",
+    "harnesses",
     "jynx-setup.mjs",
     "bridge.mjs",
     "qr.mjs",
@@ -30,14 +33,22 @@
     "jynx",
     "mcp",
     "claude-code",
+    "antigravity",
     "codex",
-    "cursor",
     "grok-build",
+    "cursor",
+    "gemini-cli",
+    "opencode",
+    "windsurf",
+    "vscode-copilot",
+    "cline",
+    "roo-code",
+    "claude-desktop",
     "airpods",
     "voice"
   ],
   "scripts": {
-    "test": "node --test jynx-setup.test.mjs bridge.test.mjs hook.test.mjs session-history-sync.test.mjs test/queue-failover-autoaway.test.mjs test/steering-hooks.test.mjs test/usage-analytics.test.mjs"
+    "test": "node --test jynx-setup.test.mjs bridge.test.mjs hook.test.mjs session-history-sync.test.mjs test/contract-fixtures.test.mjs test/cross-harness-regressions.test.mjs test/queue-failover-autoaway.test.mjs test/steering-hooks.test.mjs test/usage-analytics.test.mjs"
   },
   "engines": {
     "node": ">=20"

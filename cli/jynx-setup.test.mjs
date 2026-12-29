@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -41,7 +41,7 @@ import {
   useProfile,
   writeJynxConfig,
 } from "./jynx-setup.mjs";
-import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, handleAntigravitySessionCommands, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
+import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, handleAntigravitySessionCommands, hasScriptChangedOnDisk, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
 import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, syncLiveAntigravitySessions as hookSyncLiveAntigravitySessions, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
@@ -52,7 +52,7 @@ test("detectTools finds installed agent directories in a home directory", () => 
     mkdirSync(join(home, ".codex"), { recursive: true });
     mkdirSync(join(home, ".codeium", "windsurf"), { recursive: true });
     mkdirSync(join(home, ".config", "opencode"), { recursive: true });
-    assert.deepEqual(detectTools(home), ["claude", "grok-build", "codex", "windsurf", "opencode"]);
+    assert.deepEqual(detectTools(home), ["claude", "codex", "grok-build", "opencode", "windsurf"]);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -478,7 +478,7 @@ test("session alias tracking, transcript fallback, and distinct title derivation
     // 4. deriveSessionName prefers prompt/title over generic folder duplicates
     assert.equal(
       deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", lastUserInput: "Schedule Product Hunt launch for Dec 25" }, "Jynx server"),
-      "Schedule Product Hunt launch for Dec",
+      "Schedule Product Hunt launch for Dec 25",
     );
     assert.equal(
       deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", title: "Daily CEO Briefing Generation" }, "Jynx server"),
@@ -658,7 +658,7 @@ test("QR encoder generates valid finder/timing/dark modules and compact Unicode 
 test("defaultPairAgentName uses real harness display names instead of raw hostnames", () => {
   assert.equal(defaultPairAgentName(["antigravity"], "nicks-mbp.lan"), "Antigravity");
   assert.equal(defaultPairAgentName(["claude"], "nicks-mbp.lan"), "Claude Code");
-  assert.equal(defaultPairAgentName(["cursor"], "nicks-mbp.lan"), "Cursor");
+  assert.equal(defaultPairAgentName(["cursor"], "nicks-mbp.lan"), "Grok Build");
   assert.equal(defaultPairAgentName(["claude", "antigravity"], "nicks-mbp.lan"), "Antigravity");
   assert.equal(defaultPairAgentName([], "nicks-mbp.lan"), "nicks-mbp");
   assert.equal(defaultPairAgentName([], "MacBook.local"), "MacBook");
@@ -832,6 +832,50 @@ test("Antigravity hook and sidecar skip raw prompt presence pings and prune arch
       syncedPayload?.sessions?.map((s) => s.name),
       ["Cloud Agents Mode"],
     );
+    assert.deepEqual(
+      syncedPayload?.archived_sessions?.map((s) => s.name),
+      ["Snooze PR review"],
+    );
+
+    // 4. Deleting the archived conversation in Antigravity sends deleted_sessions to Jynx server
+    syncedPayload = null;
+    const fakeFetchAfterDelete = async (url, opts) => {
+      if (String(url).includes("ListConversations")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversations: [
+              {
+                id: activeId,
+                metadata: { rootConversationId: activeId, createTime: "2026-12-20T09:00:00Z" },
+                annotations: { title: "Jynx", archived: false },
+                state: { updateTime: "2026-12-20T09:54:00Z", runState: "RUN_STATE_IDLE" },
+              },
+            ],
+          }),
+        };
+      }
+      if (String(url).endsWith("/v1/agent/sessions") && opts?.method === "PUT") {
+        syncedPayload = JSON.parse(opts.body);
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const resDel = await syncLiveAntigravitySessions(
+      { url: "https://api.getjynx.app/mcp", key: "ac_agent_test" },
+      {
+        home,
+        env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:55555", ANTIGRAVITY_CSRF_TOKEN: "tok" },
+        prevSignature: res.signature,
+        fetchImpl: fakeFetchAfterDelete,
+      },
+    );
+    assert.equal(resDel.synced, true);
+    assert.deepEqual(
+      syncedPayload?.deleted_sessions?.map((s) => s.external_id),
+      [archivedId],
+    );
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -840,20 +884,24 @@ test("Antigravity hook and sidecar skip raw prompt presence pings and prune arch
 test("deriveCanonicalSessionTitle, resolveActiveProjectTarget, and createAntigravityConversation prevent duplicate sessions and inherit workspace projectId", async () => {
   assert.equal(
     deriveCanonicalSessionTitle("[NEW_SESSION] When sliding my thumb to open the side drawer it's extremely jittery"),
-    "When sliding my thumb",
+    "When sliding my thumb to open the side drawer it's extremely jittery",
   );
   assert.equal(
     deriveCanonicalSessionTitle("Hey Antigravity, can you please fix the side drawer jitter"),
-    "Fix the side drawer",
+    "Fix the side drawer jitter",
   );
-  // Titles up to 40 chars stay intact and never chop mid-word (e.g. "Automations" -> "Autom").
+  // Titles up to 120 chars stay intact and never chop mid-word.
   assert.equal(
     deriveCanonicalSessionTitle("Jynx Article Summarization Automations"),
     "Jynx Article Summarization Automations",
   );
   assert.equal(
+    deriveCanonicalSessionTitle("Swipe to Delete Queued Messages"),
+    "Swipe to Delete Queued Messages",
+  );
+  assert.equal(
     deriveCanonicalSessionTitle("Supercalifragilistic Comprehensive Authentication Architecture"),
-    "Supercalifragilistic Comprehensive",
+    "Supercalifragilistic Comprehensive Authentication Architecture",
   );
   assert.deepEqual(
     buildNewConversationArgs("hello", "Side Drawer Jitter"),
@@ -1383,5 +1431,21 @@ test("provisionWithSetupToken writes per-harness and companion key files and non
     assert.equal(second.alreadyConfigured, true);
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hasScriptChangedOnDisk detects updated sidecar script mtime for auto-reload", () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-sidecar-mtime-"));
+  try {
+    const file = join(dir, "listener.mjs");
+    writeFileSync(file, "// v1\n");
+    const initialMtime = statSync(file).mtimeMs;
+    assert.equal(hasScriptChangedOnDisk(file, initialMtime), false);
+    const futureSec = Math.floor(Date.now() / 1000) + 10;
+    utimesSync(file, futureSec, futureSec);
+    assert.equal(hasScriptChangedOnDisk(file, initialMtime), true);
+    assert.equal(hasScriptChangedOnDisk(join(dir, "missing.mjs"), initialMtime), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

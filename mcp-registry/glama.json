@@ -2,7 +2,7 @@
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "maintainers": ["nickmccomb"],
   "name": "Jynx",
-  "description": "The hands-free interface for the agentic computer: 9 MCP tools (including sync_history and register_capabilities) delivering concise voice summaries, silent cross-harness history sync, dynamic per-harness controls, two-way per-session control, and multiple personalities, 100% on-device.",
+  "description": "The hands-free interface for the agentic computer: 9 MCP tools (including sync_history and register_capabilities) across all 11 canonical coding harnesses (Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, Claude Desktop) + any custom MCP client, delivering concise voice summaries, silent history sync, dynamic controls, and multiple personalities, 100% on-device.",
   "homepage": "https://getjynx.app",
   "documentation": "https://getjynx.app/llms-full.txt",
   "remote": {

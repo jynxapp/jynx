@@ -23,6 +23,7 @@ import {
   discoverHarnessCapabilities,
   discoverLiveAntigravityModels,
   encryptBoundedForPhone,
+  isAntigravitySubagentTranscript,
   opaqueProjectId,
   parseAntigravityModelAndEffort,
   readCliVersion,
@@ -276,6 +277,11 @@ test("discoverHarnessCapabilities emits opaque project IDs, zero raw paths, and 
     mkdirSync(discoveredRepo, { recursive: true });
     mkdirSync(join(tmp, ".jynx"), { recursive: true });
     mkdirSync(join(tmp, ".claude", "skills", "my-skill"), { recursive: true });
+    mkdirSync(join(tmp, ".claude", "skills", "synced", "bucket-123", "deep-research"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".claude", "skills", "synced", "bucket-123", "deep-research", "SKILL.md"),
+      "---\nname: deep-research\ndescription: Research a topic across multiple sources.\n---\n",
+    );
 
     writeFileSync(
       join(tmp, ".jynx", "bridge-projects.json"),
@@ -319,7 +325,17 @@ test("discoverHarnessCapabilities emits opaque project IDs, zero raw paths, and 
     assert.equal(manifest.models[0]?.scope, "per_turn");
     assert.equal(manifest.modes[0]?.controllable, true);
     assert.equal(manifest.modes[0]?.scope, "per_turn");
-    assert.ok(manifest.plugins.some((p) => p.name === "my-skill" && p.kind === "skill"));
+    assert.ok(manifest.plugins.some((p) => p.name === "my-skill" && p.kind === "skill" && p.controllable === true));
+    assert.ok(
+      manifest.plugins.some(
+        (p) =>
+          p.name === "deep-research" &&
+          p.kind === "skill" &&
+          p.description === "Research a topic across multiple sources.",
+      ),
+    );
+    assert.ok(!manifest.plugins.some((p) => p.name === "synced"));
+    assert.ok(manifest.plugins.some((p) => p.name === "plan" && p.kind === "command" && typeof p.description === "string"));
     assert.ok(manifest.hooks.some((h) => h.source === "jynx" && h.name === "jynx"));
     assert.ok(manifest.hooks.some((h) => h.source === "user" && h.name === "user-hook"));
   } finally {
@@ -755,18 +771,18 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
 test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
   try {
-    assert.equal(CLI_VERSION, "2.1.1");
-    assert.equal(readCliVersion(), "2.1.1");
-    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.1.1");
+    assert.equal(CLI_VERSION, "2.2.0");
+    assert.equal(readCliVersion(), "2.2.0");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.2.0");
 
     const customPkg = join(tmp, "package.json");
-    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.1.1" }));
-    assert.equal(readCliVersion(customPkg), "2.1.1");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.2.0" }));
+    assert.equal(readCliVersion(customPkg), "2.2.0");
 
     // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
     assert.equal(detectInstalledHookVersion(tmp), null);
     const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
-    assert.equal(capsNoHook.cli_version, "2.1.1");
+    assert.equal(capsNoHook.cli_version, "2.2.0");
     assert.equal("hook_version" in capsNoHook, false);
 
     // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
@@ -793,7 +809,7 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
     assert.equal(res1.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 1);
-    assert.equal(capUploads[0].cli_version, "2.1.1");
+    assert.equal(capUploads[0].cli_version, "2.2.0");
     assert.equal(capUploads[0].hook_version, "0.6.0");
 
     // Unchanged versions skip PUT
@@ -801,12 +817,18 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     assert.equal(res2.capabilitiesUpdated, false);
     assert.equal(capUploads.length, 1);
 
-    // Bumping ~/.jynx/hook.mjs invalidates stableManifestHash and re-uploads automatically
+    // Bumping ~/.jynx/hook.mjs invalidates stableManifestHash and re-uploads automatically,
+    // even during a background sweep inside the 5-minute capability scan cooldown
     writeFileSync(hookFile, 'export const HOOK_VERSION = "0.7.0";\n');
-    const res3 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
+    const res3 = await syncHarnessHistory({ harness: "claude", home: tmp, source: "sweep", fetchImpl });
     assert.equal(res3.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 2);
     assert.equal(capUploads[1].hook_version, "0.7.0");
+
+    // Subsequent sweep with unchanged versions stays inside cooldown and skips PUT
+    const res4 = await syncHarnessHistory({ harness: "claude", home: tmp, source: "sweep", fetchImpl });
+    assert.equal(res4.capabilitiesUpdated, false);
+    assert.equal(capUploads.length, 2);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1057,6 +1079,32 @@ test("discoverHarnessCapabilities discovers per-model efforts, descriptions, pro
 
     // Verify discoverLiveAntigravityModels rejects invalid LS addresses safely
     assert.equal(await discoverLiveAntigravityModels({ env: { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:80/bad", ANTIGRAVITY_CSRF_TOKEN: "t" } }), null);
+
+    // Permissions capability discovery: present only on harnesses with real CLI permission flags
+    // (Claude, Codex, Gemini); omitted on Antigravity (no CreateConversation/agentapi flag yet) and IDE harnesses.
+    assert.equal(agCapsOffline.modes.find((m) => m.id === "permissions"), undefined);
+
+    const claudePerm = claudeCaps.modes.find((m) => m.id === "permissions");
+    assert.ok(claudePerm, "claude should expose permissions mode");
+    assert.deepEqual(claudePerm.options, ["default", "acceptEdits", "plan", "auto"]);
+    assert.equal(claudePerm.scope, "new_session");
+    assert.equal(claudePerm.controllable, true);
+    assert.equal(claudePerm.option_details?.length, 4);
+
+    const codexPerm = codexCaps.modes.find((m) => m.id === "permissions");
+    assert.ok(codexPerm, "codex should expose permissions mode");
+    assert.deepEqual(codexPerm.options, ["on-request", "full-auto", "read-only"]);
+
+    const gemPerm = gemCaps.modes.find((m) => m.id === "permissions");
+    assert.ok(gemPerm, "gemini should expose permissions mode");
+    assert.deepEqual(gemPerm.options, ["default", "auto_edit", "plan"]);
+
+    assert.equal(grokCaps.modes.find((m) => m.id === "permissions"), undefined);
+    assert.equal(ocCaps.modes.find((m) => m.id === "permissions"), undefined);
+    assert.equal(vscCaps.modes.find((m) => m.id === "permissions"), undefined);
+    assert.equal(clineCaps.modes.find((m) => m.id === "permissions"), undefined);
+    assert.equal(rooCaps.modes.find((m) => m.id === "permissions"), undefined);
+    assert.equal(wsCaps.modes.find((m) => m.id === "permissions"), undefined);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1213,6 +1261,205 @@ test("JSON collectors skip read/parse when file stat matches cursor and sweeps t
     assert.equal(second.results[0].turnsUploaded, 0);
     assert.equal(second.results[0].capabilitiesUpdated, false);
     assert.equal(capUploads, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runHistorySyncSweep mirrors Codex archive/unarchive/delete and Claude delete to /v1/agent/sessions/lifecycle", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sync-lifecycle-"));
+  try {
+    mkdirSync(join(tmp, ".jynx", "keys"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".jynx", "keys", "codex.json"),
+      JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "agk_codex_test" }),
+    );
+    writeFileSync(
+      join(tmp, ".jynx", "keys", "claude.json"),
+      JSON.stringify({ url: "http://127.0.0.1:9/mcp", key: "agk_claude_test" }),
+    );
+
+    const codexSessDir = join(tmp, ".codex", "sessions", "2026", "12", "28");
+    const codexArchDir = join(tmp, ".codex", "archived_sessions");
+    mkdirSync(codexSessDir, { recursive: true });
+    mkdirSync(codexArchDir, { recursive: true });
+    const codexFile = join(codexSessDir, "rollout-2026-12-28-codex-1.jsonl");
+    writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "codex-1", cwd: "/tmp/app" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Refactor billing flow" }, timestamp: "2026-12-28T01:00:00Z" }),
+      ].join("\n") + "\n",
+    );
+
+    const claudeProjDir = join(tmp, ".claude", "projects", "-tmp-app");
+    mkdirSync(claudeProjDir, { recursive: true });
+    const claudeFile = join(claudeProjDir, "claude-1.jsonl");
+    writeFileSync(
+      claudeFile,
+      JSON.stringify({
+        sessionId: "claude-1",
+        cwd: "/tmp/app",
+        customTitle: "Fix OAuth Redirect",
+        timestamp: "2026-12-28T01:00:00Z",
+        message: { role: "user", content: "Fix the OAuth redirect bug" },
+      }) + "\n",
+    );
+
+    const lifecycleCalls = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/sessions/lifecycle")) {
+        lifecycleCalls.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, applied: 1 }; } };
+    };
+
+    // 1. Initial sweep records both sessions in cursors
+    const first = await runHistorySyncSweep({ home: tmp, harnesses: ["codex", "claude"], fetchImpl });
+    assert.equal(first.ok, true);
+    assert.equal(lifecycleCalls.length, 0);
+
+    // 2. Archive Codex session by moving it to archived_sessions, and delete Claude session file
+    const codexArchivedFile = join(codexArchDir, "rollout-2026-12-28-codex-1.jsonl");
+    writeFileSync(codexArchivedFile, readFileSync(codexFile));
+    rmSync(codexFile);
+    rmSync(claudeFile);
+
+    const second = await runHistorySyncSweep({ home: tmp, harnesses: ["codex", "claude"], fetchImpl });
+    assert.equal(second.ok, true);
+    const flatEvents = lifecycleCalls.flatMap((c) => c.events || []);
+    assert.ok(flatEvents.some((e) => e.action === "archive" && e.external_id === "codex-1"));
+    assert.ok(flatEvents.some((e) => e.action === "delete" && e.external_id === "claude-1"));
+
+    // 3. Delete the archived Codex session -> must emit delete
+    lifecycleCalls.length = 0;
+    rmSync(codexArchivedFile);
+    const third = await runHistorySyncSweep({ home: tmp, harnesses: ["codex"], fetchImpl });
+    assert.equal(third.ok, true);
+    const delEvents = lifecycleCalls.flatMap((c) => c.events || []);
+    assert.ok(delEvents.some((e) => e.action === "delete" && e.external_id === "codex-1"));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravitySessions skips subagent brain transcripts so they never split into Antigravity Chat", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ag-subagent-"));
+  try {
+    mkdirSync(join(tmp, ".jynx", "keys"), { recursive: true });
+    writeFileSync(
+      join(tmp, ".jynx", "keys", "antigravity.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agk_ag_test" }),
+    );
+    writeFileSync(
+      join(tmp, ".jynx", "sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "antigravity:parent-uuid-0001": {
+            tool: "antigravity",
+            id: "parent-uuid-0001",
+            name: "Audit Jynx Harness Agnosticism",
+            cwd: "/tmp/jynx",
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+
+    const parentDir = join(tmp, ".gemini", "antigravity", "brain", "parent-uuid-0001", ".system_generated", "logs");
+    const sub1Dir = join(tmp, ".gemini", "antigravity", "brain", "subagent-uuid-0001", ".system_generated", "logs");
+    const sub2Dir = join(tmp, ".gemini", "antigravity", "brain", "subagent-uuid-0002", ".system_generated", "logs");
+    mkdirSync(parentDir, { recursive: true });
+    mkdirSync(sub1Dir, { recursive: true });
+    mkdirSync(sub2Dir, { recursive: true });
+
+    const parentLog = join(parentDir, "transcript.jsonl");
+    const sub1Log = join(sub1Dir, "transcript.jsonl");
+    const sub2Log = join(sub2Dir, "transcript.jsonl");
+    const now = Date.now();
+
+    writeFileSync(
+      parentLog,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "USER_EXPLICIT",
+          type: "USER_INPUT",
+          created_at: new Date(now - 5000).toISOString(),
+          content: "<USER_REQUEST>\nAudit Jynx harness agnosticism\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: new Date(now - 1000).toISOString(),
+          content: "The full cross-codebase audit is ready.",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    writeFileSync(
+      sub1Log,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: new Date(now - 4000).toISOString(),
+          content: "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T22:32:51Z sender=parent-uuid-0001 priority=MESSAGE_PRIORITY_HIGH\nRun audit.",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: new Date(now - 2000).toISOString(),
+          content: "Audit complete and full report sent to parent agent (parent-uuid-0001).",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // Oversized first line (>8KB) to verify truncated JSON prefix detection
+    writeFileSync(
+      sub2Log,
+      [
+        JSON.stringify({
+          step_index: 0,
+          source: "SYSTEM",
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: new Date(now - 3500).toISOString(),
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=parent-uuid-0001\n${"x".repeat(12000)}`,
+        }),
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          created_at: new Date(now - 1500).toISOString(),
+          content: "Audit complete and full report delivered to parent agent.",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    assert.equal(isAntigravitySubagentTranscript(parentLog), false);
+    assert.equal(isAntigravitySubagentTranscript(sub1Log), true);
+    assert.equal(isAntigravitySubagentTranscript(sub2Log), true);
+
+    const historyCalls = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/sessions/history")) {
+        historyCalls.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const res = await syncHarnessHistory({ home: tmp, harness: "antigravity", fetchImpl });
+    assert.equal(res.ok, true);
+    assert.equal(historyCalls.length, 1);
+    assert.equal(historyCalls[0].external_id, "parent-uuid-0001");
+    assert.equal(historyCalls[0].session, "Audit Jynx Harness Agnosticism");
+    assert.ok(!historyCalls.some((c) => c.session === "Antigravity Chat"));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

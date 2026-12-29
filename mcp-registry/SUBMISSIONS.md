@@ -27,7 +27,7 @@ mcp-publisher publish mcp-registry/server.json
 - **Name:** Jynx
 - **URL:** `https://getjynx.app`
 - **MCP Endpoint:** `https://api.getjynx.app/mcp`
-- **Summary:** Hands-free, 100% on-device AirPods voice control for Claude Code, Codex, Grok Build, and any MCP coding agent across iPhone, Apple Watch, and CarPlay.
+- **Summary:** Hands-free, 100% on-device AirPods voice control for all 11 canonical coding harnesses (Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, Claude Desktop) plus any MCP coding agent across iPhone, Apple Watch, and CarPlay.
 
 ## 5. `awesome-mcp-servers` PR Entry (punkpeye/awesome-mcp-servers & wong2/awesome-mcp-servers)
 Add under **Developer Tools / Communication**:
@@ -40,7 +40,7 @@ Add under **Developer Tools / Communication**:
 cd cli
 npm publish --access public
 ```
-Once published, any developer can wire up all their installed agents (Claude Code, Grok Build, Codex, Windsurf, VS Code, Gemini CLI, Antigravity, OpenCode) with:
+Once published, any developer can wire up all 11 canonical coding harnesses (Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, Claude Desktop) plus unified native hooks for all 5 hook-capable harnesses with:
 ```bash
 npx getjynx
 ```

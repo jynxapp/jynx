@@ -17,19 +17,9 @@
  *   - Zero raw local paths in capabilities or session metadata (opaque sha256(realpath).slice(0,16) project IDs).
  */
 
+import { createHash } from "node:crypto";
 import {
-  createCipheriv,
-  createHash,
-  createPublicKey,
-  diffieHellman,
-  generateKeyPairSync,
-  hkdfSync,
-  randomBytes,
-} from "node:crypto";
-import {
-  chmodSync,
   closeSync,
-  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -38,40 +28,80 @@ import {
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import {
+  acquireFileLock,
+  assertNotSymlink,
+  atomicWriteFileSync,
+  atomicWriteJsonSync,
+  ensurePrivateDir,
+  isPidAlive,
+  readJsonNoSymlink,
+  updateSessionsRegistry,
+  withFileLock,
+  withFileLockSync,
+} from "./core/fs-atomic.mjs";
+import {
+  harnessKeysPath,
+  principalKeyPath,
+  readNativeHarnessMcpConfig,
+  SENSITIVE_PATH,
+  vsCodeUserDir,
+} from "./core/paths.mjs";
+import {
+  encryptBoundedForPhone,
+  encryptForPhone,
+  redactAndWithholdSensitive,
+  redactSecrets,
+  truncateUtf8Bytes,
+} from "./core/security.mjs";
+import { apiOriginFromMcpUrl, normalizedOrigin } from "./core/transport.mjs";
+import {
+  canonicalHarnessId,
+  getHarness,
+  getHarnessDisplayName,
+  HARNESS_IDS as ALL_HARNESS_IDS,
+  LOCAL_HISTORY_HARNESS_IDS,
+} from "./harnesses/registry.mjs";
+
+export {
+  acquireFileLock,
+  atomicWriteFileSync,
+  atomicWriteJsonSync,
+  encryptBoundedForPhone,
+  encryptForPhone,
+  ensurePrivateDir,
+  harnessKeysPath,
+  isPidAlive,
+  principalKeyPath,
+  redactAndWithholdSensitive,
+  redactSecrets,
+  SENSITIVE_PATH,
+  truncateUtf8Bytes,
+  updateSessionsRegistry,
+  vsCodeUserDir,
+  withFileLock,
+  withFileLockSync,
+};
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "2.1.1";
+export const CLI_VERSION = "2.2.0";
 
-export const HARNESS_IDS = [
-  "claude",
-  "antigravity",
-  "codex",
-  "grok-build",
-  "gemini",
-  "opencode",
-  "vscode",
-  "cline",
-  "roo",
-  "windsurf",
-];
+export const HARNESS_IDS = LOCAL_HISTORY_HARNESS_IDS;
 
 const HISTORY_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
 const CAPABILITY_HEARTBEAT_MS = 24 * 60 * 60 * 1000;
 const CAPABILITY_SCAN_COOLDOWN_MS = 5 * 60 * 1000;
 const SWEEP_LOCK_TTL_MS = 40_000;
 const HOOK_LOCK_TTL_MS = 15_000;
-const SESSIONS_LOCK_TTL_MS = 5_000;
 const MAX_TAIL_BYTES = 512 * 1024;
 const EXPANDED_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_INCREMENTAL_BYTES = 2 * 1024 * 1024;
@@ -83,416 +113,6 @@ const MAX_PLAINTEXT_CHARS = 4000;
 const MAX_E2EE_UTF8_BYTES = 2500;
 const MAX_E2EE_ENVELOPE_CHARS = 8000;
 const MAX_RECENT_FILES_PER_HARNESS = 20;
-
-export const SENSITIVE_PATH =
-  /(^|[\\/])(\.ssh|\.claude|\.jynx|\.aws|\.gnupg|\.git[\\/]hooks|\.npmrc|\.pypirc|\.netrc)([\\/]|$)|(^|[\\/])\.env(\.|$)|(^|[\\/])(id_rsa|id_ed25519|authorized_keys|credentials|secrets?\.(json|ya?ml|toml))$/i;
-
-const INLINE_SENSITIVE_PATH_RE =
-  /(?:~|[a-zA-Z]:)?(?:[\\/][^\s"'`()<>]+)*(?:[\\/]\.(?:ssh|claude|jynx|aws|gnupg|npmrc|pypirc|netrc)(?:[\\/][^\s"'`()<>]*)?|[\\/]\.env(?:\.[A-Za-z0-9._-]+)?|[\\/](?:id_rsa|id_ed25519|authorized_keys|credentials(?:\.(?:json|ya?ml|toml))?|secrets?\.(?:json|ya?ml|toml)))\b/gi;
-
-const SECRET_PATTERNS = [
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----/g, "[REDACTED:PRIVATE_KEY]"],
-  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]{0,4096}/g, "[REDACTED:PRIVATE_KEY]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED:AWS_KEY]"],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/g, "[REDACTED:GITHUB_TOKEN]"],
-  [/\bglpat-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:GITLAB_TOKEN]"],
-  [/\bdop_v1_[0-9a-fA-F]{32,}\b/g, "[REDACTED:DO_TOKEN]"],
-  [/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "[REDACTED:SLACK_TOKEN]"],
-  [/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED:GOOGLE_KEY]"],
-  [/\bya29\.[0-9A-Za-z_-]{20,}\b/g, "[REDACTED:GOOGLE_TOKEN]"],
-  [/\bwhsec_[A-Za-z0-9]{16,}\b/g, "[REDACTED:WEBHOOK_SECRET]"],
-  [/\bhf_[A-Za-z0-9]{16,}\b/g, "[REDACTED:HF_TOKEN]"],
-  [/\bnpm_[A-Za-z0-9]{16,}\b/g, "[REDACTED:NPM_TOKEN]"],
-  [/\bpypi-[A-Za-z0-9_-]{20,}\b/g, "[REDACTED:PYPI_TOKEN]"],
-  [/\bsbp_[0-9a-fA-F]{20,}\b/g, "[REDACTED:SUPABASE_TOKEN]"],
-  [/\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:SENDGRID_KEY]"],
-  [/\b(?:ac_(?:agent|phone)|agt|wh)_[0-9a-f]{16}_[0-9a-f]{32,}\b|\bjynx_[A-Za-z0-9_-]{16,}\b/g, "[REDACTED:JYNX_TOKEN]"],
-  [/\b(?:sk-proj-|sk-ant-|sk_live_|sk_test_|rk_live_|rk_test_)[A-Za-z0-9_-]{16,}\b|\bsk-[A-Za-z0-9_-]{24,}\b/g, "[REDACTED:API_KEY]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED:JWT]"],
-  [/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^:\s/@]+):(?!\[REDACTED:)([^@\s/]+)@/gi, "$1:[REDACTED:PASSWORD]@"],
-  [/([?&](?:access_token|api_key|apikey|auth|client_secret|key|password|secret|sig|signature|token)=)(?!\[REDACTED:)([^&\s"']+)/gi, "$1[REDACTED:QUERY_SECRET]"],
-  [/(\bAuthorization\s*[:=]\s*["']?(?:Bearer|Basic|Token)\s+)(?!\[REDACTED:)([^\s"',;]+)/gi, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\bBearer\s+)(?!\[REDACTED:)([A-Za-z0-9._~+/=-]{16,})/g, "$1[REDACTED:BEARER_TOKEN]"],
-  [/(\bAccountKey\s*=\s*)(?!\[REDACTED:)([^\s;"']{16,})/gi, "$1[REDACTED:AZURE_KEY]"],
-  [/(\b(?:Cookie|Set-Cookie|x-api-key|x-antigravity-csrf-token|x-auth-token)["']?\s*:\s*["']?)(?!\[REDACTED:)([^\r\n"']{4,})(["']?)/gi, "$1[REDACTED:HEADER_SECRET]$3"],
-  [
-    /((?:["']?[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*["']?)\s*[:=]\s*["'])(?!\[REDACTED:)([^"'\r\n]{4,})(["'])/gi,
-    "$1[REDACTED:ENV_SECRET]$3",
-  ],
-  [
-    /(\b[a-z0-9_.-]*(?:secret|token|password|passwd|pwd|api_key|apikey|private_key|privatekey|client_secret|auth_key|admin_key|webhook_secret|signing_key|account_key|database_url|cookie|csrf)[a-z0-9_.-]*\s*[=:]\s*)(?!\[REDACTED:|["'])([^\s"'`]{6,})/gi,
-    "$1[REDACTED:ENV_SECRET]",
-  ],
-  [
-    /(\b[A-Z0-9_]+_KEY\s*[=:]\s*["']?)(?!\[REDACTED:)([^\s"'`]{6,})/g,
-    "$1[REDACTED:ENV_SECRET]",
-  ],
-];
-
-/** Always-on secret scrubber for local transcripts, capability strings, and session metadata. */
-export function redactSecrets(value) {
-  let out = String(value ?? "");
-  if (!out) return out;
-  for (const [pattern, replacement] of SECRET_PATTERNS) {
-    out = out.replace(pattern, replacement);
-  }
-  return out;
-}
-
-/** Withholds sensitive paths (e.g. ~/.ssh, .env, id_rsa) and scrubs all secrets. */
-export function redactAndWithholdSensitive(value) {
-  let out = String(value ?? "");
-  if (!out) return out;
-  out = out.replace(INLINE_SENSITIVE_PATH_RE, "[REDACTED:SENSITIVE_PATH]");
-  return redactSecrets(out);
-}
-
-function assertNotSymlink(targetPath) {
-  try {
-    const st = lstatSync(targetPath);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing symlink at ${targetPath}`);
-    }
-    return st;
-  } catch (err) {
-    if (err?.code === "ENOENT") return null;
-    throw err;
-  }
-}
-
-/** Creates a directory with strict 0o700 permissions and rejects symlinks. */
-export function ensurePrivateDir(dirPath) {
-  const resolved = resolve(dirPath);
-  const parts = [];
-  let cur = resolved;
-  while (true) {
-    try {
-      const st = lstatSync(cur);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Refusing symlink directory ${cur}`);
-      }
-      break;
-    } catch (err) {
-      if (err?.code !== "ENOENT") throw err;
-      const parent = dirname(cur);
-      if (parent === cur) break;
-      parts.push(cur);
-      cur = parent;
-    }
-  }
-  mkdirSync(resolved, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(resolved, 0o700);
-  } catch {
-    // Windows ignores POSIX mode bits.
-  }
-  return resolved;
-}
-
-/** Atomically writes a file using O_CREAT|O_EXCL temp file + renameSync, refusing symlinks. */
-export function atomicWriteFileSync(targetPath, content, mode = 0o600) {
-  ensurePrivateDir(dirname(targetPath));
-  assertNotSymlink(targetPath);
-  const tmpPath = `${targetPath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-  const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
-  let fd = null;
-  try {
-    fd = openSync(tmpPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, mode);
-    let offset = 0;
-    while (offset < buf.length) {
-      offset += writeSync(fd, buf, offset, buf.length - offset);
-    }
-    closeSync(fd);
-    fd = null;
-    renameSync(tmpPath, targetPath);
-    try {
-      chmodSync(targetPath, mode);
-    } catch {
-      // Ignore on Windows.
-    }
-  } catch (err) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore.
-      }
-    }
-    try {
-      if (existsSync(tmpPath)) unlinkSync(tmpPath);
-    } catch {
-      // Ignore.
-    }
-    throw err;
-  }
-}
-
-export function atomicWriteJsonSync(targetPath, data, mode = 0o600) {
-  atomicWriteFileSync(targetPath, `${JSON.stringify(data, null, 2)}\n`, mode);
-}
-
-export function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
-function sleepSyncMs(ms) {
-  if (ms <= 0) return;
-  try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-  } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // Busy fallback only when SharedArrayBuffer is unavailable.
-    }
-  }
-}
-
-/**
- * Acquires an exclusive lockfile via O_CREAT|O_EXCL, verifying PID liveness + mtime before
- * reclaiming stale locks, and verifying { pid, nonce } before unlinking on release.
- */
-export function acquireFileLock(lockPath, { ttlMs = SWEEP_LOCK_TTL_MS, waitMs = 0, pollMs = 20 } = {}) {
-  ensurePrivateDir(dirname(lockPath));
-  const nonce = randomBytes(8).toString("hex");
-  const deadline = Date.now() + Math.max(0, waitMs);
-
-  while (true) {
-    let st = null;
-    try {
-      st = assertNotSymlink(lockPath);
-    } catch {
-      return null;
-    }
-    if (!st) {
-      let fd = null;
-      try {
-        fd = openSync(lockPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-        const payload = JSON.stringify({ pid: process.pid, nonce, ts: Date.now() });
-        writeSync(fd, payload);
-        closeSync(fd);
-        fd = null;
-        return {
-          lockPath,
-          pid: process.pid,
-          nonce,
-          release() {
-            try {
-              const cur = lstatSync(lockPath);
-              if (cur.isSymbolicLink()) return;
-              const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-              if (parsed?.pid === process.pid && parsed?.nonce === nonce) {
-                unlinkSync(lockPath);
-              }
-            } catch {
-              // Already gone or unreadable.
-            }
-          },
-        };
-      } catch (err) {
-        if (fd !== null) {
-          try {
-            closeSync(fd);
-          } catch {
-            // Ignore.
-          }
-        }
-        if (err?.code !== "EEXIST") throw err;
-      }
-    }
-
-    // Lock exists: inspect for staleness safely using an exclusive reclaim guard
-    // so two contenders can never unlink each other's freshly acquired lock.
-    const reclaimPath = `${lockPath}.reclaim`;
-    let reclaimFd = null;
-    try {
-      reclaimFd = openSync(reclaimPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-      closeSync(reclaimFd);
-      reclaimFd = null;
-      try {
-        const cur = lstatSync(lockPath);
-        if (cur.isSymbolicLink()) return null;
-        let parsed = null;
-        try {
-          parsed = JSON.parse(readFileSync(lockPath, "utf8"));
-        } catch {
-          parsed = null;
-        }
-        const lockTs = Number(parsed?.ts || 0);
-        const ageMs = Date.now() - Math.max(lockTs, cur.mtimeMs);
-        const lockPid = Number(parsed?.pid || 0);
-        const deadOwner = Number.isInteger(lockPid) && lockPid > 0 && !isPidAlive(lockPid) && Date.now() - cur.mtimeMs > 500;
-        const expired = ageMs > ttlMs;
-        if (expired || deadOwner) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch (err) {
-        if (err?.code === "ENOENT") continue;
-      } finally {
-        try {
-          unlinkSync(reclaimPath);
-        } catch {
-          // Ignore.
-        }
-      }
-    } catch (err) {
-      if (reclaimFd !== null) {
-        try {
-          closeSync(reclaimFd);
-        } catch {
-          // Ignore.
-        }
-      }
-      // Clean up a stuck .reclaim marker older than 5s.
-      try {
-        const rst = lstatSync(reclaimPath);
-        if (!rst.isSymbolicLink() && Date.now() - rst.mtimeMs > 5000) unlinkSync(reclaimPath);
-      } catch {
-        // Ignore.
-      }
-      if (err?.code === "ENOENT") continue;
-    }
-
-    if (Date.now() >= deadline) return null;
-    sleepSyncMs(Math.min(pollMs, Math.max(1, deadline - Date.now())));
-  }
-}
-
-export function withFileLockSync(lockPath, fn, opts = {}) {
-  const lock = acquireFileLock(lockPath, opts);
-  if (!lock) return { acquired: false, result: null };
-  try {
-    return { acquired: true, result: fn() };
-  } finally {
-    lock.release();
-  }
-}
-
-export async function withFileLock(lockPath, fn, opts = {}) {
-  const lock = acquireFileLock(lockPath, opts);
-  if (!lock) return { acquired: false, result: null };
-  try {
-    return { acquired: true, result: await fn() };
-  } finally {
-    lock.release();
-  }
-}
-
-/** Shared locked atomic read-modify-write helper for ~/.jynx/sessions.json. */
-export function updateSessionsRegistry(home = homedir(), mutator) {
-  const jynxDir = join(home, ".jynx");
-  const regPath = join(jynxDir, "sessions.json");
-  const lockPath = join(jynxDir, "sessions.lock");
-
-  const runUpdate = () => {
-    let doc = { version: 1, sessions: {} };
-    try {
-      const st = assertNotSymlink(regPath);
-      if (st?.isFile()) {
-        const parsed = JSON.parse(readFileSync(regPath, "utf8"));
-        if (parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
-          doc = { version: parsed.version || 1, sessions: { ...parsed.sessions } };
-        }
-      }
-    } catch {
-      doc = { version: 1, sessions: {} };
-    }
-    const next = mutator(doc) || doc;
-    atomicWriteJsonSync(regPath, next, 0o600);
-    return next;
-  };
-
-  const { acquired, result } = withFileLockSync(lockPath, runUpdate, {
-    ttlMs: SESSIONS_LOCK_TTL_MS,
-    waitMs: 1500,
-    pollMs: 15,
-  });
-  return acquired ? result : null;
-}
-
-/** Truncates a string to at most `maxBytes` UTF-8 bytes without splitting surrogate pairs. */
-export function truncateUtf8Bytes(text, maxBytes) {
-  const s = String(text ?? "");
-  if (maxBytes <= 0) return "";
-  if (Buffer.byteLength(s, "utf8") <= maxBytes) return s;
-  let bytes = 0;
-  let out = "";
-  for (const ch of s) {
-    const chBytes = Buffer.byteLength(ch, "utf8");
-    if (bytes + chBytes > maxBytes) break;
-    bytes += chBytes;
-    out += ch;
-  }
-  return out;
-}
-
-/** Encrypts plaintext for the Jynx iOS Vault using X25519 + HKDF-SHA256 + AES-256-GCM. */
-export function encryptForPhone(plaintext, recipientPublicKeyBase64) {
-  const pubRaw = Buffer.from(String(recipientPublicKeyBase64 || ""), "base64");
-  if (pubRaw.length !== 32) throw new Error("e2eePublicKey must be 32 raw X25519 bytes");
-  const spkiPrefix = Buffer.from("302a300506032b656e032100", "hex");
-  const recipientKey = createPublicKey({ key: Buffer.concat([spkiPrefix, pubRaw]), format: "der", type: "spki" });
-  const { publicKey: ephPub, privateKey: ephPriv } = generateKeyPairSync("x25519");
-  const shared = diffieHellman({ privateKey: ephPriv, publicKey: recipientKey });
-  const symKey = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), Buffer.from("jynx-e2ee-v1", "utf8"), 32));
-  const nonce = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", symKey, nonce);
-  const ct = Buffer.concat([cipher.update(String(plaintext), "utf8"), cipher.final(), cipher.getAuthTag()]);
-  const ephRaw = ephPub.export({ format: "der", type: "spki" }).subarray(-32);
-  const envelope = JSON.stringify({
-    epk: ephRaw.toString("base64"),
-    nonce: nonce.toString("base64"),
-    ct: ct.toString("base64"),
-  });
-  return `JYNX_E2EE_V1:${Buffer.from(envelope, "utf8").toString("base64")}`;
-}
-
-/**
- * Encrypts plaintext with a strict UTF-8 byte budget and shrink-and-reencrypt loop
- * so the resulting envelope is guaranteed <= maxEnvelopeChars. NEVER downgrades to plaintext.
- */
-export function encryptBoundedForPhone(
-  plaintext,
-  e2eePublicKey,
-  { initialMaxBytes = MAX_E2EE_UTF8_BYTES, maxEnvelopeChars = MAX_E2EE_ENVELOPE_CHARS } = {},
-) {
-  let budget = Math.max(64, initialMaxBytes);
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const candidate = truncateUtf8Bytes(plaintext, budget);
-    const sealed = encryptForPhone(candidate, e2eePublicKey);
-    if (sealed.length <= maxEnvelopeChars) return sealed;
-    if (budget <= 64) break;
-    budget = Math.max(64, Math.floor(budget * 0.72));
-  }
-  return encryptForPhone("", e2eePublicKey);
-}
-
-function readJsonNoSymlink(filePath) {
-  try {
-    const st = assertNotSymlink(filePath);
-    if (!st || !st.isFile()) return null;
-    const raw = readFileSync(filePath, "utf8").trim();
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function harnessKeysPath(home = homedir()) {
-  return join(home, ".jynx", "harness-keys.json");
-}
-
-/** Returns `~/.jynx/keys/<principal>.json` for per-principal key isolation (`antigravity`, `claude`, `companion`, etc.). */
-export function principalKeyPath(principal, home = homedir()) {
-  const safe = String(principal || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "_");
-  return join(home, ".jynx", "keys", `${safe}.json`);
-}
 
 /** Reads a single principal's `{ url, key }` from `~/.jynx/keys/<principal>.json` (symlink-safe). */
 export function readPrincipalKey(principal, home = homedir()) {
@@ -534,22 +154,24 @@ export function readHarnessKeys(home = homedir()) {
           ? legacy.keys
           : legacy;
     for (const [k, v] of Object.entries(rawMap)) {
-      if (!HARNESS_IDS.includes(k) && k !== "claude-desktop") continue;
+      const canonical = canonicalHarnessId(k);
+      if (!canonical || !ALL_HARNESS_IDS.includes(canonical)) continue;
       if (v && typeof v === "object" && typeof v.url === "string" && typeof v.key === "string") {
         const url = v.url.trim();
         const key = v.key.trim();
-        if (url && key) out[k] = { url, key };
+        if (url && key) out[canonical] = { url, key };
       }
     }
   }
-  for (const h of [...HARNESS_IDS, "claude-desktop"]) {
+  for (const h of ALL_HARNESS_IDS) {
     const direct = readPrincipalKey(h, home);
     if (direct) out[h] = direct;
   }
   return out;
 }
 
-export function writeHarnessKey(home, harnessId, entry) {
+export function writeHarnessKey(home, rawHarnessId, entry) {
+  const harnessId = canonicalHarnessId(rawHarnessId) || String(rawHarnessId || "").trim().toLowerCase();
   writePrincipalKey(home, harnessId, entry);
   const path = harnessKeysPath(home);
   const lockPath = join(home, ".jynx", "harness-keys.lock");
@@ -565,93 +187,6 @@ export function writeHarnessKey(home, harnessId, entry) {
   };
   const { acquired, result } = withFileLockSync(lockPath, run, { ttlMs: 5000, waitMs: 1000, pollMs: 15 });
   return acquired ? result : null;
-}
-
-export function vsCodeUserDir(home = homedir(), plat = platform(), env = process.env) {
-  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
-  if (plat === "win32") return join(env?.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
-  return join(home, ".config", "Code", "User");
-}
-
-function extractBearerFromHeaders(headers) {
-  if (!headers || typeof headers !== "object") return "";
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === "authorization" && typeof v === "string") {
-      const m = /^Bearer\s+(.+)$/i.exec(v.trim());
-      if (m) return m[1].trim();
-    }
-  }
-  return "";
-}
-
-function readNativeHarnessConfig(harnessId, home = homedir(), plat = platform()) {
-  if (harnessId === "codex") {
-    const tomlPath = join(home, ".codex", "config.toml");
-    const st = assertNotSymlink(tomlPath);
-    if (!st?.isFile()) return null;
-    try {
-      const raw = readFileSync(tomlPath, "utf8");
-      const blockMatch = raw.match(/\[mcp_servers\.jynx\][\s\S]*?(?=\n\[|$)/);
-      if (!blockMatch) return null;
-      const block = blockMatch[0];
-      const urlMatch = block.match(/^\s*url\s*=\s*"([^"]+)"/m);
-      const bearerMatch = block.match(/Authorization\s*=\s*"Bearer\s+([^"]+)"/i);
-      const url = urlMatch ? urlMatch[1].trim() : "";
-      const key = bearerMatch ? bearerMatch[1].trim() : "";
-      return url ? { url, key, auth: key ? "bearer" : "oauth" } : null;
-    } catch {
-      return null;
-    }
-  }
-
-  const descriptors = {
-    claude: { path: join(home, ".claude.json"), section: "mcpServers", urlKeys: ["url"] },
-    "grok-build": { path: join(home, ".cursor", "mcp.json"), section: "mcpServers", urlKeys: ["url"] },
-    windsurf: { path: join(home, ".codeium", "windsurf", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
-    vscode: { path: join(vsCodeUserDir(home, plat), "mcp.json"), section: "servers", urlKeys: ["url"] },
-    cline: {
-      path: join(vsCodeUserDir(home, plat), "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json"),
-      section: "mcpServers",
-      urlKeys: ["url"],
-    },
-    roo: {
-      path: join(vsCodeUserDir(home, plat), "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json"),
-      section: "mcpServers",
-      urlKeys: ["url"],
-    },
-    gemini: { path: join(home, ".gemini", "settings.json"), section: "mcpServers", urlKeys: ["httpUrl", "url"] },
-    antigravity: { path: join(home, ".gemini", "config", "mcp_config.json"), section: "mcpServers", urlKeys: ["serverUrl", "url"] },
-    opencode: { path: join(home, ".config", "opencode", "opencode.json"), section: "mcp", urlKeys: ["url"] },
-  };
-
-  const spec = descriptors[harnessId];
-  if (!spec) return null;
-  const doc = readJsonNoSymlink(spec.path);
-  const entry = doc?.[spec.section]?.jynx;
-  if (!entry || typeof entry !== "object") return null;
-  const url = spec.urlKeys.map((k) => entry[k]).find((v) => typeof v === "string" && v.trim())?.trim() || "";
-  if (!url) return null;
-  const key = extractBearerFromHeaders(entry.headers);
-  return { url, key, auth: key ? "bearer" : "oauth" };
-}
-
-function originOf(rawUrl) {
-  try {
-    return new URL(String(rawUrl || "").trim()).origin;
-  } catch {
-    return null;
-  }
-}
-
-function normalizedOriginOf(rawUrl) {
-  try {
-    const u = new URL(String(rawUrl || "").trim());
-    const host = u.hostname.toLowerCase().replace(/^api\./, "");
-    const port = u.port ? `:${u.port}` : "";
-    return `${u.protocol}//${host}${port}`;
-  } catch {
-    return null;
-  }
 }
 
 function readSharedConfigFailClosed(home = homedir()) {
@@ -676,13 +211,16 @@ function readSharedConfigFailClosed(home = homedir()) {
 
 /**
  * Strictly resolves the bearer connection for `harnessId` ONLY from that harness's own
- * MCP config or `~/.jynx/harness-keys.json`. NEVER falls back to another harness or Mac's `~/.jynx/config.json`.
- * Always reads `e2eePublicKey` from `~/.jynx/config.json` when normalized origins match, and fails closed
- * (`e2eeBlocked: true`) if E2EE is configured locally but unusable for this connection.
+ * MCP config or `~/.jynx/keys/<harness>.json` / `~/.jynx/harness-keys.json`. NEVER falls
+ * back to another harness or Mac's `~/.jynx/config.json`.
+ * Always reads `e2eePublicKey` from `~/.jynx/config.json` when normalized origins match,
+ * and fails closed (`e2eeBlocked: true`) if E2EE is configured locally but unusable for this connection.
  */
-export function resolveHarnessConnection(harnessId, { home = homedir(), plat = platform() } = {}) {
+export function resolveHarnessConnection(rawHarnessId, { home = homedir(), plat = platform() } = {}) {
+  const harnessId = canonicalHarnessId(rawHarnessId) || String(rawHarnessId || "").trim().toLowerCase();
+  if (!harnessId) return null;
   const directKey = readPrincipalKey(harnessId, home);
-  const nativeCfg = readNativeHarnessConfig(harnessId, home, plat);
+  const nativeCfg = readNativeHarnessMcpConfig(harnessId, { home, plat });
   const harnessKeys = directKey ? null : readHarnessKeys(home);
   const stored = directKey || harnessKeys?.[harnessId] || null;
 
@@ -694,8 +232,8 @@ export function resolveHarnessConnection(harnessId, { home = homedir(), plat = p
   }
   if (!resolved) return null;
 
-  const origin = originOf(resolved.url);
-  const normOrigin = normalizedOriginOf(resolved.url);
+  const origin = apiOriginFromMcpUrl(resolved.url);
+  const normOrigin = normalizedOrigin(resolved.url);
   if (!origin || !normOrigin) return null;
 
   let e2eePublicKey = null;
@@ -709,7 +247,7 @@ export function resolveHarnessConnection(harnessId, { home = homedir(), plat = p
   if (sharedRead.corrupt) {
     e2eeBlocked = true;
   } else if (hasLocalE2eeKey) {
-    const sharedNorm = normalizedOriginOf(sharedCfg.url);
+    const sharedNorm = normalizedOrigin(sharedCfg.url);
     if (!sharedNorm || sharedNorm === normOrigin) {
       e2eePublicKey = sharedCfg.e2eePublicKey.trim();
       try {
@@ -753,6 +291,8 @@ export function readCursorFile(harnessId, home = homedir()) {
       last_capabilities_hash: null,
       last_capabilities_at: 0,
       last_capabilities_scan_at: 0,
+      last_cli_version: null,
+      last_hook_version: null,
       last_synced_at: 0,
       files: {},
     };
@@ -763,6 +303,8 @@ export function readCursorFile(harnessId, home = homedir()) {
     last_capabilities_hash: typeof parsed.last_capabilities_hash === "string" ? parsed.last_capabilities_hash : null,
     last_capabilities_at: Number(parsed.last_capabilities_at || 0),
     last_capabilities_scan_at: Number(parsed.last_capabilities_scan_at || 0),
+    last_cli_version: typeof parsed.last_cli_version === "string" ? parsed.last_cli_version : null,
+    last_hook_version: typeof parsed.last_hook_version === "string" ? parsed.last_hook_version : null,
     last_synced_at: Number(parsed.last_synced_at || 0),
     files: parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files) ? parsed.files : {},
   };
@@ -1074,11 +616,11 @@ function safeProjectLabel(cwd, home = homedir()) {
 function cleanSessionTitle(raw, cwd = "", home = homedir()) {
   let s = redactAndWithholdSensitive(String(raw || "").replace(/\s+/g, " ").trim());
   s = s.replace(/^["']|["']$/g, "").trim();
-  if (s && s.length <= 40) return s;
+  if (s && s.length <= 120) return s;
   if (s) {
-    const cut = s.slice(0, 40);
+    const cut = s.slice(0, 120);
     const space = cut.lastIndexOf(" ");
-    return (space >= 12 ? cut.slice(0, space) : cut).trim();
+    return (space >= 20 ? cut.slice(0, space) : cut).trim();
   }
   if (cwd) {
     const realCwd = safeRealpath(cwd);
@@ -1086,7 +628,7 @@ function cleanSessionTitle(raw, cwd = "", home = homedir()) {
     if (realCwd && realHome && realCwd === realHome) return "Home";
     const folder = basename(realCwd || cwd).replace(/[-_]+/g, " ").trim();
     if (folder && folder.toLowerCase() !== "scratch") {
-      return (folder[0].toUpperCase() + folder.slice(1)).slice(0, 40);
+      return (folder[0].toUpperCase() + folder.slice(1)).slice(0, 120);
     }
   }
   return "";
@@ -1192,6 +734,7 @@ function isPathInsideDir(targetPath, parentDir) {
 function collectClaudeSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd, transcriptPath }) {
   const results = [];
   const projectsDir = join(home, ".claude", "projects");
+  const archivedIds = readClaudeArchivedSessionIds(home);
   let files = [];
   if (transcriptPath && existsSync(transcriptPath) && isPathInsideDir(transcriptPath, projectsDir)) {
     try {
@@ -1239,6 +782,7 @@ function collectClaudeSessions({ home, cursorDoc, registryDoc = null, sessionId,
       },
     });
     if (!tail) continue;
+    if (archivedIds.has(metaSessionId)) continue;
     if (tail.unchanged && !transcriptPath) continue;
 
     const reg = lookupRegistrySession(home, "claude", metaSessionId, registryDoc);
@@ -1270,21 +814,51 @@ function collectClaudeSessions({ home, cursorDoc, registryDoc = null, sessionId,
   return results;
 }
 
-const HARNESS_DISPLAY_NAMES = {
-  claude: "Claude Code",
-  antigravity: "Antigravity",
-  codex: "Codex",
-  "grok-build": "Grok Build",
-  gemini: "Gemini CLI",
-  opencode: "OpenCode",
-  vscode: "VS Code Copilot",
-  cline: "Cline",
-  roo: "Roo Code",
-  windsurf: "Windsurf",
-};
-
 function manifestDisplayName(harnessId) {
-  return HARNESS_DISPLAY_NAMES[harnessId] || harnessId || "Agent";
+  return getHarnessDisplayName(harnessId) || "Agent";
+}
+
+export function isAntigravitySubagentTranscript(filePath) {
+  let fd = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(8192);
+    const bytes = readSync(fd, buf, 0, buf.length, 0);
+    if (bytes <= 0) return false;
+    const head = buf.subarray(0, bytes).toString("utf8");
+    const nl = head.indexOf("\n");
+    const firstLine = (nl >= 0 ? head.slice(0, nl) : head).trim();
+    if (!firstLine) return false;
+    try {
+      const obj = JSON.parse(firstLine);
+      const rawType = String(obj?.type || "").toUpperCase();
+      const rawSource = String(obj?.source || "").toUpperCase();
+      if (rawType === "SYSTEM_MESSAGE" && rawSource === "SYSTEM") return true;
+      const content = typeof obj?.content === "string" ? obj.content : "";
+      if (rawSource === "SYSTEM" && content.includes("<SYSTEM_MESSAGE>") && /\bsender=/.test(content)) {
+        return true;
+      }
+      return false;
+    } catch {
+      const hasSystemSource = /"source"\s*:\s*"SYSTEM"/i.test(firstLine);
+      const hasSystemType = /"type"\s*:\s*"SYSTEM_MESSAGE"/i.test(firstLine);
+      if (hasSystemSource && hasSystemType) return true;
+      if (hasSystemSource && firstLine.includes("<SYSTEM_MESSAGE>") && /\bsender=/.test(firstLine)) {
+        return true;
+      }
+      return false;
+    }
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
 }
 
 function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
@@ -1314,7 +888,14 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  for (const item of candidates.slice(0, MAX_RECENT_FILES_PER_HARNESS)) {
+  const selected = [];
+  for (const item of candidates) {
+    if (selected.length >= MAX_RECENT_FILES_PER_HARNESS) break;
+    if (isAntigravitySubagentTranscript(item.path)) continue;
+    selected.push(item);
+  }
+
+  for (const item of selected) {
     const prev = cursorDoc.files[item.path] || null;
     let metaModel = prev?.model || "";
     let metaEffort = prev?.effort || "";
@@ -1707,6 +1288,7 @@ function collectOpenCodeSessions({ home, cursorDoc, sessionId, sessionName }) {
   for (const dirEnt of sessionDirs) {
     const sessId = dirEnt.name;
     if (sessionId && sessId !== sessionId) continue;
+    if (readOpenCodeSessionArchivedState(home, sessId).archived) continue;
     const sessDir = join(msgRoot, sessId);
     const msgFiles = listRecentFiles(sessDir, {
       maxDepth: 1,
@@ -2020,22 +1602,171 @@ function sanitizeMcpServerNames(mcpObj) {
     }));
 }
 
-function listSkillDirEntries(dirPath) {
+function readFrontmatterMeta(filePath) {
   try {
-    const st = lstatSync(dirPath);
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size <= 0) return { name: "", description: "" };
+    const raw = readFileSync(filePath, "utf8").slice(0, 2048);
+    const fm = raw.match(/^---\s*\n([\s\S]*?)\n---/);
+    const block = fm ? fm[1] : raw.slice(0, 600);
+    const dm = block.match(/^\s*description\s*[:=]\s*(.+)$/m);
+    const nm = block.match(/^\s*name\s*[:=]\s*(.+)$/m);
+    const clean = (v, max) => {
+      if (!v) return "";
+      const s = v.trim().replace(/^["']|["']$/g, "").replace(/\u2014/g, "-").trim();
+      return s ? redactSecrets(s).slice(0, max) : "";
+    };
+    const parsedName = clean(nm?.[1], 60);
+    const safeName = /^[a-zA-Z0-9._-]+$/.test(parsedName) ? parsedName : "";
+    return {
+      name: safeName,
+      description: clean(dm?.[1], 160),
+    };
+  } catch {
+    return { name: "", description: "" };
+  }
+}
+
+function readFrontmatterDescription(filePath) {
+  return readFrontmatterMeta(filePath).description;
+}
+
+function listInstalledPluginEntries(pluginsRoot) {
+  try {
+    const st = lstatSync(pluginsRoot);
     if (!st.isDirectory() || st.isSymbolicLink()) return [];
-    return readdirSync(dirPath, { withFileTypes: true })
+    return readdirSync(pluginsRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && !d.isSymbolicLink() && !d.name.startsWith("."))
-      .slice(0, 40)
+      .slice(0, 32)
       .map((d) => ({
-        id: `skill:${redactSecrets(d.name).slice(0, 40)}`,
+        id: `plugin:${redactSecrets(d.name).slice(0, 40)}`,
         name: redactSecrets(d.name).slice(0, 60),
-        kind: "skill",
+        kind: "plugin",
         enabled: true,
       }));
   } catch {
     return [];
   }
+}
+
+function listSkillDirEntries(dirPath, maxDepth = 3, { internalOnly = false } = {}) {
+  const out = [];
+  const walk = (currentDir, depth) => {
+    if (out.length >= 60 || depth > maxDepth) return;
+    let entries;
+    try {
+      const st = lstatSync(currentDir);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      entries = readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const d of entries) {
+      if (out.length >= 60) break;
+      if (!d.isDirectory() || d.isSymbolicLink() || d.name.startsWith(".")) continue;
+      const childPath = join(currentDir, d.name);
+      const skillMdPath = join(childPath, "SKILL.md");
+      let hasSkillMd = false;
+      try {
+        const sst = lstatSync(skillMdPath);
+        hasSkillMd = sst.isFile() && !sst.isSymbolicLink();
+      } catch {
+        hasSkillMd = false;
+      }
+      if (hasSkillMd) {
+        const meta = readFrontmatterMeta(skillMdPath);
+        const skillName = meta.name || redactSecrets(d.name).slice(0, 60);
+        out.push({
+          id: `skill:${skillName.slice(0, 40)}`,
+          name: skillName,
+          kind: "skill",
+          ...(meta.description ? { description: meta.description } : {}),
+          ...(internalOnly ? { internal_only: true } : {}),
+          enabled: true,
+          controllable: true,
+          scope: "per_turn",
+        });
+        continue;
+      }
+      let hasChildDirs = false;
+      try {
+        hasChildDirs = readdirSync(childPath, { withFileTypes: true }).some(
+          (sub) => sub.isDirectory() && !sub.isSymbolicLink() && !sub.name.startsWith("."),
+        );
+      } catch {
+        hasChildDirs = false;
+      }
+      if (hasChildDirs && depth < maxDepth) {
+        walk(childPath, depth + 1);
+      } else if (depth === 0 && !hasChildDirs) {
+        out.push({
+          id: `skill:${redactSecrets(d.name).slice(0, 40)}`,
+          name: redactSecrets(d.name).slice(0, 60),
+          kind: "skill",
+          ...(internalOnly ? { internal_only: true } : {}),
+          enabled: true,
+          controllable: true,
+          scope: "per_turn",
+        });
+      }
+    }
+  };
+  walk(dirPath, 0);
+  return out;
+}
+
+function listPluginSkillDirEntries(pluginsRoot) {
+  try {
+    const st = lstatSync(pluginsRoot);
+    if (!st.isDirectory() || st.isSymbolicLink()) return [];
+    const out = [];
+    for (const d of readdirSync(pluginsRoot, { withFileTypes: true })) {
+      if (!d.isDirectory() || d.isSymbolicLink() || d.name.startsWith(".")) continue;
+      out.push(...listSkillDirEntries(join(pluginsRoot, d.name, "skills")));
+      if (out.length >= 40) break;
+    }
+    return out.slice(0, 40);
+  } catch {
+    return [];
+  }
+}
+
+function listCommandFileEntries(dirPath) {
+  try {
+    const st = lstatSync(dirPath);
+    if (!st.isDirectory() || st.isSymbolicLink()) return [];
+    return readdirSync(dirPath, { withFileTypes: true })
+      .filter((d) => d.isFile() && !d.isSymbolicLink() && !d.name.startsWith(".") && /\.(md|toml)$/i.test(d.name))
+      .slice(0, 30)
+      .map((d) => {
+        const stem = d.name.replace(/\.(md|toml)$/i, "");
+        const desc = readFrontmatterDescription(join(dirPath, d.name));
+        return {
+          id: `cmd:${redactSecrets(stem).slice(0, 40)}`,
+          name: redactSecrets(stem).slice(0, 60),
+          kind: "command",
+          ...(desc ? { description: desc } : {}),
+          enabled: true,
+          controllable: true,
+          scope: "per_turn",
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+function dedupePlugins(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    if (!item || !item.id || !item.name) continue;
+    const key = `${item.kind}:${item.name.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 function sanitizeHooksList(hooksObj, isJynxCheck) {
@@ -2063,9 +1794,7 @@ export function readCliVersion(packageJsonPath = join(__dirname, "package.json")
   return ver || CLI_VERSION;
 }
 
-/** Detects the installed hook version from ~/.jynx/hook.mjs by matching `HOOK_VERSION = "..."`. */
-export function detectInstalledHookVersion(home = homedir()) {
-  const hookPath = join(home, ".jynx", "hook.mjs");
+function readHookVersionFromFile(hookPath) {
   try {
     const st = assertNotSymlink(hookPath);
     if (!st || !st.isFile()) return null;
@@ -2084,6 +1813,24 @@ export function detectInstalledHookVersion(home = homedir()) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Detects the installed hook version from `~/.jynx/hook.mjs` (or Antigravity's staged guard-hook).
+ * When `harnessId` is provided, returns `null` for harnesses without native hook support.
+ */
+export function detectInstalledHookVersion(home = homedir(), harnessId = "") {
+  const canonical = harnessId ? canonicalHarnessId(harnessId) || String(harnessId).trim().toLowerCase() : "";
+  if (canonical) {
+    const spec = getHarness(canonical);
+    if (!spec?.capabilities?.hasNativeHooks) return null;
+  }
+  const primary = readHookVersionFromFile(join(home, ".jynx", "hook.mjs"));
+  if (primary) return primary;
+  if (canonical === "antigravity") {
+    return readHookVersionFromFile(join(home, ".gemini", "config", "sidecars", "jynx-voice-listener", "guard-hook.mjs"));
+  }
+  return null;
 }
 
 const EFFORT_TOKEN_RE = /^[a-zA-Z0-9._-]{1,32}$/;
@@ -2610,21 +2357,12 @@ function addUniqueModel(map, entry) {
  * setting `controllable: true` on projects ONLY when matched to user-approved folders.
  */
 export function discoverHarnessCapabilities(
-  harnessId,
+  rawHarnessId,
   { home = homedir(), plat = platform(), discoveredCwds = [], now = Date.now(), packageJsonPath, liveAntigravityModels = null } = {},
 ) {
-  const displayNames = {
-    claude: "Claude Code",
-    antigravity: "Antigravity",
-    codex: "Codex",
-    "grok-build": "Grok Build",
-    gemini: "Gemini CLI",
-    opencode: "OpenCode",
-    vscode: "VS Code Copilot",
-    cline: "Cline",
-    roo: "Roo Code",
-    windsurf: "Windsurf",
-  };
+  const harnessId = canonicalHarnessId(rawHarnessId) || String(rawHarnessId || "").trim().toLowerCase();
+  const harnessSpec = getHarness(harnessId);
+  const caps = harnessSpec?.capabilities || {};
 
   const approvedProjects = loadApprovedProjectsSafe(home);
   const approvedByRealPath = new Map(approvedProjects.map((p) => [p.realPath, p]));
@@ -2710,6 +2448,9 @@ export function discoverHarnessCapabilities(
       );
     }
     models = [...modelMap.values()].slice(0, 40);
+    const claudeDefaultPerm = ["default", "acceptEdits", "plan", "auto"].includes(settings?.permissions?.defaultMode)
+      ? settings.permissions.defaultMode
+      : "default";
     modes = [
       {
         id: "plan_mode",
@@ -2719,12 +2460,55 @@ export function discoverHarnessCapabilities(
         controllable: true,
         scope: "per_turn",
       },
+      {
+        id: "permissions",
+        label: "Permissions",
+        kind: "select",
+        options: ["default", "acceptEdits", "plan", "auto"],
+        option_details: [
+          {
+            id: "default",
+            label: "Ask Permissions",
+            description: "Ask before editing files or running shell commands.",
+            icon: "lock",
+            is_unrestricted: false,
+          },
+          {
+            id: "acceptEdits",
+            label: "Accept Edits",
+            description: "Auto-accept file edits; ask before running commands.",
+            icon: "checkmark.shield",
+            is_unrestricted: false,
+          },
+          {
+            id: "plan",
+            label: "Plan Mode",
+            description: "Read-only planning; ask before making any changes.",
+            icon: "lock.shield",
+            is_unrestricted: false,
+          },
+          {
+            id: "auto",
+            label: "Auto",
+            description: "Let Claude approve safe edits and commands automatically.",
+            icon: "exclamationmark.shield",
+            is_unrestricted: true,
+          },
+        ],
+        default_value: claudeDefaultPerm,
+        controllable: true,
+        scope: "new_session",
+      },
     ];
-    plugins = [
+    plugins = dedupePlugins([
       ...sanitizeMcpServerNames(claudeJson.mcpServers),
+      ...listCommandFileEntries(join(home, ".claude", "commands")),
+      { id: "cmd:plan", name: "plan", kind: "command", description: "Plan carefully before making changes.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:compact", name: "compact", kind: "command", description: "Compact conversation history to free up context.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:review", name: "review", kind: "command", description: "Review recent code changes for issues.", enabled: true, controllable: true, scope: "per_turn" },
       ...listSkillDirEntries(join(home, ".claude", "skills")),
       ...listSkillDirEntries(join(home, ".agents", "skills")),
-    ];
+    ]);
     hooks = sanitizeHooksList(settings.hooks, (_ev, val) => JSON.stringify(val).includes(".jynx"));
   } else if (harnessId === "antigravity") {
     const mcp = readJsonNoSymlink(join(home, ".gemini", "config", "mcp_config.json")) || {};
@@ -2826,11 +2610,25 @@ export function discoverHarnessCapabilities(
     if (models.length > 0 && !models.some((m) => m.is_default)) {
       models[0].is_default = true;
     }
+    // Note: Antigravity's ConversationService/CreateConversation and agentapi do not yet expose
+    // a permissions parameter; omit `permissions` from modes so Jynx never shows a no-op shield.
 
-    plugins = [
+    plugins = dedupePlugins([
       ...sanitizeMcpServerNames(mcp.mcpServers),
+      ...listInstalledPluginEntries(join(home, ".gemini", "config", "plugins")),
+      { id: "cmd:goal", name: "goal", kind: "command", description: "Run until the specified goal is completely finished.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:schedule", name: "schedule", kind: "command", description: "Run an instruction on a recurring schedule or timer.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:browser", name: "browser", kind: "command", description: "Invoke a browser agent for web tasks.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:plan", name: "plan", kind: "command", description: "Plan carefully before executing a complex task.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:grill-me", name: "grill-me", kind: "command", description: "Interview me to align on a plan and design decisions.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:teamwork", name: "teamwork", kind: "command", description: "Invoke a team of agents to autonomously tackle a project.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:learn", name: "learn", kind: "command", description: "Persist a correction or setup behavior for future tasks.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:boost", name: "boost", kind: "command", description: "Use deep thinking and rigorous verification for complex work.", enabled: true, controllable: true, scope: "per_turn" },
+      { id: "cmd:compact", name: "compact", kind: "command", description: "Summarize conversation context to free up the window.", enabled: true, controllable: true, scope: "per_turn" },
       ...listSkillDirEntries(join(home, ".gemini", "config", "skills")),
-    ];
+      ...listPluginSkillDirEntries(join(home, ".gemini", "config", "plugins")),
+      ...listSkillDirEntries(join(home, ".gemini", "antigravity", "builtin", "skills"), 3, { internalOnly: true }),
+    ]);
     hooks = sanitizeHooksList(agHooks, (ev, val) => ev.includes("jynx") || JSON.stringify(val).includes("jynx"));
   } else if (harnessId === "codex") {
     const tomlPath = join(home, ".codex", "config.toml");
@@ -2870,12 +2668,60 @@ export function discoverHarnessCapabilities(
       );
     }
     models = [...modelMap.values()].slice(0, 40);
+    const codexSandboxMatch = rawToml.match(/^\s*sandbox_mode\s*=\s*["']([^"']+)["']/m);
+    const codexApprovalMatch = rawToml.match(/^\s*approval_policy\s*=\s*["']([^"']+)["']/m);
+    const codexSandbox = String(codexSandboxMatch?.[1] || "").trim().toLowerCase();
+    const codexApproval = String(codexApprovalMatch?.[1] || "").trim().toLowerCase();
+    const codexDefaultPerm =
+      codexSandbox === "read-only"
+        ? "read-only"
+        : codexApproval === "on-failure" || codexApproval === "never"
+          ? "full-auto"
+          : "on-request";
+    modes = [
+      {
+        id: "permissions",
+        label: "Permissions",
+        kind: "select",
+        options: ["on-request", "full-auto", "read-only"],
+        option_details: [
+          {
+            id: "on-request",
+            label: "Request Review",
+            description: "Ask before running commands outside the workspace sandbox.",
+            icon: "lock",
+            is_unrestricted: false,
+          },
+          {
+            id: "full-auto",
+            label: "Full Auto",
+            description: "Auto-approve edits and commands inside the workspace sandbox.",
+            icon: "exclamationmark.shield",
+            is_unrestricted: true,
+          },
+          {
+            id: "read-only",
+            label: "Read Only",
+            description: "Inspect files only; no edits or shell writes.",
+            icon: "lock.shield",
+            is_unrestricted: false,
+          },
+        ],
+        default_value: codexDefaultPerm,
+        controllable: true,
+        scope: "new_session",
+      },
+    ];
     const mcpNames = [];
     for (const m of rawToml.matchAll(/^\s*\[mcp_servers\.([^\]]+)\]/gm)) {
       const name = redactSecrets(m[1].trim()).slice(0, 60);
       if (name) mcpNames.push({ id: `mcp:${name}`, name, kind: "mcp", enabled: true });
     }
-    plugins = [...mcpNames, ...listSkillDirEntries(join(home, ".codex", "skills"))];
+    plugins = dedupePlugins([
+      ...mcpNames,
+      ...listCommandFileEntries(join(home, ".codex", "prompts")),
+      ...listSkillDirEntries(join(home, ".codex", "skills")),
+    ]);
     if (/^\s*notify\s*=/m.test(rawToml)) {
       hooks.push({
         event: "notify",
@@ -2941,10 +2787,11 @@ export function discoverHarnessCapabilities(
       );
     }
     models = [...modelMap.values()].slice(0, 40);
-    plugins = [
+    plugins = dedupePlugins([
       ...sanitizeMcpServerNames(mcp.mcpServers),
+      ...listCommandFileEntries(join(home, ".cursor", "commands")),
       ...listSkillDirEntries(join(home, ".cursor", "skills")),
-    ];
+    ]);
     hooks = sanitizeHooksList(cursorHooks.hooks, (_ev, val) => JSON.stringify(val).includes(".jynx"));
   } else if (harnessId === "gemini") {
     const settings = readJsonNoSymlink(join(home, ".gemini", "settings.json")) || {};
@@ -2976,10 +2823,47 @@ export function discoverHarnessCapabilities(
       );
     }
     models = [...modelMap.values()].slice(0, 40);
-    plugins = [
-      ...sanitizeMcpServerNames(settings.mcpServers),
-      ...listSkillDirEntries(join(home, ".gemini", "skills")),
+    const rawGeminiPerm = String(settings.approvalMode || settings.security?.approvalMode || "").trim();
+    const geminiDefaultPerm = ["default", "auto_edit", "plan"].includes(rawGeminiPerm) ? rawGeminiPerm : "default";
+    modes = [
+      {
+        id: "permissions",
+        label: "Permissions",
+        kind: "select",
+        options: ["default", "auto_edit", "plan"],
+        option_details: [
+          {
+            id: "default",
+            label: "Request Review",
+            description: "Ask before editing files or running shell commands.",
+            icon: "lock",
+            is_unrestricted: false,
+          },
+          {
+            id: "auto_edit",
+            label: "Auto Edit",
+            description: "Auto-approve file edits; ask before running commands.",
+            icon: "checkmark.shield",
+            is_unrestricted: false,
+          },
+          {
+            id: "plan",
+            label: "Plan Mode",
+            description: "Read-only research and planning without making changes.",
+            icon: "lock.shield",
+            is_unrestricted: false,
+          },
+        ],
+        default_value: geminiDefaultPerm,
+        controllable: true,
+        scope: "new_session",
+      },
     ];
+    plugins = dedupePlugins([
+      ...sanitizeMcpServerNames(settings.mcpServers),
+      ...listCommandFileEntries(join(home, ".gemini", "commands")),
+      ...listSkillDirEntries(join(home, ".gemini", "skills")),
+    ]);
     hooks = sanitizeHooksList(settings.hooks, (_ev, val) => JSON.stringify(val).includes(".jynx"));
   } else if (harnessId === "opencode") {
     const cfg = readJsonNoSymlink(join(home, ".config", "opencode", "opencode.json")) || {};
@@ -3177,31 +3061,23 @@ export function discoverHarnessCapabilities(
   }
 
   const cliVersion = readCliVersion(packageJsonPath);
-  const hookVersion = detectInstalledHookVersion(home);
+  const hookVersion = caps.hasNativeHooks ? detectInstalledHookVersion(home, harnessId) : null;
 
   const rawManifest = {
     schema_version: 1,
     harness_id: harnessId,
-    display_name: displayNames[harnessId] || harnessId,
-    supports_history_sync: true,
-    supports_remote_launch: [
-      "claude",
-      "antigravity",
-      "codex",
-      "grok-build",
-      "gemini",
-      "opencode",
-      "windsurf",
-      "vscode",
-      "cline",
-      "roo",
-    ].includes(harnessId),
+    display_name: getHarnessDisplayName(harnessId),
+    supports_history_sync: Boolean(caps.hasLocalHistorySync),
+    supports_remote_launch: Boolean(caps.supportsRemoteLaunch),
+    owns_session_lifecycle: Boolean(caps.ownsSessionLifecycle),
+    is_remote_mcp_only: Boolean(caps.isRemoteMcpOnly),
+    supports_attachments: Boolean(caps.supportsAttachments),
     ...(cliVersion ? { cli_version: cliVersion } : {}),
     ...(hookVersion ? { hook_version: hookVersion } : {}),
     models,
     modes,
     projects: [...projectsMap.values()].slice(0, 25),
-    plugins: plugins.slice(0, 40),
+    plugins: plugins.slice(0, 80),
     hooks: hooks.slice(0, 32),
     automations,
     updated_at: now,
@@ -3252,6 +3128,216 @@ function formatTurnForWire(turn, e2eePublicKey) {
     created_at: turn.created_at,
     source: turn.source,
   };
+}
+
+function harnessStorageRoot(harnessId, home, plat) {
+  switch (harnessId) {
+    case "claude":
+      return join(home, ".claude", "projects");
+    case "antigravity":
+      return join(home, ".gemini", "antigravity", "brain");
+    case "codex":
+      return join(home, ".codex", "sessions");
+    case "grok-build":
+      return join(home, ".cursor", "projects");
+    case "gemini":
+      return join(home, ".gemini", "tmp");
+    case "opencode":
+      return join(home, ".local", "share", "opencode", "storage", "message");
+    case "vscode":
+      return join(vsCodeUserDir(home, plat), "workspaceStorage");
+    case "cline":
+      return join(vsCodeUserDir(home, plat), "globalStorage", "saoudrizwan.claude-dev", "tasks");
+    case "roo":
+      return join(vsCodeUserDir(home, plat), "globalStorage", "rooveterinaryinc.roo-cline", "tasks");
+    case "windsurf":
+      return join(home, ".codeium", "windsurf", "cascade");
+    default:
+      return "";
+  }
+}
+
+function findMatchingJsonlInDir(rootDir, targetBasename, externalId, maxDepth = 5) {
+  if (!existsSync(rootDir)) return null;
+  const files = listRecentFiles(rootDir, {
+    maxDepth,
+    filter: (_full, name) => name.endsWith(".jsonl"),
+    limit: 200,
+  });
+  for (const f of files) {
+    const base = basename(f.path);
+    if (targetBasename && base === targetBasename) return f.path;
+    if (externalId && base.includes(externalId)) return f.path;
+  }
+  return null;
+}
+
+function readOpenCodeSessionArchivedState(home, sessionId) {
+  if (!sessionId) return { found: false, archived: false, archivedAt: 0 };
+  const sessionRoot = join(home, ".local", "share", "opencode", "storage", "session");
+  if (!existsSync(sessionRoot)) return { found: false, archived: false, archivedAt: 0 };
+  try {
+    const dirs = readdirSync(sessionRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
+    for (const d of dirs) {
+      const candidate = join(sessionRoot, d.name, `${sessionId}.json`);
+      if (!existsSync(candidate)) continue;
+      const doc = readJsonNoSymlink(candidate);
+      if (!doc || typeof doc !== "object") continue;
+      const archivedTs = Number(doc?.time?.archived || 0);
+      const isArchived = doc?.archived === true || (Number.isFinite(archivedTs) && archivedTs > 0);
+      return { found: true, archived: isArchived, archivedAt: archivedTs > 0 ? archivedTs : 0 };
+    }
+  } catch {
+    // Ignore unreadable opencode session metadata.
+  }
+  return { found: false, archived: false, archivedAt: 0 };
+}
+
+function readClaudeArchivedSessionIds(home) {
+  const archivedIds = new Set();
+  const projectsDir = join(home, ".claude", "projects");
+  if (!existsSync(projectsDir)) return archivedIds;
+  try {
+    const dirs = readdirSync(projectsDir, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
+    for (const d of dirs.slice(0, 60)) {
+      const idxPath = join(projectsDir, d.name, "sessions-index.json");
+      if (!existsSync(idxPath)) continue;
+      const doc = readJsonNoSymlink(idxPath);
+      const entries = Array.isArray(doc?.entries) ? doc.entries : Array.isArray(doc) ? doc : [];
+      for (const e of entries) {
+        if (!e || typeof e !== "object") continue;
+        if (e.archived === true || e.isArchived === true) {
+          const sid = String(e.sessionId || e.id || "").trim();
+          if (sid) archivedIds.add(sid);
+        }
+      }
+    }
+  } catch {
+    // Non-fatal.
+  }
+  return archivedIds;
+}
+
+/**
+ * Detects harness-originated session archives, unarchives, and deletions by comparing
+ * previously synced cursor entries against the local harness storage on disk.
+ */
+export function detectHarnessSessionLifecycle({ harness, home, plat, cursorDoc, now = Date.now() }) {
+  const root = harnessStorageRoot(harness, home, plat);
+  if (!root || !existsSync(root)) {
+    return { events: [], cursorOps: [], registryOps: [] };
+  }
+
+  const events = [];
+  const cursorOps = [];
+  const registryOps = [];
+  const claudeArchivedIds = harness === "claude" ? readClaudeArchivedSessionIds(home) : null;
+
+  for (const [fPath, cur] of Object.entries(cursorDoc.files || {})) {
+    if (!cur || typeof cur !== "object") continue;
+    const sessionName = String(cur.sessionName || "").trim();
+    const externalId = String(cur.externalId || "").trim();
+    if (!sessionName && !externalId) continue;
+
+    const fileExists = existsSync(fPath);
+    if (!fileExists) {
+      if (harness === "codex") {
+        const base = basename(fPath);
+        if (cur.archived) {
+          const activeMatch = findMatchingJsonlInDir(join(home, ".codex", "sessions"), base, externalId);
+          if (activeMatch) {
+            events.push({ action: "unarchive", ...(sessionName ? { session: sessionName } : {}), ...(externalId ? { external_id: externalId } : {}), at: now });
+            cursorOps.push({ type: "move", from: fPath, to: activeMatch, patch: { archived: false } });
+            if (externalId) registryOps.push({ action: "unarchive", tool: harness, id: externalId });
+            continue;
+          }
+        } else {
+          const archivedMatch = findMatchingJsonlInDir(join(home, ".codex", "archived_sessions"), base, externalId);
+          if (archivedMatch) {
+            events.push({ action: "archive", ...(sessionName ? { session: sessionName } : {}), ...(externalId ? { external_id: externalId } : {}), at: now });
+            cursorOps.push({ type: "move", from: fPath, to: archivedMatch, patch: { archived: true } });
+            if (externalId) registryOps.push({ action: "archive", tool: harness, id: externalId });
+            continue;
+          }
+        }
+      }
+      events.push({
+        action: "delete",
+        ...(sessionName ? { session: sessionName } : {}),
+        ...(externalId ? { external_id: externalId } : {}),
+        at: now,
+      });
+      cursorOps.push({ type: "delete", from: fPath });
+      if (externalId) registryOps.push({ action: "delete", tool: harness, id: externalId });
+      continue;
+    }
+
+    if (harness === "opencode" && externalId) {
+      const state = readOpenCodeSessionArchivedState(home, externalId);
+      if (state.found) {
+        if (state.archived && !cur.archived) {
+          events.push({
+            action: "archive",
+            ...(sessionName ? { session: sessionName } : {}),
+            external_id: externalId,
+            at: state.archivedAt || now,
+          });
+          cursorOps.push({ type: "patch", from: fPath, patch: { archived: true } });
+          registryOps.push({ action: "archive", tool: harness, id: externalId });
+        } else if (!state.archived && cur.archived) {
+          events.push({
+            action: "unarchive",
+            ...(sessionName ? { session: sessionName } : {}),
+            external_id: externalId,
+            at: now,
+          });
+          cursorOps.push({ type: "patch", from: fPath, patch: { archived: false } });
+          registryOps.push({ action: "unarchive", tool: harness, id: externalId });
+        }
+      }
+    } else if (harness === "claude" && externalId && claudeArchivedIds) {
+      const isArch = claudeArchivedIds.has(externalId);
+      if (isArch && !cur.archived) {
+        events.push({
+          action: "archive",
+          ...(sessionName ? { session: sessionName } : {}),
+          external_id: externalId,
+          at: now,
+        });
+        cursorOps.push({ type: "patch", from: fPath, patch: { archived: true } });
+        registryOps.push({ action: "archive", tool: harness, id: externalId });
+      } else if (!isArch && cur.archived) {
+        events.push({
+          action: "unarchive",
+          ...(sessionName ? { session: sessionName } : {}),
+          external_id: externalId,
+          at: now,
+        });
+        cursorOps.push({ type: "patch", from: fPath, patch: { archived: false } });
+        registryOps.push({ action: "unarchive", tool: harness, id: externalId });
+      }
+    }
+  }
+
+  return { events, cursorOps, registryOps };
+}
+
+async function postSessionLifecycleEvents(conn, events, fetchImpl) {
+  if (!Array.isArray(events) || events.length === 0) return true;
+  try {
+    const res = await fetchImpl(`${conn.origin}/v1/agent/sessions/lifecycle`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${conn.key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ events: events.slice(0, 100) }),
+      signal: AbortSignal.timeout(6_000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 async function postHistoryBatches(conn, sessionPayload, turns, fetchImpl) {
@@ -3309,7 +3395,7 @@ async function postHistoryBatches(conn, sessionPayload, turns, fetchImpl) {
  * or across recent local transcripts during a sweep).
  */
 export async function syncHarnessHistory({
-  harness,
+  harness: rawHarness,
   sessionId = "",
   session = "",
   previousSession = "",
@@ -3324,6 +3410,7 @@ export async function syncHarnessHistory({
   registryDoc = undefined,
   connection = undefined,
 } = {}) {
+  const harness = canonicalHarnessId(rawHarness) || String(rawHarness || "").trim().toLowerCase();
   if (!harness || !HARNESS_IDS.includes(harness)) {
     return { ok: false, reason: "unsupported_harness" };
   }
@@ -3403,9 +3490,9 @@ export async function syncHarnessHistory({
             ...(harness ? { harness } : {}),
           };
           const payload = {
-            session: safeSessionName.slice(0, 40),
+            session: safeSessionName.slice(0, 120),
             ...(item.externalId ? { external_id: item.externalId } : {}),
-            ...(previousSession && previousSession !== safeSessionName ? { previous_session: previousSession.slice(0, 40) } : {}),
+            ...(previousSession && previousSession !== safeSessionName ? { previous_session: previousSession.slice(0, 120) } : {}),
             ...(Object.keys(mergedMeta).length > 0 ? { meta: sanitizeCapabilitiesManifest(mergedMeta, home) } : {}),
           };
           const res = await postHistoryBatches(conn, payload, turnsWithSource, fetchImpl);
@@ -3433,8 +3520,63 @@ export async function syncHarnessHistory({
         }
       }
 
-      // Prune stale cursor file entries (> 14 days old or missing)
       const now = Date.now();
+      let lifecycleSynced = 0;
+
+      // Mirror harness-originated session archives, unarchives, and deletions to Jynx during sweeps.
+      if (source === "sweep" && !sessionId) {
+        const { events, cursorOps, registryOps } = detectHarnessSessionLifecycle({
+          harness,
+          home,
+          plat,
+          cursorDoc,
+          now,
+        });
+        if (events.length > 0) {
+          const ok = await postSessionLifecycleEvents(conn, events, fetchImpl);
+          if (ok) {
+            lifecycleSynced = events.length;
+            for (const op of cursorOps) {
+              const existing = cursorDoc.files[op.from];
+              if (!existing) continue;
+              if (op.type === "delete") {
+                delete cursorDoc.files[op.from];
+              } else if (op.type === "move") {
+                delete cursorDoc.files[op.from];
+                cursorDoc.files[op.to] = { ...existing, ...op.patch };
+              } else if (op.type === "patch") {
+                cursorDoc.files[op.from] = { ...existing, ...op.patch };
+              }
+            }
+            if (registryOps.length > 0) {
+              try {
+                updateSessionsRegistry(home, (regDoc) => {
+                  for (const op of registryOps) {
+                    const key = `${op.tool}:${op.id}`;
+                    const entry = regDoc.sessions?.[key];
+                    if (!entry) continue;
+                    if (op.action === "delete") {
+                      delete regDoc.sessions[key];
+                    } else if (op.action === "archive") {
+                      entry.archived = true;
+                      entry.archivedAt = now;
+                    } else if (op.action === "unarchive") {
+                      delete entry.archived;
+                      delete entry.archivedAt;
+                    }
+                  }
+                  return regDoc;
+                });
+              } catch {
+                // Non-fatal.
+              }
+            }
+            cursorDirty = true;
+          }
+        }
+      }
+
+      // Prune stale cursor file entries (> 14 days old or missing)
       for (const [fPath, cur] of Object.entries(cursorDoc.files)) {
         if (now - Number(cur?.mtimeMs || 0) > HISTORY_KEEP_MS * 2 && !existsSync(fPath)) {
           delete cursorDoc.files[fPath];
@@ -3442,11 +3584,19 @@ export async function syncHarnessHistory({
         }
       }
 
-      // Capabilities discovery + 24h heartbeat cache (background sweeps throttle re-scans when idle)
+      // Capabilities discovery + 24h heartbeat cache (background sweeps throttle re-scans when idle,
+      // but always bypass cooldown immediately after a local CLI or hook upgrade)
+      const supportsNativeHooks = Boolean(getHarness(harness)?.capabilities?.hasNativeHooks);
+      const currentCliVersion = readCliVersion() || null;
+      const currentHookVersion = supportsNativeHooks ? detectInstalledHookVersion(home, harness) || null : null;
+      const componentVersionChanged =
+        currentCliVersion !== (cursorDoc.last_cli_version ?? null) ||
+        currentHookVersion !== (cursorDoc.last_hook_version ?? null);
       const capHeartbeatStale = now - Number(cursorDoc.last_capabilities_at || 0) >= CAPABILITY_HEARTBEAT_MS;
       const capScanCooldownActive =
         source === "sweep" &&
         !force &&
+        !componentVersionChanged &&
         totalUploaded === 0 &&
         Boolean(cursorDoc.last_capabilities_hash) &&
         !capHeartbeatStale &&
@@ -3484,12 +3634,18 @@ export async function syncHarnessHistory({
               cursorDoc.last_capabilities_hash = capHash;
               cursorDoc.last_capabilities_at = now;
               cursorDoc.last_capabilities_scan_at = now;
+              cursorDoc.last_cli_version = currentCliVersion;
+              cursorDoc.last_hook_version = currentHookVersion;
               cursorDirty = true;
               capabilitiesUpdated = true;
             }
           } catch {
             // Non-fatal; retry on next sweep.
           }
+        } else if (componentVersionChanged) {
+          cursorDoc.last_cli_version = currentCliVersion;
+          cursorDoc.last_hook_version = currentHookVersion;
+          cursorDirty = true;
         }
       }
 
@@ -3503,6 +3659,7 @@ export async function syncHarnessHistory({
         harness,
         sessionsScanned: sessions.length,
         turnsUploaded: totalUploaded,
+        lifecycleSynced,
         capabilitiesUpdated,
       };
     },
@@ -3533,8 +3690,15 @@ export async function runHistorySyncSweep({
     lockPath,
     async () => {
       const registryDoc = readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
+      const normalizedHarnesses = [
+        ...new Set(
+          (Array.isArray(harnesses) ? harnesses : HARNESS_IDS)
+            .map((h) => canonicalHarnessId(h) || String(h || "").trim().toLowerCase())
+            .filter((h) => HARNESS_IDS.includes(h)),
+        ),
+      ];
       const targets = [];
-      for (const harness of harnesses) {
+      for (const harness of normalizedHarnesses) {
         const conn = resolveHarnessConnection(harness, { home, plat });
         if (!conn || conn.e2eeBlocked) continue;
         targets.push({ harness, conn });

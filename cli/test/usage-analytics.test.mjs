@@ -293,15 +293,18 @@ test("usage-analytics parses Antigravity, Codex, OpenCode, Cline/Roo, and activi
     assert.equal(report.byHarness.cline.costUsd, 1.4);
     assert.equal(report.byHarness.cline.inputTokens, 50_000);
 
-    // Cursor is strictly activity-only with ZERO fake tokens/dollars
-    const cursor = report.byHarness.cursor;
-    assert.equal(cursor.telemetryMode, "activity_only");
-    assert.equal(cursor.exactTokens, false);
-    assert.equal(cursor.turns, 2);
-    assert.equal(cursor.inputTokens, 0);
-    assert.equal(cursor.outputTokens, 0);
-    assert.equal(cursor.costUsd, 0);
-    assert.equal(cursor.modelMix["grok-4"], 2);
+    // Grok Build (Cursor) is strictly activity-only under canonical "grok-build" with ZERO fake tokens/dollars
+    const grokBuild = report.byHarness["grok-build"];
+    assert.ok(grokBuild);
+    assert.equal(grokBuild.displayName, "Grok Build");
+    assert.equal(grokBuild.telemetryMode, "activity_only");
+    assert.equal(grokBuild.exactTokens, false);
+    assert.equal(grokBuild.turns, 2);
+    assert.equal(grokBuild.inputTokens, 0);
+    assert.equal(grokBuild.outputTokens, 0);
+    assert.equal(grokBuild.costUsd, 0);
+    assert.equal(grokBuild.modelMix["grok-4"], 2);
+    assert.equal(report.byHarness.cursor, undefined);
 
     // ROI multiplier + Cache-Read Savings ($) + 365-day bucket
     assert.equal(report.roi.configured, true);

@@ -126,12 +126,20 @@ test("atKeyboard checks fresh <30s presence-cache.json desk_state before falling
     writePresenceCache("https://api.getjynx.app/mcp", true, true, "hook-test", now);
     assert.equal(readDeskPresenceCache(now)?.desk_state, "away");
 
-    // Fresh at_desk state -> returns true without invoking ioreg
+    // Fresh at_desk state with recent activity (<20s) -> returns true without invoking ioreg
     writeFileSync(
       join(tmp, "presence-cache.json"),
       JSON.stringify({ desk_state: "at_desk", idle_seconds: 2, desk_updated_at: now - 10_000 }),
     );
     assert.equal(atKeyboard(now, fakeIdle), true);
+    assert.equal(ioregCalls, 0);
+
+    // Fresh at_desk state but idle_seconds >= 20 (e.g. during 120s Mac Auto-Away grace window) -> returns false
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({ desk_state: "at_desk", idle_seconds: 31, desk_updated_at: now - 2_000 }),
+    );
+    assert.equal(atKeyboard(now, fakeIdle), false);
     assert.equal(ioregCalls, 0);
 
     // Stale >= 30s -> falls back to ioreg

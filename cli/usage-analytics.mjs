@@ -9,22 +9,19 @@
  */
 
 import {
-  chmodSync,
   closeSync,
-  constants,
   existsSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
-  readFileSync,
   readSync,
-  renameSync,
   statSync,
-  writeSync,
 } from "node:fs";
 import { homedir, platform } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { atomicWriteJsonSync, readJsonNoSymlink } from "./core/fs-atomic.mjs";
+import { vsCodeUserDir } from "./core/paths.mjs";
+import { getHarnessDisplayName, HARNESSES, normalizeHarnessId } from "./harnesses/registry.mjs";
 
 export const ANALYTICS_SCHEMA_VERSION = 1;
 const MAX_CHUNK_BYTES = 256 * 1024;
@@ -32,17 +29,9 @@ const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const MAX_STEP_GAP_MS = 5 * 60 * 1000;
 const DAYS_WINDOW = 365;
 
-export const HARNESS_DISPLAY_NAMES = {
-  claude: "Claude Code",
-  antigravity: "Antigravity",
-  codex: "Codex",
-  opencode: "OpenCode",
-  cline: "Cline",
-  roo: "Roo Code",
-  cursor: "Cursor / Grok Build",
-  vscode: "VS Code",
-  windsurf: "Windsurf",
-};
+export const HARNESS_DISPLAY_NAMES = Object.fromEntries(
+  HARNESSES.map((h) => [h.id, h.displayName]),
+);
 
 /**
  * Local API-equivalent pricing table (USD per 1,000,000 tokens).
@@ -83,7 +72,8 @@ export const MODEL_PRICING_PER_MILLION = {
   "grok-3": { input: 3.0, output: 15.0, cacheRead: 0.75, cacheWrite: 3.0 },
 };
 
-const DEFAULT_PRICING = { input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75 };
+/** Neutral fallback rate used only when a log omits model ID or uses an unrecognized model. */
+const DEFAULT_PRICING = { input: 2.0, output: 10.0, cacheRead: 0.25, cacheWrite: 2.5 };
 
 /** Normalizes any model identifier to its closest local pricing entry. */
 export function resolveModelPricing(rawModel) {
@@ -91,7 +81,7 @@ export function resolveModelPricing(rawModel) {
     .trim()
     .toLowerCase()
     .replace(/^[^/]+\//, "");
-  if (!s) return DEFAULT_PRICING;
+  if (!s || s === "unknown") return DEFAULT_PRICING;
   if (MODEL_PRICING_PER_MILLION[s]) return MODEL_PRICING_PER_MILLION[s];
   const cleaned = s.replace(/\./g, "-").replace(/-(?:20\d{6}|latest|low|medium|high|xhigh|max|thinking)$/g, "");
   if (MODEL_PRICING_PER_MILLION[cleaned]) return MODEL_PRICING_PER_MILLION[cleaned];
@@ -145,55 +135,11 @@ export function subscriptionsPath(home = homedir()) {
   return join(home, ".jynx", "subscriptions.json");
 }
 
-function vsCodeUserDir(home = homedir(), plat = platform(), env = process.env) {
-  if (plat === "darwin") return join(home, "Library", "Application Support", "Code", "User");
-  if (plat === "win32") return join(env?.APPDATA || join(home, "AppData", "Roaming"), "Code", "User");
-  return join(home, ".config", "Code", "User");
-}
-
 function safeLstat(p) {
   try {
     return lstatSync(p);
   } catch {
     return null;
-  }
-}
-
-function readJsonNoSymlink(p) {
-  try {
-    const st = safeLstat(p);
-    if (!st || st.isSymbolicLink() || !st.isFile()) return null;
-    const raw = readFileSync(p, "utf8").trim();
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function atomicWriteJson0600(targetPath, data) {
-  const dir = dirname(targetPath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Windows ignores POSIX mode bits.
-  }
-  const st = safeLstat(targetPath);
-  if (st?.isSymbolicLink()) {
-    throw new Error(`Refusing symlinked analytics file: ${targetPath}`);
-  }
-  const tmp = `${targetPath}.${process.pid}.${Math.random().toString(16).slice(2, 10)}.tmp`;
-  const fd = openSync(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
-  try {
-    writeSync(fd, `${JSON.stringify(data, null, 2)}\n`);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmp, targetPath);
-  try {
-    chmodSync(targetPath, 0o600);
-  } catch {
-    // Windows ignores POSIX mode bits.
   }
 }
 
@@ -220,15 +166,6 @@ function parseTimestampMs(raw, fallbackMs = Date.now()) {
   return fallbackMs;
 }
 
-function normalizeHarnessAlias(raw) {
-  const s = String(raw || "").trim().toLowerCase();
-  if (s === "claude-code" || s === "claude_code") return "claude";
-  if (s === "grok-build" || s === "grok_build" || s === "cursor-agent") return "cursor";
-  if (s === "roo-code" || s === "roo_code") return "roo";
-  if (s === "vs-code" || s === "copilot") return "vscode";
-  return s;
-}
-
 /**
  * Loads optional user subscription prices from `~/.jynx/subscriptions.json`.
  * Supports `{ "claude": 200, "codex": 20 }`, `{ "claude": { "name": "Claude Max", "monthlyUsd": 200 } }`,
@@ -241,16 +178,16 @@ export function loadSubscriptions(home = homedir(), override = null) {
     return { configured: false, totalMonthlyUsd: 0, byHarness: {}, plans: [] };
   }
   const addPlan = (harnessRaw, entry) => {
-    const harness = normalizeHarnessAlias(harnessRaw);
+    const harness = normalizeHarnessId(harnessRaw);
     if (!harness) return;
     if (typeof entry === "number" && Number.isFinite(entry) && entry >= 0) {
-      plans.push({ harness, name: HARNESS_DISPLAY_NAMES[harness] || harness, monthlyUsd: entry });
+      plans.push({ harness, name: getHarnessDisplayName(harness), monthlyUsd: entry });
     } else if (entry && typeof entry === "object") {
       const price = Number(entry.monthlyUsd ?? entry.monthly_usd ?? entry.monthlyPriceUsd ?? entry.priceUsd ?? entry.price ?? NaN);
       if (Number.isFinite(price) && price >= 0) {
         plans.push({
           harness,
-          name: String(entry.name || HARNESS_DISPLAY_NAMES[harness] || harness).trim(),
+          name: String(entry.name || getHarnessDisplayName(harness)).trim(),
           monthlyUsd: price,
         });
       }
@@ -997,7 +934,7 @@ function scanClineRooFiles(home, plat, cursorFiles) {
           continue;
         }
 
-        const model = String(payload.model || payload.apiModelId || payload.apiProtocol || "claude-sonnet-4-6").trim();
+        const model = String(payload.model || payload.apiModelId || "").trim() || "unknown";
         const costUsd =
           Number.isFinite(explicitCost) && explicitCost >= 0
             ? explicitCost
@@ -1045,13 +982,118 @@ function scanClineRooFiles(home, plat, cursorFiles) {
 }
 
 /**
+ * Scans Gemini CLI local session JSON files (`~/.gemini/tmp/<project>/chats/session-*.json`).
+ * Uses exact token counts when `tokens` or `usageMetadata` are recorded; falls back to
+ * `activity_only` (turns, duration, modelMix) without fabricating tokens or USD when absent.
+ */
+function scanGeminiCliFiles(home, cursorFiles) {
+  const root = join(home, ".gemini", "tmp");
+  if (!existsSync(root)) return [];
+  const files = walkMatchingFiles(root, {
+    maxDepth: 3,
+    filter: (full, name) => basename(dirname(full)) === "chats" && name.startsWith("session-") && name.endsWith(".json"),
+  });
+  const activePaths = [];
+
+  for (const f of files) {
+    activePaths.push(f.path);
+    const prev = cursorFiles[f.path];
+    if (prev && prev.harness === "gemini" && prev.ino === f.ino && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
+      continue;
+    }
+    const data = readJsonNoSymlink(f.path);
+    const messages = Array.isArray(data?.messages) ? data.messages : [];
+    if (messages.length === 0) continue;
+
+    const summary = emptyBucket();
+    const daily = {};
+    const models = {};
+    const modelMix = {};
+    let hasExactTokens = false;
+    let lastTs = 0;
+
+    for (const msg of messages) {
+      if (!msg || typeof msg !== "object") continue;
+      const role = String(msg.type || msg.role || "").toLowerCase();
+      const ts = parseTimestampMs(msg.timestamp ?? msg.createdAt ?? data?.startTime, f.mtimeMs);
+      let durationDelta = 0;
+      if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
+        durationDelta = ts - lastTs;
+      }
+      if (ts > lastTs) lastTs = ts;
+
+      if (role !== "gemini" && role !== "model" && role !== "assistant") continue;
+      const dayKey = toDayKey(ts, f.mtimeMs);
+      const rawModel = String(msg.model || data?.model || "").trim();
+      const model = rawModel || "unknown";
+      if (rawModel) modelMix[rawModel] = (modelMix[rawModel] || 0) + 1;
+
+      const tok = msg.tokens && typeof msg.tokens === "object" ? msg.tokens : null;
+      const meta = msg.usageMetadata && typeof msg.usageMetadata === "object" ? msg.usageMetadata : null;
+      const rawInput = Math.max(0, Number(tok?.input ?? meta?.promptTokenCount ?? 0));
+      const cacheReadTokens = Math.max(0, Number(tok?.cached ?? meta?.cachedContentTokenCount ?? 0));
+      const outputTokens = Math.max(0, Number(tok?.output ?? meta?.candidatesTokenCount ?? 0));
+      const thinkingTokens = Math.max(0, Number(tok?.thoughts ?? meta?.thoughtsTokenCount ?? 0));
+      const inputTokens = rawInput >= cacheReadTokens ? rawInput - cacheReadTokens : rawInput;
+
+      if (inputTokens + outputTokens + cacheReadTokens + thinkingTokens > 0) {
+        hasExactTokens = true;
+        const costUsd = estimateTokenCostUsd(model, {
+          inputTokens,
+          outputTokens,
+          cacheReadTokens,
+          cacheWriteTokens: 0,
+          thinkingTokens,
+        });
+        const cacheSavingsUsd = estimateCacheReadSavingsUsd(model, cacheReadTokens);
+        const delta = {
+          inputTokens,
+          outputTokens,
+          thinkingTokens,
+          cacheReadTokens,
+          cacheWriteTokens: 0,
+          costUsd,
+          cacheSavingsUsd,
+          turns: 1,
+          activeDurationMs: durationDelta,
+        };
+        addIntoBucket(summary, delta);
+        addIntoBucket(ensureNestedBucket(daily, dayKey), delta);
+        addIntoBucket(ensureNestedBucket(models, model), delta);
+      } else {
+        summary.turns += 1;
+        summary.activeDurationMs += durationDelta;
+        ensureNestedBucket(daily, dayKey).turns += 1;
+        ensureNestedBucket(daily, dayKey).activeDurationMs += durationDelta;
+      }
+    }
+
+    if (summary.turns === 0 && !hasExactTokens) continue;
+    cursorFiles[f.path] = {
+      harness: "gemini",
+      telemetryMode: hasExactTokens ? "exact" : "activity_only",
+      dev: f.dev,
+      ino: f.ino,
+      size: f.size,
+      mtimeMs: f.mtimeMs,
+      offset: f.size,
+      modelMix,
+      summary,
+      daily,
+      models: hasExactTokens ? models : {},
+    };
+  }
+  return activePaths;
+}
+
+/**
  * Scans verified local activity (turns, active duration, model mix) for harnesses that do not
- * expose exact token logs locally (Cursor, VS Code, Windsurf). NEVER fabricates token counts or USD.
+ * expose exact token logs locally (Grok Build / Cursor, VS Code Copilot, Windsurf). NEVER fabricates token counts or USD.
  */
 function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
   const activePaths = [];
 
-  // 1. Cursor agent-transcripts (*.jsonl / *.json)
+  // 1. Grok Build (Cursor) agent-transcripts (*.jsonl / *.json)
   const cursorDir = join(home, ".cursor", "projects");
   if (existsSync(cursorDir)) {
     const files = walkMatchingFiles(cursorDir, {
@@ -1061,7 +1103,7 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
     for (const f of files) {
       activePaths.push(f.path);
       const prev = cursorFiles[f.path];
-      if (prev && prev.harness === "cursor" && prev.ino === f.ino && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
+      if (prev && prev.harness === "grok-build" && prev.ino === f.ino && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
         continue;
       }
       const summary = emptyBucket();
@@ -1099,7 +1141,7 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
       }
 
       cursorFiles[f.path] = {
-        harness: "cursor",
+        harness: "grok-build",
         telemetryMode: "activity_only",
         dev: f.dev,
         ino: f.ino,
@@ -1237,7 +1279,14 @@ export function collectUsageAnalytics({
   const existing = !refresh ? readJsonNoSymlink(storePath) : null;
   const cursorFiles =
     existing && existing.version === ANALYTICS_SCHEMA_VERSION && existing.files && typeof existing.files === "object"
-      ? { ...existing.files }
+      ? Object.fromEntries(
+          Object.entries(existing.files).map(([filePath, rec]) => [
+            filePath,
+            rec && typeof rec === "object" && rec.harness
+              ? { ...rec, harness: normalizeHarnessId(rec.harness) }
+              : rec,
+          ]),
+        )
       : {};
 
   const seenPaths = new Set([
@@ -1246,6 +1295,7 @@ export function collectUsageAnalytics({
     ...scanCodexFiles(home, cursorFiles),
     ...scanOpenCodeFiles(home, cursorFiles),
     ...scanClineRooFiles(home, plat, cursorFiles),
+    ...scanGeminiCliFiles(home, cursorFiles),
     ...scanActivityOnlyHarnesses(home, plat, cursorFiles),
   ]);
 
@@ -1275,20 +1325,24 @@ export function collectUsageAnalytics({
     if (!map[harness]) {
       map[harness] = {
         harness,
-        displayName: HARNESS_DISPLAY_NAMES[harness] || harness,
+        displayName: getHarnessDisplayName(harness),
         telemetryMode,
         exactTokens: telemetryMode === "exact",
         sessions: 0,
         ...emptyBucket(),
         modelMix: {},
       };
+    } else if (telemetryMode === "exact" && map[harness].telemetryMode !== "exact") {
+      map[harness].telemetryMode = "exact";
+      map[harness].exactTokens = true;
     }
     return map[harness];
   };
 
   for (const rec of Object.values(cursorFiles)) {
     if (!rec || typeof rec !== "object") continue;
-    const h = rec.harness;
+    const h = normalizeHarnessId(rec.harness);
+    if (!h) continue;
     const mode = rec.telemetryMode === "activity_only" ? "activity_only" : "exact";
     const hAll = ensureHarnessObj(byHarnessAll, h, mode);
     hAll.sessions += 1;
@@ -1395,7 +1449,7 @@ export function collectUsageAnalytics({
     const prorated = monthlyUsd * monthScale;
     perHarnessRoi[h] = {
       harness: h,
-      displayName: HARNESS_DISPLAY_NAMES[h] || h,
+      displayName: getHarnessDisplayName(h),
       monthlyPlanUsd: roundUsd(monthlyUsd),
       windowPlanUsd: roundUsd(prorated),
       apiEquivalentUsd: roundUsd(winCost),
@@ -1433,10 +1487,10 @@ export function collectUsageAnalytics({
   };
 
   if (persist) {
-    atomicWriteJson0600(storePath, {
+    atomicWriteJsonSync(storePath, {
       ...report,
       files: cursorFiles,
-    });
+    }, 0o600);
   }
 
   return report;

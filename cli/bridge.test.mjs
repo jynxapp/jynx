@@ -581,6 +581,39 @@ test("stageBridgeRuntime copies session-history-sync.mjs and validateControlMeta
     assert.equal(validateControlMeta({ project_id: "unknown_proj" }, { approvedProjects: approved }).ok, false);
     assert.equal(validateControlMeta({ mode_values: { sandbox_mode: "danger-full-access" } }).ok, false);
     assert.equal(validateControlMeta({ mode_values: { permission_mode: "bypassPermissions" } }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "bypassPermissions" } }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "danger-full-access" } }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "yolo" } }).ok, false);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "turbo" } }).ok, true);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "request_review" } }).ok, true);
+    assert.equal(validateControlMeta({ mode_values: { permissions: "acceptEdits" } }).ok, true);
+
+    // buildLaunchCommand emits allowlisted interactive permission flags for Claude, Codex, and Gemini (including explicit default)
+    const claudeDefaultCmd = buildLaunchCommand(
+      { tool: "claude", project: approved[0], initialPrompt: "fix tests", controlMeta: { mode_values: { permissions: "default" } } },
+      "linux",
+    );
+    assert.ok(claudeDefaultCmd.includes("--permission-mode 'default' -- 'fix tests'"));
+    const claudeAcceptCmd = buildLaunchCommand(
+      { tool: "claude", project: approved[0], initialPrompt: "fix tests", controlMeta: { mode_values: { permissions: "acceptEdits" } } },
+      "linux",
+    );
+    assert.ok(claudeAcceptCmd.includes("--permission-mode 'acceptEdits' -- 'fix tests'"));
+    const codexAutoCmd = buildLaunchCommand(
+      { tool: "codex", project: approved[0], initialPrompt: "refactor", controlMeta: { mode_values: { permissions: "full-auto" } } },
+      "linux",
+    );
+    assert.ok(codexAutoCmd.includes("codex --full-auto -- 'refactor'"));
+    const geminiDefaultCmd = buildLaunchCommand(
+      { tool: "gemini", project: approved[0], initialPrompt: "plan it", controlMeta: { mode_values: { permissions: "default" } } },
+      "linux",
+    );
+    assert.ok(geminiDefaultCmd.includes("gemini --approval-mode 'default' -i 'plan it'"));
+    const geminiPlanCmd = buildLaunchCommand(
+      { tool: "gemini", project: approved[0], initialPrompt: "plan it", controlMeta: { mode_values: { permissions: "plan" } } },
+      "linux",
+    );
+    assert.ok(geminiPlanCmd.includes("gemini --approval-mode 'plan' -i 'plan it'"));
 
     // Accepts valid allowlisted model + approved project + safe plan_mode toggle
     const valid = validateControlMeta(
@@ -1018,13 +1051,81 @@ test("applyLocalSessionCommands archives, restores, and deletes local Claude ses
   }
 });
 
+test("applyLocalSessionCommands natively archives/unarchives Codex & OpenCode and cleans archived Codex + Cursor project transcripts on delete", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-native-arch-"));
+  try {
+    const jynxDir = join(tmp, ".jynx");
+    const codexSessDir = join(tmp, ".codex", "sessions", "2026", "12", "28");
+    const codexArchDir = join(tmp, ".codex", "archived_sessions");
+    const opencodeSessDir = join(tmp, ".local", "share", "opencode", "storage", "session", "proj-1");
+    const cursorTransDir = join(tmp, ".cursor", "projects", "demo", "agent-transcripts");
+    mkdirSync(jynxDir, { recursive: true });
+    mkdirSync(codexSessDir, { recursive: true });
+    mkdirSync(opencodeSessDir, { recursive: true });
+    mkdirSync(cursorTransDir, { recursive: true });
+
+    const codexFile = join(codexSessDir, "rollout-2026-12-28-codex-42.jsonl");
+    writeFileSync(codexFile, '{"type":"session_meta","payload":{"id":"codex-42"}}\n');
+    const opencodeFile = join(opencodeSessDir, "oc-42.json");
+    writeFileSync(opencodeFile, JSON.stringify({ id: "oc-42", time: { created: 1000 } }));
+    const cursorFile = join(cursorTransDir, "cur-42.jsonl");
+    writeFileSync(cursorFile, '{"role":"user","content":"hi"}\n');
+
+    const sessionsPath = join(jynxDir, "sessions.json");
+    writeFileSync(
+      sessionsPath,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          "codex:codex-42": { tool: "codex", id: "codex-42", name: "Codex Billing", updatedAt: 1000 },
+          "opencode:oc-42": { tool: "opencode", id: "oc-42", name: "OpenCode Fix", updatedAt: 1000 },
+          "grok-build:cur-42": { tool: "grok-build", id: "cur-42", name: "Cursor UI", updatedAt: 1000 },
+        },
+      }),
+    );
+
+    // 1. Archive Codex & OpenCode natively
+    applyLocalSessionCommands(
+      [
+        { id: "a1", action: "archive", agent_name: "Codex", session_name: "Codex Billing" },
+        { id: "a2", action: "archive", agent_name: "OpenCode", session_name: "OpenCode Fix" },
+      ],
+      { home: tmp, sessionsPath },
+    );
+    const codexArchivedPath = join(codexArchDir, "rollout-2026-12-28-codex-42.jsonl");
+    assert.equal(existsSync(codexFile), false);
+    assert.equal(existsSync(codexArchivedPath), true);
+    assert.ok(Number(JSON.parse(readFileSync(opencodeFile, "utf8"))?.time?.archived) > 0);
+
+    // 2. Unarchive OpenCode natively
+    applyLocalSessionCommands(
+      [{ id: "u1", action: "unarchive", agent_name: "OpenCode", session_name: "OpenCode Fix" }],
+      { home: tmp, sessionsPath },
+    );
+    assert.equal(JSON.parse(readFileSync(opencodeFile, "utf8"))?.time?.archived, undefined);
+
+    // 3. Delete archived Codex session and Cursor project transcript
+    applyLocalSessionCommands(
+      [
+        { id: "d1", action: "delete", agent_name: "Codex", session_name: "Codex Billing" },
+        { id: "d2", action: "delete", agent_name: "Grok Build", session_name: "Cursor UI" },
+      ],
+      { home: tmp, sessionsPath },
+    );
+    assert.equal(existsSync(codexArchivedPath), false);
+    assert.equal(existsSync(cursorFile), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test("SUPPORTED_AGENT_TOOLS includes all 11 harnesses with spoken parsing, cross-platform launch commands, and detection", () => {
   const ids = SUPPORTED_AGENT_TOOLS.map((t) => t.id);
   for (const expected of ["windsurf", "vscode", "cline", "roo", "claude-desktop"]) {
     assert.ok(ids.includes(expected), `missing ${expected}`);
   }
   assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "windsurf")?.displayName, "Windsurf");
-  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "vscode")?.displayName, "VS Code");
+  assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "vscode")?.displayName, "VS Code Copilot");
   assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "cline")?.displayName, "Cline");
   assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "roo")?.displayName, "Roo Code");
   assert.equal(SUPPORTED_AGENT_TOOLS.find((t) => t.id === "claude-desktop")?.displayName, "Claude Desktop");
@@ -1206,7 +1307,7 @@ test("remote [UPDATE_COMPONENTS] safely spawns npx without shell and re-runs swe
     assert.equal(controllerSpawnCalls[0].opts.shell, false);
     assert.equal(capPayloads.length, 1);
     assert.equal(capPayloads[0].hook_version, "0.7.0");
-    assert.equal(capPayloads[0].cli_version, "2.1.1");
+    assert.equal(capPayloads[0].cli_version, "2.2.0");
     assert.ok(tells.some((t) => t.spoken.includes("Updated Jynx hooks and CLI tools")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -1330,6 +1431,14 @@ test("control_meta.effort is strictly validated and safely dispatched across Cla
 
 test("bridge headless session-id persistence, --add-dir, canonical title, and attachment materialization", async () => {
   assert.equal(deriveCanonicalHeadlessTitle("[NEW_SESSION] Hey Claude, can you inspect the attached screenshots"), "Inspect the attached screenshots");
+  assert.equal(
+    deriveCanonicalHeadlessTitle("The session titles are still not good"),
+    "The session titles are still not good",
+  );
+  assert.equal(
+    deriveCanonicalHeadlessTitle("[NEW_SESSION] Start a new session and check why the chat header is overlapping the notch!"),
+    "Check why the chat header is overlapping the notch",
+  );
   const argsWithSessionId = buildHeadlessArguments({
     tool: "claude",
     prompt: "Check logs",

@@ -5,4 +5,4 @@ startCommand:
   configSchema:
     type: object
     properties: {}
-    description: Jynx authenticates automatically via OAuth 2.1 + PKCE using an 8-letter pairing code from the Jynx iOS app.
+    description: Jynx connects all 11 canonical coding harnesses (Claude Code, Antigravity, Codex, Grok Build / Cursor, Gemini CLI, OpenCode, Windsurf, VS Code Copilot, Cline, Roo Code, Claude Desktop) and any custom MCP client via OAuth 2.1 + PKCE using an 8-letter pairing code from the Jynx iOS app.

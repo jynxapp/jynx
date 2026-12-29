@@ -4,9 +4,19 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { answerMeaning, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, buildWorkspaceWriteAskPayload, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractDirectiveSessionName, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, HOOK_VERSION, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, isWorkspaceWriteAllowed, loadTurnCheckpoint, materializeAttachmentsForHooks, normalizeHookInvocation, parseGitNumstat, parseWorkspaceWriteDecision, plainText, readPresenceCache, redactSecrets, resolveHookConfig, resolveWorkspaceWriteScope, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, workspaceWriteRuleFor, writePresenceCache } from "./hook.mjs";
+import { fileURLToPath } from "node:url";
+import { stageCoreModules } from "./core/fs-atomic.mjs";
+import { answerMeaning, atKeyboardAsync, bashTargetsOutsideWorkspace, buildAgentSocketUrl, buildInteractiveQuestionAskPayload, buildPermissionVoiceFields, buildStopVoiceFields, buildWorkspaceWriteAskPayload, capDiffForSanitize, captureTurnCheckpoint, classifyToolActivity, compactionNotice, describeRequest, detectUsageAlert, encryptBoundedForPhone, encryptForPhone, evaluateSmartStatusUpdate, evaluateWatchdog, extractDirectiveSessionName, extractInteractiveQuestions, formatCheckpointWakeNote, formatDiffDigest, formatInteractiveAnswersDenyReason, formatPreToolDeny, gitDiffContext, HOOK_VERSION, isInteractiveQuestionTool, isOutsideWorkspace, isRisky, isUndoPhrase, isWorkspaceWriteAllowed, loadTurnCheckpoint, materializeAttachmentsForHooks, normalizeHookInvocation, parseGitNumstat, parseWorkspaceWriteDecision, plainText, readPresenceCache, redactSecrets, resolveHookConfig, resolveWorkspaceWriteScope, ruleFor, sanitizeDiffText, sessionName, spawnHistorySync, summaryLine, toolSignature, workingOn, workspaceWriteRuleFor, writePresenceCache } from "./hook.mjs";
+
+const CLI_DIR = dirname(fileURLToPath(import.meta.url));
+function stageHookCopy(dir) {
+  const hookCopy = join(dir, "hook.mjs");
+  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+  stageCoreModules(dir, CLI_DIR);
+  return hookCopy;
+}
 
 function runHook(hookPath, eventName, payload, configPath, extraEnv = {}) {
   return new Promise((resolve, reject) => {
@@ -153,18 +163,20 @@ test("finishing is said as what was done, in a sentence or two", () => {
 });
 
 test("a session's status is the opening of what it was asked", () => {
-  assert.equal(workingOn("Fix the login bug in `auth.ts` please"), "Working on: Fix the login bug in auth.ts please");
+  assert.equal(workingOn("Fix the login bug in `auth.ts` please"), "Fix the login bug in auth.ts please");
   assert.equal(workingOn(""), "Working");
   assert.equal(workingOn("yes"), "Thinking");
   assert.equal(workingOn("do it all"), "Thinking");
   assert.equal(workingOn("ok!"), "Thinking");
   const long = workingOn("word ".repeat(40));
-  assert.ok(long.length <= 80 && long.endsWith("\u2026"), long);
+  assert.ok(long.length <= 160 && long.endsWith("\u2026"), long);
 });
 
 test("PreCompact gives a warm heads-up for auto and manual context compaction", () => {
-  assert.equal(compactionNotice("jynx server", "auto"), "Heads up, Claude Code is auto-compacting context on jynx server.");
-  assert.equal(compactionNotice("jynx server", "manual"), "Heads up, Claude Code is compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "auto", "claude"), "Heads up, Claude Code is auto-compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "manual", "claude"), "Heads up, Claude Code is compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "auto", "gemini"), "Heads up, Gemini CLI is auto-compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "auto"), "Heads up, your coding agent is auto-compacting context on jynx server.");
 });
 
 test("detectUsageAlert flags rate limits, 5-hour caps, quotas, and provider overload", () => {
@@ -231,8 +243,7 @@ test("evaluateWatchdog detects stuck retry loops, high-burn turns, and respects 
 
 test("end-to-end: hook runs from a path with spaces, denies when stopped, negative-caches offline, and wakes on Listen", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx hook test "));
-  const hookCopy = join(dir, "hook.mjs");
-  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+  const hookCopy = stageHookCopy(dir);
   const configPath = join(dir, "config.json");
 
   let mode = "stopped";
@@ -298,8 +309,7 @@ test("end-to-end: hook runs from a path with spaces, denies when stopped, negati
 
 test("end-to-end: Stop escalates rate-limit errors urgently and PreToolUse alerts on stuck retry loop", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx-watchdog-e2e-"));
-  const hookCopy = join(dir, "hook.mjs");
-  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
+  const hookCopy = stageHookCopy(dir);
   const configPath = join(dir, "config.json");
 
   const tells = [];
@@ -449,9 +459,8 @@ test("describeRequest withholds sensitive-file diffs and sanitizeDiffText strips
 
 test("PermissionRequest redacts secrets in context.command and text even without E2EE", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx-hook-redact-"));
-  const hookCopy = join(dir, "hook.mjs");
+  const hookCopy = stageHookCopy(dir);
   const configPath = join(dir, "config.json");
-  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
 
   const asks = [];
   const server = createServer((req, res) => {
@@ -596,9 +605,8 @@ function attachMockAgentWebSocket(server, onConnection) {
 
 test("end-to-end: hook uses hibernatable /v1/agent/socket for Listen & PermissionRequest and gates offline PreToolUse", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx-hook-ws-"));
-  const hookCopy = join(dir, "hook.mjs");
+  const hookCopy = stageHookCopy(dir);
   const configPath = join(dir, "config.json");
-  copyFileSync(new URL("./hook.mjs", import.meta.url), hookCopy);
 
   const httpTools = [];
   const askArgs = [];
@@ -1009,11 +1017,11 @@ test("extractInteractiveQuestions and buildInteractiveQuestionAskPayload normali
 
 test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal options to Jynx and return user selection", async () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx-modal-"));
-  const hookPath = join(dir, "hook.mjs");
-  copyFileSync(new URL("./hook.mjs", import.meta.url), hookPath);
+  const hookPath = stageHookCopy(dir);
 
   const askCalls = [];
   let phoneLive = true;
+  let phoneConnected = true;
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -1023,14 +1031,16 @@ test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal opti
       const args = rpc.params?.arguments ?? {};
       let structuredContent = {};
       if (name === "presence") {
-        structuredContent = { phone_live: phoneLive, phone_connected: phoneLive, stopped: false };
+        structuredContent = { phone_live: phoneLive, phone_connected: phoneConnected, stopped: false };
       } else if (name === "ask") {
         askCalls.push(args);
+        const reachable = phoneLive || phoneConnected;
         structuredContent = {
           id: "q-modal-1",
-          status: phoneLive ? "answered" : "pending",
+          status: reachable ? "answered" : "pending",
           phone_live: phoneLive,
-          answer: phoneLive ? "SQLite" : null,
+          phone_connected: phoneConnected,
+          answer: reachable ? "SQLite" : null,
         };
       }
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -1098,8 +1108,48 @@ test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal opti
     assert.equal(ccOut.hookSpecificOutput.permissionDecision, "deny");
     assert.ok(ccOut.hookSpecificOutput.permissionDecisionReason.includes("SQLite"));
 
-    // 3. When Jynx is offline, hook outputs nothing so the normal desktop modal appears cleanly
+    // 3. Connected iPhone Session Chat (phone_live: false, phone_connected: true) even while at_desk still routes to Jynx
+    const prevIgnoreBeforeConnected = process.env.JYNX_IGNORE_IDLE;
+    delete process.env.JYNX_IGNORE_IDLE;
     phoneLive = false;
+    phoneConnected = true;
+    writeFileSync(
+      join(dir, "presence-cache.json"),
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/mcp`,
+        phone_live: false,
+        phone_connected: true,
+        desk_state: "at_desk",
+        idle_seconds: 1,
+        desk_updated_at: Date.now(),
+        at: Date.now(),
+        source: "test",
+      }),
+    );
+    const connectedDeskRes = await runHook(
+      hookPath,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-modal-connected-desk",
+        workspacePaths: ["/Users/me/billing-api"],
+        toolCall: {
+          name: "ask_question",
+          args: { questions: [{ question: "Which database?", options: ["(Recommended) PostgreSQL", "SQLite"] }] },
+        },
+      },
+      configPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
+    if (prevIgnoreBeforeConnected !== undefined) process.env.JYNX_IGNORE_IDLE = prevIgnoreBeforeConnected;
+    assert.equal(connectedDeskRes.status, 0);
+    const connectedDeskOut = JSON.parse(connectedDeskRes.stdout);
+    assert.equal(connectedDeskOut.decision, "deny");
+    assert.ok(connectedDeskOut.reason.includes("SQLite"));
+
+    // 4. When Jynx is offline, hook outputs nothing so the normal desktop modal appears cleanly
+    rmSync(join(dir, "presence-cache.json"), { force: true });
+    phoneLive = false;
+    phoneConnected = false;
     const offlineRes = await runHook(
       hookPath,
       "AntigravityAskQuestion",
@@ -1188,7 +1238,7 @@ test("classifyToolActivity maps Antigravity, Claude Code, Gemini, and Cursor too
 
   const cur = normalizeHookInvocation("afterFileEdit", { conversation_id: "c1", file_path: "/tmp/app.ts" });
   assert.equal(cur.harness, "grok-build");
-  assert.equal(cur.eventName, "PreToolUse");
+  assert.equal(cur.eventName, "PostToolUse");
   assert.equal(classifyToolActivity(cur.event.tool_name, cur.event.tool_input, cur.harness).doing, "Editing app.ts");
 });
 
@@ -1369,7 +1419,7 @@ test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPr
 });
 
 test("HOOK_VERSION is exported as a valid semver string", () => {
-  assert.equal(HOOK_VERSION, "0.8.1");
+  assert.equal(HOOK_VERSION, "0.9.0");
   assert.match(HOOK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
@@ -1639,13 +1689,39 @@ test("end-to-end: AntigravityPreTool routes out-of-workspace edits to Jynx with 
     assert.equal(askCalls.length, 4);
 
     // 5. Connected iPhone Session Chat (phone_live: false, phone_connected: true) still routes to Jynx
+    // even when Mac reports at_desk (idle_seconds: 1) and session was not phone-driven.
     presenceMode = { phone_live: false, phone_connected: true };
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/mcp`,
+        phone_live: false,
+        phone_connected: true,
+        desk_state: "at_desk",
+        idle_seconds: 1,
+        desk_updated_at: Date.now(),
+        at: Date.now(),
+        source: "test",
+      }),
+    );
     nextAnswer = "Allow this time";
-    const r7 = await runAgEdit("conv-5", fileA);
+    const r7 = await runHook(
+      hookPath,
+      "AntigravityPreTool",
+      {
+        conversationId: "conv-5",
+        workspacePaths: [activeWs],
+        cwd: activeWs,
+        toolCall: { name: "edit_file", args: { Path: fileA } },
+      },
+      cfgPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
     assert.deepEqual(JSON.parse(r7.stdout), { decision: "allow" });
     assert.equal(askCalls.length, 5);
 
     // 6. Fully offline (phone_live: false, phone_connected: false) falls back to force_ask without asking
+    rmSync(join(tmp, "presence-cache.json"), { force: true });
     presenceMode = { phone_live: false, phone_connected: false };
     const r8 = await runAgEdit("conv-6", fileA);
     const out8 = JSON.parse(r8.stdout);
@@ -1909,6 +1985,235 @@ test("security: hook blocks shell/env/symlink/redaction/diff-quote/config-symlin
     symlinkSync(realCfg, linkCfg);
     assert.throws(() => resolveHookConfig("", { home: tmp, configPath: linkCfg }), /config needs url and key/);
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("AntigravityPreInvocation passes session_id on status and never clears old renamed title", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ag-dedup-"));
+  const repoDir = join(tmp, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const convId = "4390ac5e-e422-474d-9a46-bdb53111b6f9";
+
+  // Seed previous prompt-derived title in name-<convId>.txt and updated AI title in sessions.json
+  writeFileSync(join(tmp, `name-${convId}.txt`), "The Jynx wake word");
+  writeFileSync(
+    join(tmp, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [`antigravity:${convId}`]: {
+          tool: "antigravity",
+          id: convId,
+          name: "Jynx Wake Word Functionality",
+          cwd: repoDir,
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+  );
+
+  const calls = [];
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    const tool = body?.params?.name;
+    calls.push({ tool, args: body?.params?.arguments || {} });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { structuredContent: { ok: true } } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "ag_dedup_key" }));
+  const hookPath = join(import.meta.dirname, "hook.mjs");
+
+  try {
+    const res = await runHook(
+      hookPath,
+      "AntigravityPreInvocation",
+      {
+        rootConversationId: convId,
+        workspacePaths: [repoDir],
+        lastUserInput: "The Jynx wake word only works when live",
+      },
+      cfgPath,
+    );
+    assert.equal(res.status, 0);
+    assert.equal(readFileSync(join(tmp, `name-${convId}.txt`), "utf8"), "Jynx Wake Word Functionality");
+
+    // Must NOT clear status on the old title (which would resurrect a duplicate session)
+    assert.equal(
+      calls.some((c) => c.tool === "status" && c.args.session === "The Jynx wake word"),
+      false,
+    );
+    // Must pass session_id on the active status call
+    const activeStatus = calls.find(
+      (c) => c.tool === "status" && c.args.session === "Jynx Wake Word Functionality" && c.args.resumed === true,
+    );
+    assert.ok(activeStatus, "expected active status call for renamed Antigravity session");
+    assert.equal(activeStatus.args.session_id, convId);
+    assert.equal(activeStatus.args.doing, "Thinking");
+  } finally {
+    srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity update_focus persists across PreInvocation steps and never echoes user prompt", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-ag-focus-sync-"));
+  const repoDir = join(tmp, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  const convId = "45dedf2b-47ae-4a5f-81ad-6c5893244f2c";
+
+  writeFileSync(
+    join(tmp, "sessions.json"),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [`antigravity:${convId}`]: {
+          tool: "antigravity",
+          id: convId,
+          name: "Jynx Workspace Boundary Guard Prompt",
+          cwd: repoDir,
+          updatedAt: Date.now(),
+        },
+      },
+    }),
+  );
+
+  const calls = [];
+  const srv = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+    const tool = body?.params?.name;
+    calls.push({ tool, args: body?.params?.arguments || {} });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (tool === "presence") {
+      // Even when phone is not actively connected, explicit update_focus must still sync
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { structuredContent: { stopped: false, phone_live: false, phone_connected: false } } }));
+      return;
+    }
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id ?? 1, result: { structuredContent: { ok: true } } }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const port = srv.address().port;
+  const cfgPath = join(tmp, "config.json");
+  writeFileSync(cfgPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "ag_focus_key" }));
+  const hookPath = join(import.meta.dirname, "hook.mjs");
+  const userPrompt = "i'm being asked to select in antigravity but nothing is showing in Jynx meaning i can't continue from Jynx";
+
+  try {
+    // Step 1: Turn starts with AntigravityPreInvocation -> sends "Thinking" (never echoes userPrompt)
+    const r1 = await runHook(
+      hookPath,
+      "AntigravityPreInvocation",
+      { rootConversationId: convId, workspacePaths: [repoDir], lastUserInput: userPrompt },
+      cfgPath,
+    );
+    assert.equal(r1.status, 0);
+    const statusAfterStart = calls.filter((c) => c.tool === "status");
+    assert.equal(statusAfterStart.length, 1);
+    assert.equal(statusAfterStart[0].args.doing, "Thinking");
+
+    // Step 2: Model calls update_focus -> mirrors exact harness focus label and preserves promptKey
+    const r2 = await runHook(
+      hookPath,
+      "AntigravityPreTool",
+      {
+        rootConversationId: convId,
+        workspacePaths: [repoDir],
+        toolCall: { name: "update_focus", args: { focus: "Investigating Workspace Boundary Guard and Antigravity selection sync" } },
+      },
+      cfgPath,
+    );
+    assert.equal(r2.status, 0);
+    const statusAfterFocus = calls.filter((c) => c.tool === "status");
+    assert.equal(statusAfterFocus.length, 2);
+    assert.equal(statusAfterFocus[1].args.doing, "Investigating Workspace Boundary Guard and Antigravity selection sync");
+
+    const guardAfterFocus = JSON.parse(readFileSync(join(tmp, `stop-${convId}.json`), "utf8"));
+    assert.equal(guardAfterFocus.promptKey, userPrompt);
+    assert.equal(guardAfterFocus.statusState.text, "Investigating Workspace Boundary Guard and Antigravity selection sync");
+    assert.equal(guardAfterFocus.statusState.phase, "explicit");
+
+    // Step 3: Next LLM step in same turn fires AntigravityPreInvocation again -> must NOT clobber focus status
+    const r3 = await runHook(
+      hookPath,
+      "AntigravityPreInvocation",
+      { rootConversationId: convId, workspacePaths: [repoDir], lastUserInput: userPrompt },
+      cfgPath,
+    );
+    assert.equal(r3.status, 0);
+    assert.equal(calls.filter((c) => c.tool === "status").length, 2, "must not send another status on same-turn PreInvocation");
+
+    const guardAfterSecondPre = JSON.parse(readFileSync(join(tmp, `stop-${convId}.json`), "utf8"));
+    assert.equal(guardAfterSecondPre.statusState.text, "Investigating Workspace Boundary Guard and Antigravity selection sync");
+
+    // Step 4: New user prompt starts a fresh turn -> sends "Thinking" again
+    const r4 = await runHook(
+      hookPath,
+      "AntigravityPreInvocation",
+      { rootConversationId: convId, workspacePaths: [repoDir], lastUserInput: "now run the tests" },
+      cfgPath,
+    );
+    assert.equal(r4.status, 0);
+    const statusAfterNewTurn = calls.filter((c) => c.tool === "status");
+    assert.equal(statusAfterNewTurn.length, 3);
+    assert.equal(statusAfterNewTurn[2].args.doing, "Thinking");
+  } finally {
+    srv.close();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("atKeyboardAsync honors fresh desk presence cache without spawning ioreg, and resolveHookConfig skips private key when requested", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-hook-perf-"));
+  const cfgPath = join(tmp, "config.json");
+  const prevCfg = process.env.JYNX_CONFIG;
+  const prevIgnore = process.env.JYNX_IGNORE_IDLE;
+  delete process.env.JYNX_IGNORE_IDLE;
+  process.env.JYNX_CONFIG = cfgPath;
+  writeFileSync(cfgPath, JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "ag_k", e2eePublicKey: "pub_k" }));
+  writeFileSync(join(tmp, "e2ee-private-key"), "priv_k_secret\n");
+
+  try {
+    // 1. resolveHookConfig({ includePrivateKey: false }) skips reading e2ee-private-key on hot tool hooks
+    const hotCfg = resolveHookConfig("claude", { home: tmp, configPath: cfgPath, includePrivateKey: false });
+    assert.equal(hotCfg.url, "https://api.getjynx.app/mcp");
+    assert.equal(hotCfg.e2eePublicKey, "pub_k");
+    assert.equal("e2eePrivateKey" in hotCfg, false);
+
+    const fullCfg = resolveHookConfig("claude", { home: tmp, configPath: cfgPath });
+    assert.equal(fullCfg.e2eePrivateKey, "priv_k_secret");
+
+    // 2. atKeyboardAsync short-circuits on fresh presence-cache.json without spawning ioreg
+    let ioregCalls = 0;
+    const fakeExecAsync = async () => {
+      ioregCalls += 1;
+      return { stdout: '"HIDIdleTime" = 0' };
+    };
+    const now = Date.now();
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", desk_state: "away", desk_updated_at: now - 5_000 }),
+    );
+    assert.equal(await atKeyboardAsync(now, fakeExecAsync), false);
+    assert.equal(ioregCalls, 0);
+
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", desk_state: "at_desk", idle_seconds: 3, desk_updated_at: now - 2_000 }),
+    );
+    assert.equal(await atKeyboardAsync(now, fakeExecAsync), true);
+    assert.equal(ioregCalls, 0);
+  } finally {
+    if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
+    else process.env.JYNX_CONFIG = prevCfg;
+    if (prevIgnore === undefined) delete process.env.JYNX_IGNORE_IDLE;
+    else process.env.JYNX_IGNORE_IDLE = prevIgnore;
     rmSync(tmp, { recursive: true, force: true });
   }
 });

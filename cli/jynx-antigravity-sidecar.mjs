@@ -96,16 +96,22 @@ function friendlyLiveSessionName(raw) {
   }
   let clean = s.replace(/[:,\-\u2013\u2014]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
-  clean = clean[0].toUpperCase() + clean.slice(1);
+  if (!/^[a-z][A-Z]/.test(clean)) {
+    clean = clean[0].toUpperCase() + clean.slice(1);
+  }
   if (clean.length <= 120) return clean;
   const cut = clean.slice(0, 120);
   const lastSpace = cut.lastIndexOf(" ");
   return (lastSpace >= 20 ? cut.slice(0, lastSpace) : cut).trim();
 }
 
+const JYNX_REQUEST_PREFIX_RE =
+  /^(?:request from jynx|mid-flight steering from jynx(?:\s*\([^)]*\))?|mid-flight steering from (?:the )?user via jynx(?:\s+airpods)?(?:\s*\([^)]*\))?|live voice request from the user via jynx(?:\s+airpods)?):\s*"?/i;
+
 function mapAntigravityConversation(c) {
-  const cleanedSummary = String(c.state?.summary || "")
-    .replace(/^live voice request from the user via jynx(?:\s+airpods)?:\s*"?/i, "")
+  const rawSummary = String(c.state?.summary || "");
+  const strippedSummary = rawSummary.replace(JYNX_REQUEST_PREFIX_RE, "");
+  const cleanedSummary = (strippedSummary !== rawSummary ? strippedSummary.replace(/"\s*$/, "") : rawSummary)
     .replace(/^\[NEW_SESSION\]\s*/i, "");
   const rawTitle = String(c.annotations?.title || cleanedSummary || "").replace(/\s+/g, " ").trim();
   const name = friendlyLiveSessionName(rawTitle || "Antigravity Chat");
@@ -209,7 +215,9 @@ function isRealWorkspaceCwd(cwd) {
 }
 
 function isVoiceSpawnedSummary(summary) {
-  return /^live voice request from the user via jynx/i.test(String(summary || "").trim());
+  return /^(?:request from jynx|mid-flight steering from jynx|mid-flight steering from (?:the )?user via jynx|live voice request from the user via jynx)\b/i.test(
+    String(summary || "").trim(),
+  );
 }
 
 /**
@@ -620,9 +628,10 @@ export async function syncLiveAntigravitySessions(
   for (const conv of live) {
     const entry = nextSessions[`antigravity:${conv.id}`];
     const syncName = entry?.name || conv.name;
+    const syncKey = normalizeName(syncName);
     nextKnown[conv.id] = { name: syncName, archived: false, updatedAt: conv.updatedAt };
-    if (seen.has(syncName)) continue;
-    seen.add(syncName);
+    if (!syncKey || seen.has(syncKey)) continue;
+    seen.add(syncKey);
     payload.push({
       name: syncName,
       external_id: conv.id,
@@ -640,9 +649,10 @@ export async function syncLiveAntigravitySessions(
     const agentChosen =
       prevReg?.agentNamed && prevReg?.name && !isPlaceholderSessionName(prevReg.name) ? prevReg.name : null;
     const syncName = agentChosen || (prevK?.name && !isPlaceholderSessionName(prevK.name) ? prevK.name : null) || conv.name;
+    const syncKey = normalizeName(syncName);
     nextKnown[conv.id] = { name: syncName, archived: true, updatedAt: conv.updatedAt };
-    if (seen.has(syncName) || archivedSeen.has(syncName)) continue;
-    archivedSeen.add(syncName);
+    if (!syncKey || seen.has(syncKey) || archivedSeen.has(syncKey)) continue;
+    archivedSeen.add(syncKey);
     archivedPayload.push({
       name: syncName,
       external_id: conv.id,
@@ -899,12 +909,12 @@ export function shortStatus(rawText) {
   return `working on ${capped}`;
 }
 
-/** Wraps the user's spoken words into a crisp prompt that guarantees a spoken Jynx reply back to AirPods. */
+/** Wraps a Jynx request into a crisp prompt that ensures progress and replies route back through Jynx. */
 export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, attachmentLines = [], { priority = "queue", handoffContext = "" } = {}) {
   const cleaned = String(rawText || "").replace(/^\[NEW_SESSION\]\s*/i, "").trim();
   const effectiveLabel = !isPlaceholderSessionName(sessionLabel) ? String(sessionLabel).trim() : "";
   const sessionHint = effectiveLabel
-    ? `Pass \`session: "${effectiveLabel}"\` on your Jynx tool calls so the user hears which session is replying.`
+    ? `Pass \`session: "${effectiveLabel}"\` on your Jynx tool calls so the user knows which session is replying.`
     : 'Pick a concise, speakable 2 to 4 word topic title summarizing the user\'s request (for example "Monthly User Cost", "Auth Login Fix", or "App Store Release"; never copy the raw opening words or add a "Voice:" prefix) and pass that exact title as `session` on all your `jynx.status`, `jynx.tell`, and `jynx.ask` calls.';
   const personaParts = [];
   if (persona?.personality) {
@@ -926,8 +936,8 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, att
       : [];
   const header =
     priority === "steer"
-      ? "Mid-flight steering from the user via Jynx AirPods (apply immediately):"
-      : "Live voice request from the user via Jynx AirPods:";
+      ? "Mid-flight steering from Jynx (apply immediately):"
+      : "Request from Jynx:";
   const handoffSection = handoffContext ? ["", "Session handoff context:", handoffContext] : [];
   return [
     header,
@@ -938,7 +948,7 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, att
     "Instructions:",
     "1. Call `jynx.status` with a brief 3 to 5 word progress label only on meaningful milestones or phase shifts (for example researching, editing files, building, or running tests), not on every rapid tool call. Status updates stay visual on the user's phone by default so they know what is happening without being interrupted.",
     "2. Complete the request thoroughly using your available tools (web search, browser, workspace files, MCP tools, or commands as needed).",
-    `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose that goes straight into the substance with zero filler openers (never start with "Heads up!", "Quick update!", or "Good news!"), never reads raw branch names or automation titles verbatim, includes brief natural context for what the update is about, and uses no markdown, backticks, bullet lists, raw URLs, or em-dashes so the user hears your answer cleanly in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
+    `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose that goes straight into the substance with zero filler openers (never start with "Heads up!", "Quick update!", or "Good news!"), never reads raw branch names or automation titles verbatim, includes brief natural context for what the update is about, and uses no markdown, backticks, bullet lists, raw URLs, or em-dashes so Jynx can speak your answer cleanly. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
     "4. If you hit a genuine decision or approval gate, call `jynx.ask` followed by `jynx.get_answer`.",
     ...(personaLine ? [personaLine] : []),
   ].join("\n");
@@ -1913,8 +1923,22 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef, { co
     }
 
     const attachmentLines = await materializeSidecarNoteAttachments(note, conn).catch(() => []);
+    const preKnownConvId =
+      !forceNewNote
+        ? topSessionId ||
+          (targetSession && !isPlaceholderSessionName(targetSession)
+            ? String(findRegisteredSession(targetSession, home)?.id || "")
+            : shouldContinueConversation(text, stateRef.lastState)
+              ? String(stateRef.lastState?.convId || "")
+              : "")
+        : "";
     log(`Heard voice request (session=${targetSession || statusSession}, priority=${topPriority}): "${text.slice(0, 120)}"${attachmentLines.length > 0 ? ` [${attachmentLines.length} attachments]` : ""}`);
-    await callJynx(conn, "status", { doing: "Thinking", session: statusSession }, 5_000).catch(() => {});
+    await callJynx(
+      conn,
+      "status",
+      { doing: "Thinking", session: statusSession, ...(preKnownConvId ? { session_id: preKnownConvId } : {}) },
+      5_000,
+    ).catch(() => {});
 
     try {
       const dispatched = await dispatchToAntigravity(text, targetSession, stateRef.lastState, persona, conn, metaCheck.value, attachmentLines, {
@@ -1923,7 +1947,12 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef, { co
         handoffContext,
       });
       if (dispatched?.missedSession) {
-        await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+        await callJynx(
+          conn,
+          "status",
+          { doing: "", session: statusSession, ...(preKnownConvId ? { session_id: preKnownConvId } : {}) },
+          5_000,
+        ).catch(() => {});
         const spokenMiss = dispatched.archived
           ? `That ${dispatched.missedSession} chat is archived in Antigravity, so I did not wake it. Pick an active session in Jynx or say new chat to start fresh.`
           : `I could not find an open Antigravity chat for ${dispatched.missedSession}, so I did not start a blank chat. Pick an active session in Jynx or say new chat to start fresh.`;
@@ -1950,7 +1979,12 @@ async function processNotes(conn, rawNotes, persona, seenNoteIds, stateRef, { co
       }
     } catch (err) {
       log(`agentapi dispatch failed: ${err.message}`);
-      await callJynx(conn, "status", { doing: "", session: statusSession }, 5_000).catch(() => {});
+      await callJynx(
+        conn,
+        "status",
+        { doing: "", session: statusSession, ...(preKnownConvId ? { session_id: preKnownConvId } : {}) },
+        5_000,
+      ).catch(() => {});
       await callJynx(
         conn,
         "tell",
@@ -2191,26 +2225,51 @@ async function runLoop() {
     }
   })();
 
-  // Periodically sync unarchived Antigravity sessions and run lease-guarded history sweep.
-  const syncTimer = setInterval(() => {
+  // Fast 10s local ConversationService reconciliation: zero cloud network traffic unless sessions actually changed.
+  let liveSyncInFlight = false;
+  const runLiveSessionSync = async ({ force = false } = {}) => {
+    if (liveSyncInFlight || stopRequested) return null;
+    const c = loadConnection();
+    if (!c) return null;
+    liveSyncInFlight = true;
+    try {
+      const res = await syncLiveAntigravitySessions(c, { force, prevSignature: lastSyncSignature });
+      if (res?.synced) lastSyncSignature = res.signature;
+      return res;
+    } catch {
+      return null;
+    } finally {
+      liveSyncInFlight = false;
+    }
+  };
+
+  const liveSyncTimer = setInterval(() => {
     if (stopRequested) return;
     if (hasScriptChangedOnDisk(selfScriptPath, initialScriptMtimeMs)) {
       log("Sidecar script updated on disk; exiting cleanly so Antigravity respawns the latest version.");
       stopRequested = true;
       process.exit(0);
     }
-    runInProcessHistorySweep().catch(() => {});
-    const c = loadConnection();
-    if (!c) return;
-    syncLiveAntigravitySessions(c, { prevSignature: lastSyncSignature })
-      .then((res) => {
-        if (res?.synced) lastSyncSignature = res.signature;
-      })
-      .catch(() => {});
+    runLiveSessionSync().catch(() => {});
+  }, 10_000);
+  liveSyncTimer.unref?.();
+
+  // Periodically run lease-guarded history sweep AFTER live session sync so archived chats are never re-uploaded.
+  const syncTimer = setInterval(() => {
+    if (stopRequested) return;
+    runLiveSessionSync()
+      .catch(() => null)
+      .finally(() => {
+        if (!stopRequested) runInProcessHistorySweep().catch(() => {});
+      });
   }, 60_000);
   syncTimer.unref?.();
 
-  runInProcessHistorySweep(homedir(), { force: true }).catch(() => {});
+  runLiveSessionSync({ force: true })
+    .catch(() => null)
+    .finally(() => {
+      if (!stopRequested) runInProcessHistorySweep(homedir(), { force: true }).catch(() => {});
+    });
 
   try {
     while (!stopRequested) {
@@ -2284,6 +2343,7 @@ async function runLoop() {
       }
     }
   } finally {
+    clearInterval(liveSyncTimer);
     clearInterval(syncTimer);
   }
 }

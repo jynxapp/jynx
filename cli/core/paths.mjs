@@ -315,6 +315,7 @@ export function resolvePrincipalKey(
     allowSharedFallback = true,
     allowCompanionFallback = false,
     allowAnyHarnessFallback = false,
+    readSharedConfig = null,
   } = {},
 ) {
   const jynxDir = configPath ? dirname(configPath) : join(home, ".jynx");
@@ -354,7 +355,7 @@ export function resolvePrincipalKey(
 
   if (allowSharedFallback) {
     const sharedPath = configPath || join(home, ".jynx", "config.json");
-    const shared = readJsonSafeNoSymlink(sharedPath);
+    const shared = typeof readSharedConfig === "function" ? readSharedConfig(sharedPath) : readJsonSafeNoSymlink(sharedPath);
     if (shared && typeof shared.url === "string" && typeof shared.key === "string") {
       const url = shared.url.trim();
       const key = shared.key.trim();

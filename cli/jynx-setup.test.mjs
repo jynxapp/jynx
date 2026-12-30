@@ -42,7 +42,7 @@ import {
   writeJynxConfig,
 } from "./jynx-setup.mjs";
 import { buildAgentSocketUrl, buildNewConversationArgs, buildVoicePrompt, createAntigravityConversation, deriveCanonicalSessionTitle, extractConversationId, findConversationByTranscriptSession, findRegisteredSession, findRegisteredSessionById, handleAntigravitySessionCommands, hasScriptChangedOnDisk, loadConnection, registerVoiceSession, resolveActiveProjectTarget, shortTitle, shouldContinueConversation, syncLiveAntigravitySessions, validateSidecarControlMeta, wantsNewSession } from "./jynx-antigravity-sidecar.mjs";
-import { deriveSessionName, extractJynxSessionAlias, shouldPingPresenceName, syncLiveAntigravitySessions as hookSyncLiveAntigravitySessions, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
+import { deriveSessionName, extractJynxSessionAlias, friendlySessionName as hookFriendlySessionName, shouldPingPresenceName, syncLiveAntigravitySessions as hookSyncLiveAntigravitySessions, upsertSessionRegistry } from "./jynx-antigravity-hook.mjs";
 
 test("detectTools finds installed agent directories in a home directory", () => {
   const home = mkdtempSync(join(tmpdir(), "jynx-cli-"));
@@ -250,9 +250,15 @@ test("installAntigravitySidecar configures and uninstalls cleanly while preservi
     // New voice sessions omit --title so Antigravity's own agent generates a smart summary title,
     // and prompt the agent to choose a crisp 2-4 word topic name for Jynx tool calls.
     const newPrompt = buildVoicePrompt("can you tell me how much it would cost to have one user for one month");
+    assert.ok(newPrompt.startsWith("Request from Jynx:\n"));
+    assert.ok(!/airpods/i.test(newPrompt));
+    assert.ok(!/live voice request/i.test(newPrompt));
     assert.ok(newPrompt.includes("jynx.tell"));
     assert.ok(newPrompt.includes("2 to 4 word topic title"));
     assert.ok(!newPrompt.includes('session: "can you tell'));
+    const steerPrompt = buildVoicePrompt("pause and check tests first", "Monthly User Cost", null, [], { priority: "steer" });
+    assert.ok(steerPrompt.startsWith("Mid-flight steering from Jynx (apply immediately):\n"));
+    assert.ok(!/airpods/i.test(steerPrompt));
     assert.deepEqual(buildNewConversationArgs(newPrompt), ["new-conversation", "--", newPrompt]);
     // Continuing an existing named session keeps its chosen session name
     assert.ok(buildVoicePrompt("what about Pro tier", "Monthly User Cost").includes('session: "Monthly User Cost"'));
@@ -475,10 +481,30 @@ test("session alias tracking, transcript fallback, and distinct title derivation
     assert.equal(foundByTranscript?.id, convB);
     assert.equal(findConversationByTranscriptSession("nonexistent-session", home), null);
 
-    // 4. deriveSessionName prefers prompt/title over generic folder duplicates
+    // 4. deriveSessionName prefers prompt/title over generic folder duplicates and strips Jynx wrappers
     assert.equal(
       deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", lastUserInput: "Schedule Product Hunt launch for Dec 25" }, "Jynx server"),
       "Schedule Product Hunt launch for Dec 25",
+    );
+    assert.equal(
+      deriveSessionName(
+        {
+          cwd: "/Users/nick/Apps/jynx-server",
+          lastUserInput: 'Request from Jynx:\n"Double check the optional item"\n\nInstructions:\n1. Call jynx.status',
+        },
+        "Jynx server",
+      ),
+      "Double check the optional item",
+    );
+    assert.equal(
+      deriveSessionName(
+        {
+          cwd: "/Users/nick/Apps/jynx-server",
+          lastUserInput: 'Live voice request from the user via Jynx AirPods:\n"Check crash logs"\n\nInstructions:\n1. Call jynx.status',
+        },
+        "Jynx server",
+      ),
+      "Check crash logs",
     );
     assert.equal(
       deriveSessionName({ cwd: "/Users/nick/Apps/jynx-server", title: "Daily CEO Briefing Generation" }, "Jynx server"),
@@ -942,7 +968,7 @@ test("deriveCanonicalSessionTitle, resolveActiveProjectTarget, and createAntigra
         id: playgroundConvId,
         projectId: "proj-playground",
         environmentId: "",
-        summary: "Live voice request from the user via Jynx AirPods:",
+        summary: "Request from Jynx:",
         updatedAt: 2000,
       },
       {
@@ -955,6 +981,18 @@ test("deriveCanonicalSessionTitle, resolveActiveProjectTarget, and createAntigra
     ];
     const resolved = await resolveActiveProjectTarget(liveConvs, { home, env: {} });
     assert.deepEqual(resolved, { projectId: "proj-jynx-workspace", environmentId: "env-local" });
+
+    // Also skip Jynx-spawned chats when there is no sessions.json registry entry (both new and legacy summaries).
+    const resolvedNoRegNew = await resolveActiveProjectTarget(liveConvs, { home: join(home, "empty-home"), env: {} });
+    assert.deepEqual(resolvedNoRegNew, { projectId: "proj-jynx-workspace", environmentId: "env-local" });
+    const resolvedNoRegLegacy = await resolveActiveProjectTarget(
+      [
+        { ...liveConvs[0], summary: "Live voice request from the user via Jynx AirPods:" },
+        liveConvs[1],
+      ],
+      { home: join(home, "empty-home"), env: {} },
+    );
+    assert.deepEqual(resolvedNoRegLegacy, { projectId: "proj-jynx-workspace", environmentId: "env-local" });
 
     // createAntigravityConversation sends projectId + canonical title to ConversationService.
     let capturedBody = null;
@@ -1447,5 +1485,82 @@ test("hasScriptChangedOnDisk detects updated sidecar script mtime for auto-reloa
     assert.equal(hasScriptChangedOnDisk(join(dir, "missing.mjs"), initialMtime), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity hook and sidecar preserve camelCase brand names and remember archived agent-chosen titles", async () => {
+  assert.equal(hookFriendlySessionName("iPhone log upgrades"), "iPhone log upgrades");
+  assert.equal(hookFriendlySessionName("iOS audio fix"), "iOS audio fix");
+  assert.equal(hookFriendlySessionName("voice listening fix"), "Voice listening fix");
+  assert.equal(deriveCanonicalSessionTitle("iPhone log upgrades"), "iPhone log upgrades");
+
+  const home = mkdtempSync(join(tmpdir(), "jynx-ag-hook-known-"));
+  const prevFetch = globalThis.fetch;
+  try {
+    mkdirSync(join(home, ".jynx", "keys"), { recursive: true });
+    writeFileSync(
+      join(home, ".jynx", "keys", "antigravity.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "ac_agent_hook_test" }),
+    );
+    const convId = "afc0860c-a23c-40a1-a00c-011bb1f54ed3";
+    upsertSessionRegistry({
+      tool: "antigravity",
+      id: convId,
+      name: "Share to Jynx",
+      agentNamed: true,
+      home,
+    });
+
+    const syncedBodies = [];
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("ListConversations")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            conversations: [
+              {
+                id: convId,
+                metadata: { rootConversationId: convId, createTime: "2026-12-30T07:00:00Z" },
+                annotations: {
+                  title: "I should be able to share to Jynx from things like my photos app",
+                  archived: true,
+                },
+                state: { updateTime: "2026-12-30T07:21:00Z", runState: "RUN_STATE_IDLE" },
+              },
+            ],
+          }),
+        };
+      }
+      if (String(url).endsWith("/v1/agent/sessions") && init?.method === "PUT") {
+        syncedBodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+
+    const env = { ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:55556", ANTIGRAVITY_CSRF_TOKEN: "tok" };
+    // First hook sync removes convId from sessions.json and persists "Share to Jynx" in antigravity-known-sessions.json
+    const first = await hookSyncLiveAntigravitySessions({ home, env });
+    assert.equal(first, true);
+    assert.deepEqual(
+      syncedBodies[0].archived_sessions.map((s) => s.name),
+      ["Share to Jynx"],
+    );
+
+    // Second hook sync after convId is gone from sessions.json must STILL report "Share to Jynx" (not raw title)
+    const second = await hookSyncLiveAntigravitySessions({ home, env });
+    assert.equal(second, true);
+    assert.deepEqual(
+      syncedBodies[1].archived_sessions.map((s) => s.name),
+      ["Share to Jynx"],
+    );
+
+    const known = JSON.parse(readFileSync(join(home, ".jynx", "antigravity-known-sessions.json"), "utf8"));
+    assert.equal(known.sessions[convId].name, "Share to Jynx");
+    assert.equal(known.sessions[convId].archived, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    rmSync(home, { recursive: true, force: true });
   }
 });

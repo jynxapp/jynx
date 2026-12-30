@@ -94,7 +94,7 @@ export function shellQuotePowerShell(value) {
 /** Formats a PreToolUse deny response in the wire format expected by `harnessId`. */
 export function formatPreToolDenyForHarness(
   harnessId,
-  reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.",
+  reason = "The user asked you to stop via Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.",
 ) {
   const id = canonicalHarnessId(harnessId) || GENERIC_MCP.id;
   if (id === "grok-build") {

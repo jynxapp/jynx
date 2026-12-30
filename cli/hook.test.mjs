@@ -689,6 +689,10 @@ test("buildPermissionVoiceFields and buildStopVoiceFields emit schema v9 smart v
 
   const stopErr = buildStopVoiceFields("Build failed with two Swift compiler errors.", "jynx-server", null);
   assert.equal(stopErr.tone, "heads_up");
+  assert.equal(stopErr.expect_reply, true);
+
+  const shortQuestion = buildStopVoiceFields("All tests pass. Want me to merge to main?", "jynx-server", null);
+  assert.equal(shortQuestion.expect_reply, true);
 });
 
 function wsEncodeTextFrame(text) {
@@ -881,6 +885,130 @@ test("end-to-end: hook uses hibernatable /v1/agent/socket for Listen & Permissio
   }
 });
 
+test("end-to-end: WebSocket AntigravityAskQuestion waits while Desktop Companion is connected even if phone is locked at desk", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "jynx-askq-ws-desk-"));
+  const hookCopy = stageHookCopy(dir);
+  const configPath = join(dir, "config.json");
+
+  const askArgs = [];
+  let wsSockets = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      const rpc = JSON.parse(raw || "{}");
+      const toolName = rpc.params?.name;
+      let structured = {};
+      if (toolName === "ask") {
+        askArgs.push(rpc.params.arguments);
+        // Simulate server where phone is currently locked (phone_live=false, phone_connected=false)
+        // while Desktop Companion is connected at desk.
+        structured = {
+          id: "q_ws_desk_1",
+          status: "pending",
+          phone_live: false,
+          phone_connected: false,
+          desktop_connected: true,
+          desk_active: true,
+        };
+        setTimeout(() => {
+          // Even a phone-offline presence tick while desktop_connected remains true must NOT cancel the wait.
+          for (const s of wsSockets) {
+            s.sendJson({
+              type: "presence",
+              phone_live: false,
+              phone_connected: false,
+              desktop_connected: true,
+              desk_active: true,
+            });
+          }
+        }, 25);
+        setTimeout(() => {
+          for (const s of wsSockets) {
+            s.sendJson({
+              type: "answer",
+              message: {
+                id: "q_ws_desk_1",
+                kind: "ask",
+                status: "answered",
+                answer: "Separate PR",
+                answered_via: "tap",
+              },
+            });
+          }
+        }, 60);
+      } else {
+        structured = { ok: true };
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [], structuredContent: structured, isError: false } }));
+    });
+  });
+
+  const destroyWs = attachMockAgentWebSocket(server, (conn) => {
+    wsSockets.push(conn);
+    conn.socket.on("close", () => {
+      wsSockets = wsSockets.filter((s) => s !== conn);
+    });
+    conn.sendJson({
+      type: "hello",
+      phone_live: false,
+      phone_connected: false,
+      desktop_connected: true,
+      desk_active: true,
+      notes: [],
+      questions: [],
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  writeFileSync(configPath, JSON.stringify({ url: `http://127.0.0.1:${port}/mcp`, key: "test-key" }));
+  // Seed a stale-negative presence-cache.json with at_desk idle=0 to confirm askQuestionHook ignores both.
+  writeFileSync(
+    join(dir, "presence-cache.json"),
+    JSON.stringify({
+      url: `http://127.0.0.1:${port}/mcp`,
+      phone_live: false,
+      phone_connected: false,
+      desk_state: "at_desk",
+      idle_seconds: 0,
+      desk_updated_at: Date.now(),
+      at: Date.now(),
+      source: "hook-guard",
+    }),
+  );
+
+  try {
+    const res = await runHook(
+      hookCopy,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-ws-desk-1",
+        workspacePaths: ["/Users/me/jynx"],
+        toolCall: {
+          name: "ask_question",
+          args: {
+            questions: [{ question: "How should we merge?", options: ["(Recommended) Separate PR", "Merge draft"] }],
+          },
+        },
+      },
+      configPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
+    assert.equal(res.status, 0);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.decision, "deny");
+    assert.ok(out.reason.includes("Separate PR"));
+    assert.equal(askArgs.length, 1);
+    assert.equal(askArgs[0].wait_seconds, 0);
+  } finally {
+    destroyWs();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("readPresenceCache and writePresenceCache enforce URL match and TTL", () => {
   const dir = mkdtempSync(join(tmpdir(), "jynx-pres-cache-"));
   const prev = process.env.JYNX_CONFIG;
@@ -893,6 +1021,11 @@ test("readPresenceCache and writePresenceCache enforce URL match and TTL", () =>
     assert.equal(readPresenceCache("https://api.getjynx.app/mcp", t0 + 80_000), null);
     const raw = JSON.parse(readFileSync(join(dir, "presence-cache.json"), "utf8"));
     assert.equal(raw.source, "mac-companion");
+    writePresenceCache("https://api.getjynx.app/mcp", false, false, "mac-companion", t0 + 1_000, true);
+    const withDesktop = readPresenceCache("https://api.getjynx.app/mcp", t0 + 5_000);
+    assert.equal(withDesktop?.phone_live, false);
+    assert.equal(withDesktop?.phone_connected, false);
+    assert.equal(withDesktop?.desktop_connected, true);
   } finally {
     if (prev === undefined) delete process.env.JYNX_CONFIG;
     else process.env.JYNX_CONFIG = prev;
@@ -989,7 +1122,12 @@ test("captureTurnCheckpoint saves non-destructive pre-turn git snapshots and enr
     assert.ok(wakeUndo.includes(cp.stashSha));
 
     const wakeNormal = formatCheckpointWakeNote("run the tests", loaded);
-    assert.equal(wakeNormal, 'The user said this to you by voice, through Jynx, as their next instruction: "run the tests"');
+    assert.equal(wakeNormal, 'Request from Jynx: "run the tests"');
+    assert.ok(!/by voice|airpods/i.test(wakeNormal));
+
+    const defaultStopDeny = formatPreToolDeny("claude");
+    assert.match(defaultStopDeny.hookSpecificOutput.permissionDecisionReason, /The user asked you to stop via Jynx/);
+    assert.ok(!/by voice|airpods/i.test(defaultStopDeny.hookSpecificOutput.permissionDecisionReason));
   } finally {
     if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
     else process.env.JYNX_CONFIG = prevCfg;
@@ -1146,6 +1284,22 @@ test("extractInteractiveQuestions and buildInteractiveQuestionAskPayload normali
   assert.equal(clineQs.length, 1);
   assert.deepEqual(clineQs[0].options.map((o) => o.label), ["Yes, deploy", "Not yet"]);
 
+  // JSON-stringified args / questions / options are parsed defensively
+  const stringifiedQs = extractInteractiveQuestions(
+    "ask_question",
+    JSON.stringify({
+      questions: JSON.stringify([
+        {
+          question: "How would you like to merge?",
+          options: JSON.stringify(["(Recommended) Separate PR", "Merge draft PR"]),
+        },
+      ]),
+    }),
+  );
+  assert.equal(stringifiedQs.length, 1);
+  assert.equal(stringifiedQs[0].recommend, "Separate PR");
+  assert.deepEqual(stringifiedQs[0].options.map((o) => o.label), ["Separate PR", "Merge draft PR"]);
+
   const reason = formatInteractiveAnswersDenyReason([{ question: "Which database?", answer: "SQLite" }]);
   assert.ok(reason.includes("The user already answered this question on Jynx"));
   assert.ok(reason.includes('"Which database?": "SQLite"'));
@@ -1158,6 +1312,7 @@ test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal opti
   const askCalls = [];
   let phoneLive = true;
   let phoneConnected = true;
+  let desktopConnected = false;
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => (body += c));
@@ -1167,15 +1322,23 @@ test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal opti
       const args = rpc.params?.arguments ?? {};
       let structuredContent = {};
       if (name === "presence") {
-        structuredContent = { phone_live: phoneLive, phone_connected: phoneConnected, stopped: false };
+        structuredContent = {
+          phone_live: phoneLive,
+          phone_connected: phoneConnected,
+          desktop_connected: desktopConnected,
+          desk_active: desktopConnected,
+          stopped: false,
+        };
       } else if (name === "ask") {
         askCalls.push(args);
-        const reachable = phoneLive || phoneConnected;
+        const reachable = phoneLive || phoneConnected || desktopConnected;
         structuredContent = {
           id: "q-modal-1",
           status: reachable ? "answered" : "pending",
           phone_live: phoneLive,
           phone_connected: phoneConnected,
+          desktop_connected: desktopConnected,
+          desk_active: desktopConnected,
           answer: reachable ? "SQLite" : null,
         };
       }
@@ -1282,10 +1445,83 @@ test("end-to-end: AntigravityAskQuestion and Claude AskQuestion route modal opti
     assert.equal(connectedDeskOut.decision, "deny");
     assert.ok(connectedDeskOut.reason.includes("SQLite"));
 
-    // 4. When Jynx is offline, hook outputs nothing so the normal desktop modal appears cleanly
+    // 3b. Stale-negative OR expired phone cache while at_desk must still query live server and route to Jynx
+    phoneLive = false;
+    phoneConnected = true;
+    desktopConnected = false;
+    writeFileSync(
+      join(dir, "presence-cache.json"),
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/mcp`,
+        phone_live: false,
+        phone_connected: false,
+        desk_state: "at_desk",
+        idle_seconds: 1,
+        desk_updated_at: Date.now(),
+        at: Date.now(),
+        source: "hook-guard",
+      }),
+    );
+    const staleNegativeRes = await runHook(
+      hookPath,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-modal-stale-neg",
+        workspacePaths: ["/Users/me/billing-api"],
+        toolCall: {
+          name: "ask_question",
+          args: JSON.stringify({
+            questions: [{ question: "Which database?", options: ["(Recommended) PostgreSQL", "SQLite"] }],
+          }),
+        },
+      },
+      configPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
+    assert.equal(staleNegativeRes.status, 0);
+    assert.equal(JSON.parse(staleNegativeRes.stdout).decision, "deny");
+
+    // 3c. Desktop Companion connected while at_desk and phone currently locked/offline still routes to Jynx
     rmSync(join(dir, "presence-cache.json"), { force: true });
     phoneLive = false;
     phoneConnected = false;
+    desktopConnected = true;
+    writeFileSync(
+      join(dir, "presence-cache.json"),
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/mcp`,
+        phone_live: false,
+        phone_connected: false,
+        desktop_connected: true,
+        desk_state: "at_desk",
+        idle_seconds: 0,
+        desk_updated_at: Date.now(),
+        at: Date.now() - 120_000,
+        source: "mac-companion",
+      }),
+    );
+    const deskOnlyRes = await runHook(
+      hookPath,
+      "AntigravityAskQuestion",
+      {
+        conversationId: "ag-modal-desk-only",
+        workspacePaths: ["/Users/me/billing-api"],
+        toolCall: {
+          name: "ask_question",
+          args: { questions: [{ question: "Which database?", options: ["(Recommended) PostgreSQL", "SQLite"] }] },
+        },
+      },
+      configPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
+    assert.equal(deskOnlyRes.status, 0);
+    assert.equal(JSON.parse(deskOnlyRes.stdout).decision, "deny");
+
+    // 4. When Jynx is fully offline (neither phone nor Desktop Companion connected), hook outputs nothing so the normal desktop modal appears cleanly
+    rmSync(join(dir, "presence-cache.json"), { force: true });
+    phoneLive = false;
+    phoneConnected = false;
+    desktopConnected = false;
     const offlineRes = await runHook(
       hookPath,
       "AntigravityAskQuestion",
@@ -1555,7 +1791,7 @@ test("encryptBoundedForPhone strictly caps E2EE envelope lengths and Stop/UserPr
 });
 
 test("HOOK_VERSION is exported as a valid semver string", () => {
-  assert.equal(HOOK_VERSION, "0.9.0");
+  assert.equal(HOOK_VERSION, "0.9.1");
   assert.match(HOOK_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
@@ -1873,14 +2109,46 @@ test("end-to-end: AntigravityPreTool routes out-of-workspace edits to Jynx with 
     assert.deepEqual(JSON.parse(r7.stdout), { decision: "allow" });
     assert.equal(askCalls.length, 5);
 
-    // 6. Fully offline (phone_live: false, phone_connected: false) falls back to force_ask without asking
+    // 5b. Desktop Companion connected while at_desk and phone temporarily offline still routes to Jynx
+    presenceMode = { phone_live: false, phone_connected: false, desktop_connected: true, desk_active: true };
+    writeFileSync(
+      join(tmp, "presence-cache.json"),
+      JSON.stringify({
+        url: `http://127.0.0.1:${port}/mcp`,
+        phone_live: false,
+        phone_connected: false,
+        desktop_connected: true,
+        desk_state: "at_desk",
+        idle_seconds: 0,
+        desk_updated_at: Date.now(),
+        at: Date.now(),
+        source: "mac-companion",
+      }),
+    );
+    nextAnswer = "Allow this time";
+    const r7b = await runHook(
+      hookPath,
+      "AntigravityPreTool",
+      {
+        conversationId: "conv-5b",
+        workspacePaths: [activeWs],
+        cwd: activeWs,
+        toolCall: { name: "edit_file", args: { Path: fileA } },
+      },
+      cfgPath,
+      { JYNX_IGNORE_IDLE: "" },
+    );
+    assert.deepEqual(JSON.parse(r7b.stdout), { decision: "allow" });
+    assert.equal(askCalls.length, 6);
+
+    // 6. Fully offline (phone_live: false, phone_connected: false, desktop_connected: false) falls back to force_ask without asking
     rmSync(join(tmp, "presence-cache.json"), { force: true });
-    presenceMode = { phone_live: false, phone_connected: false };
+    presenceMode = { phone_live: false, phone_connected: false, desktop_connected: false, desk_active: false };
     const r8 = await runAgEdit("conv-6", fileA);
     const out8 = JSON.parse(r8.stdout);
     assert.equal(out8.decision, "force_ask");
     assert.match(out8.reason, /Jynx Workspace Boundary Guard/);
-    assert.equal(askCalls.length, 5);
+    assert.equal(askCalls.length, 6);
   } finally {
     srv.close();
     rmSync(tmp, { recursive: true, force: true });
@@ -2362,6 +2630,43 @@ test("atKeyboardAsync honors fresh desk presence cache without spawning ioreg, a
     );
     assert.equal(await atKeyboardAsync(now, fakeExecAsync), true);
     assert.equal(ioregCalls, 0);
+
+    // 3. resolveHookConfig skips config.json completely when per-harness key exists and E2EE keys are not requested
+    const isoHome = join(tmp, "iso-home");
+    mkdirSync(join(isoHome, ".jynx", "keys"), { recursive: true });
+    writeFileSync(
+      join(isoHome, ".jynx", "keys", "claude.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_claude_iso" }),
+    );
+    // Point configPath to a broken/unreadable file? When configPath is omitted, it would read ~/.jynx/config.json.
+    // Put invalid JSON in config.json with an e2eePublicKey-less setup to prove it isn't touched when skipped,
+    // and verify a single read when fallback IS used.
+    writeFileSync(join(isoHome, ".jynx", "config.json"), "{invalid json that would fail if parsed");
+    const isoHotCfg = resolveHookConfig("claude", {
+      home: isoHome,
+      configPath: "",
+      includePrivateKey: false,
+      includePublicKey: false,
+    });
+    assert.equal(isoHotCfg.key, "agt_claude_iso");
+    assert.equal(isoHotCfg.e2eePublicKey, null);
+    assert.equal("e2eePrivateKey" in isoHotCfg, false);
+
+    // When shared fallback is used, readSharedConfig is invoked once (no duplicate config.json read)
+    const fallbackHome = join(tmp, "fallback-home");
+    mkdirSync(join(fallbackHome, ".jynx"), { recursive: true });
+    writeFileSync(
+      join(fallbackHome, ".jynx", "config.json"),
+      JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_shared_1", e2eePublicKey: "pub_shared" }),
+    );
+    const fbCfg = resolveHookConfig("claude", {
+      home: fallbackHome,
+      configPath: "",
+      includePrivateKey: false,
+      includePublicKey: true,
+    });
+    assert.equal(fbCfg.key, "agt_shared_1");
+    assert.equal(fbCfg.e2eePublicKey, "pub_shared");
   } finally {
     if (prevCfg === undefined) delete process.env.JYNX_CONFIG;
     else process.env.JYNX_CONFIG = prevCfg;

@@ -93,9 +93,20 @@ export function readPresenceCache(expectedUrl, { dir = stateDir(), now = Date.no
     if (String(parsed.url || "") !== String(expectedUrl)) return null;
     const at = Number(parsed.at || 0);
     if (!Number.isFinite(at) || at <= 0 || now - at >= ttlMs || at - now > 10_000) return null;
+    const rawDeskUpdated = Number(parsed.desk_updated_at ?? 0);
+    const deskUpdatedMs = rawDeskUpdated > 0 && rawDeskUpdated < 1e12 ? rawDeskUpdated * 1000 : rawDeskUpdated;
+    const freshDesk =
+      Number.isFinite(deskUpdatedMs) &&
+      deskUpdatedMs > 0 &&
+      now - deskUpdatedMs < ttlMs &&
+      deskUpdatedMs - now <= 10_000;
+    const desktopConnected =
+      parsed.desktop_connected === true ||
+      (parsed.desktop_connected !== false && parsed.desk_active === true && freshDesk);
     return {
       phone_live: parsed.phone_live === true,
       phone_connected: parsed.phone_connected === true,
+      desktop_connected: desktopConnected,
       at,
       source: String(parsed.source || ""),
     };
@@ -132,7 +143,7 @@ export function writePresenceCache(
   url,
   phoneLive,
   phoneConnected = phoneLive,
-  { dir = stateDir(), source = "hook", deskUpdate = null, now = Date.now() } = {},
+  { dir = stateDir(), source = "hook", deskUpdate = null, desktopConnected = undefined, now = Date.now() } = {},
 ) {
   if (!url) return;
   try {
@@ -158,10 +169,17 @@ export function writePresenceCache(
           ...(existing?.idle_seconds !== undefined ? { idle_seconds: existing.idle_seconds } : {}),
           ...(existing?.desk_updated_at !== undefined ? { desk_updated_at: existing.desk_updated_at } : {}),
         };
+    const nextDesktopConnected =
+      typeof desktopConnected === "boolean"
+        ? desktopConnected
+        : existing?.desktop_connected !== undefined
+          ? existing.desktop_connected === true
+          : undefined;
     writeFileSync(
       cacheFile,
       JSON.stringify({
         ...nextDesk,
+        ...(nextDesktopConnected !== undefined ? { desktop_connected: nextDesktopConnected } : {}),
         url: String(url),
         phone_live: phoneLive === true,
         phone_connected: phoneConnected === true,

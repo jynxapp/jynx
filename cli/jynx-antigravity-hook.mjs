@@ -9,9 +9,9 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { updateSessionsRegistry } from "./core/fs-atomic.mjs";
 import {
@@ -96,7 +96,9 @@ export function friendlySessionName(raw) {
   }
   let clean = s.replace(/[:,\-\u2013\u2014]+$/, "").trim();
   if (!clean) return "Antigravity Chat";
-  clean = clean[0].toUpperCase() + clean.slice(1);
+  if (!/^[a-z][A-Z]/.test(clean)) {
+    clean = clean[0].toUpperCase() + clean.slice(1);
+  }
   if (clean.length <= 120) return clean;
   const cut = clean.slice(0, 120);
   const lastSpace = cut.lastIndexOf(" ");
@@ -107,9 +109,15 @@ export function deriveSessionName(event, existingName = "") {
   const cwd = String(event?.cwd || (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : "") || "").trim();
   const folderName = cwd ? basename(cwd).replace(/[-_]+/g, " ").trim() : "";
   const explicitTitle = String(event?.title || event?.conversationTitle || "").replace(/\s+/g, " ").trim();
-  const prompt = String(event?.lastUserInput || "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const rawInput = String(event?.lastUserInput || "").trim();
+  const jynxPrefixRe =
+    /^(?:request from jynx|mid-flight steering from jynx(?:\s*\([^)]*\))?|mid-flight steering from (?:the )?user via jynx(?:\s+airpods)?(?:\s*\([^)]*\))?|live voice request from the user via jynx(?:\s+airpods)?):\s*/i;
+  const unwrappedInput = jynxPrefixRe.test(rawInput)
+    ? rawInput
+        .replace(jynxPrefixRe, "")
+        .replace(/\n+(?:Session handoff context:|Attached (?:images\/)?files from user|Instructions:)[\s\S]*$/i, "")
+    : rawInput;
+  const prompt = unwrappedInput.replace(/\s+/g, " ").trim();
 
   if (explicitTitle && explicitTitle.length >= 2 && explicitTitle.toLowerCase() !== "antigravity") {
     return explicitTitle.slice(0, 120);
@@ -123,7 +131,7 @@ export function deriveSessionName(event, existingName = "") {
   }
   if (prompt) {
     const clean = prompt
-      .replace(/^live voice request from the user via jynx airpods:\s*"?/i, "")
+      .replace(/^\[NEW_SESSION\]\s*/i, "")
       .replace(/["`#*_]/g, "")
       .trim();
     if (clean && clean.length >= 3) {
@@ -237,12 +245,46 @@ export async function fetchLiveAntigravityConversations(env = process.env, { inc
   }
 }
 
+function normalizeSessionNameKey(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function readKnownAntigravitySessions(home = homedir()) {
+  const knownPath = join(home, ".jynx", "antigravity-known-sessions.json");
+  try {
+    if (!existsSync(knownPath) || lstatSync(knownPath).isSymbolicLink()) return {};
+    const parsed = JSON.parse(readFileSync(knownPath, "utf8"));
+    return parsed && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions) ? parsed.sessions : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeKnownAntigravitySessions(home = homedir(), sessionsMap = {}) {
+  const knownPath = join(home, ".jynx", "antigravity-known-sessions.json");
+  const nextRaw = `${JSON.stringify({ version: 1, sessions: sessionsMap }, null, 2)}\n`;
+  try {
+    if (existsSync(knownPath) && !lstatSync(knownPath).isSymbolicLink()) {
+      const prevRaw = readFileSync(knownPath, "utf8");
+      if (prevRaw === nextRaw) return;
+    }
+    mkdirSync(dirname(knownPath), { recursive: true, mode: 0o700 });
+    writeFileSync(knownPath, nextRaw, { mode: 0o600 });
+  } catch {
+    // Non-fatal.
+  }
+}
+
 /** Replaces all antigravity:* entries in ~/.jynx/sessions.json with the live unarchived list and syncs active/archived/deleted states to Jynx server. */
 export async function syncLiveAntigravitySessions({ home = homedir(), env = process.env, stoppedConversationId = "" } = {}) {
   const allConvs = await fetchLiveAntigravityConversations(env, { includeArchived: true });
   if (!allConvs) return false;
   const live = allConvs.filter((c) => !c.archived);
   const archived = allConvs.filter((c) => c.archived);
+  const prevKnown = readKnownAntigravitySessions(home);
 
   const prevEntries = {};
   const doc = updateSessionsRegistryLocked(home, (current) => {
@@ -257,7 +299,7 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
     }
     for (const conv of live) {
       const prev = current.sessions[`antigravity:${conv.id}`];
-      const agentChosen = prev?.agentNamed && prev?.name ? prev.name : null;
+      const agentChosen = prev?.agentNamed && prev?.name && !isPlaceholderSessionName(prev.name) ? prev.name : null;
       const displayName = agentChosen || conv.name;
       let aliases = mergeAliases(prev?.aliases, conv.rawTitle && conv.rawTitle !== displayName ? conv.rawTitle : "");
       if (conv.name !== displayName) aliases = mergeAliases(aliases, conv.name);
@@ -276,52 +318,67 @@ export async function syncLiveAntigravitySessions({ home = homedir(), env = proc
   });
 
   const nextSessions = doc?.sessions || {};
+  const nextKnown = { ...prevKnown };
+  // Deduplicate display names by normalized key (newest wins) before syncing to server.
+  const seen = new Set();
+  const payload = [];
+  for (const conv of live) {
+    const entry = nextSessions[`antigravity:${conv.id}`];
+    const syncName = entry?.name || conv.name;
+    const syncKey = normalizeSessionNameKey(syncName);
+    nextKnown[conv.id] = { name: syncName, archived: false, updatedAt: conv.updatedAt };
+    if (!syncKey || seen.has(syncKey)) continue;
+    seen.add(syncKey);
+    const forceIdle = Boolean(stoppedConversationId && conv.id === stoppedConversationId);
+    payload.push({
+      name: syncName,
+      external_id: conv.id,
+      seen_at: conv.updatedAt,
+      ...(conv.running && !forceIdle ? {} : { status: null }),
+    });
+  }
+  const archivedSeen = new Set();
+  const archivedPayload = [];
+  for (const conv of archived) {
+    const prev = prevEntries[conv.id];
+    const prevK = prevKnown[conv.id];
+    const agentChosen = prev?.agentNamed && prev?.name && !isPlaceholderSessionName(prev.name) ? prev.name : null;
+    const syncName = agentChosen || (prevK?.name && !isPlaceholderSessionName(prevK.name) ? prevK.name : null) || conv.name;
+    const syncKey = normalizeSessionNameKey(syncName);
+    nextKnown[conv.id] = { name: syncName, archived: true, updatedAt: conv.updatedAt };
+    if (!syncKey || seen.has(syncKey) || archivedSeen.has(syncKey)) continue;
+    archivedSeen.add(syncKey);
+    archivedPayload.push({
+      name: syncName,
+      external_id: conv.id,
+      archived_at: conv.updatedAt,
+    });
+  }
+  const deletedPayload = [];
+  if (allConvs.length < 50) {
+    const presentIds = new Set(allConvs.map((c) => c.id));
+    const now = Date.now();
+    const deletedSeen = new Set();
+    const candidates = [
+      ...Object.entries(prevEntries).map(([id, e]) => [id, String(e?.name || "")]),
+      ...Object.entries(prevKnown).map(([id, e]) => [id, String(e?.name || "")]),
+    ];
+    for (const [id, name] of candidates) {
+      if (!id || presentIds.has(id) || deletedSeen.has(id)) continue;
+      deletedSeen.add(id);
+      delete nextKnown[id];
+      deletedPayload.push({
+        ...(name && !isPlaceholderSessionName(name) ? { name } : {}),
+        external_id: id,
+        deleted_at: now,
+      });
+    }
+  }
+  writeKnownAntigravitySessions(home, nextKnown);
+
   const conn = loadAntigravityJynxConn(home);
   const origin = conn ? apiOriginFromMcpUrl(conn.url) : null;
   if (conn && origin) {
-    // Deduplicate display names (newest wins) before syncing to server.
-    const seen = new Set();
-    const payload = [];
-    for (const conv of live) {
-      const entry = nextSessions[`antigravity:${conv.id}`];
-      const syncName = entry?.name || conv.name;
-      if (seen.has(syncName)) continue;
-      seen.add(syncName);
-      const forceIdle = Boolean(stoppedConversationId && conv.id === stoppedConversationId);
-      payload.push({
-        name: syncName,
-        external_id: conv.id,
-        seen_at: conv.updatedAt,
-        ...(conv.running && !forceIdle ? {} : { status: null }),
-      });
-    }
-    const archivedSeen = new Set();
-    const archivedPayload = [];
-    for (const conv of archived) {
-      const prev = prevEntries[conv.id];
-      const syncName = prev?.agentNamed && prev?.name ? prev.name : conv.name;
-      if (seen.has(syncName) || archivedSeen.has(syncName)) continue;
-      archivedSeen.add(syncName);
-      archivedPayload.push({
-        name: syncName,
-        external_id: conv.id,
-        archived_at: conv.updatedAt,
-      });
-    }
-    const deletedPayload = [];
-    if (allConvs.length < 50) {
-      const presentIds = new Set(allConvs.map((c) => c.id));
-      const now = Date.now();
-      for (const [id, prev] of Object.entries(prevEntries)) {
-        if (!presentIds.has(id)) {
-          deletedPayload.push({
-            ...(prev?.name ? { name: prev.name } : {}),
-            external_id: id,
-            deleted_at: now,
-          });
-        }
-      }
-    }
     try {
       await fetch(`${origin}/v1/agent/sessions`, {
         method: "PUT",
@@ -435,6 +492,9 @@ async function main() {
       const cwd = String(event.cwd || (Array.isArray(event.workspacePaths) ? event.workspacePaths[0] : "") || "");
       const friendly = friendlySessionName(alias);
       upsertSessionRegistry({ tool: "antigravity", id: convId, name: friendly, cwd, alias: existingName || alias, agentNamed: true, home });
+      if (normalizeSessionNameKey(friendly) !== normalizeSessionNameKey(existingName)) {
+        await syncLiveAntigravitySessions({ home }).catch(() => {});
+      }
     }
     process.stdout.write("{}");
     return;
@@ -463,6 +523,9 @@ async function main() {
   });
   if (!convId) {
     spawnHistorySync({ home });
+    return;
+  }
+  if (syncedLive && readKnownAntigravitySessions(home)[convId]?.archived === true) {
     return;
   }
 

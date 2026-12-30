@@ -71,7 +71,7 @@ export {
 const execFileAsync = promisify(execFile);
 
 /** Semantic version of the Jynx hook script, read by local capability reporters. */
-export const HOOK_VERSION = "0.9.0";
+export const HOOK_VERSION = "0.9.1";
 
 /** How long a permission question waits for a spoken answer. */
 const ANSWER_SECONDS = 90;
@@ -1013,11 +1013,21 @@ function readOptionalPrivateKey(baseCfg, jynxDir) {
  */
 export function resolveHookConfig(
   harness = "",
-  { home = homedir(), plat = platform(), configPath = process.env.JYNX_CONFIG || "", includePrivateKey = true } = {},
+  {
+    home = homedir(),
+    plat = platform(),
+    configPath = process.env.JYNX_CONFIG || "",
+    includePrivateKey = true,
+    includePublicKey = true,
+  } = {},
 ) {
   const jynxDir = configPath ? dirname(configPath) : join(home, ".jynx");
   const basePath = configPath || join(home, ".jynx", "config.json");
-  const baseCfg = readJsonNoSymlink(basePath);
+  let baseCfg;
+  const getBaseCfg = () => {
+    if (baseCfg === undefined) baseCfg = readJsonNoSymlink(basePath);
+    return baseCfg;
+  };
   const safeHarness = canonicalHarnessId(harness) || String(harness || "").trim().toLowerCase();
 
   const resolved = resolvePrincipalKey(safeHarness, {
@@ -1027,20 +1037,24 @@ export function resolveHookConfig(
     allowSharedFallback: true,
     allowCompanionFallback: false,
     allowAnyHarnessFallback: false,
+    readSharedConfig: getBaseCfg,
   });
   if (!resolved?.url || !resolved?.key) {
     throw new Error("config needs url and key");
   }
 
   let e2eePublicKey = null;
-  if (typeof baseCfg?.e2eePublicKey === "string" && baseCfg.e2eePublicKey.trim()) {
-    const baseNorm = normalizedOrigin(baseCfg.url);
-    const resNorm = normalizedOrigin(resolved.url);
-    if (!baseNorm || !resNorm || baseNorm === resNorm) {
-      e2eePublicKey = baseCfg.e2eePublicKey.trim();
+  if (includePublicKey) {
+    const cfgDoc = getBaseCfg();
+    if (typeof cfgDoc?.e2eePublicKey === "string" && cfgDoc.e2eePublicKey.trim()) {
+      const baseNorm = normalizedOrigin(cfgDoc.url);
+      const resNorm = normalizedOrigin(resolved.url);
+      if (!baseNorm || !resNorm || baseNorm === resNorm) {
+        e2eePublicKey = cfgDoc.e2eePublicKey.trim();
+      }
     }
   }
-  const e2eePrivateKey = includePrivateKey ? readOptionalPrivateKey(baseCfg, jynxDir) : null;
+  const e2eePrivateKey = includePrivateKey ? readOptionalPrivateKey(getBaseCfg(), jynxDir) : null;
   return {
     url: resolved.url,
     key: resolved.key,
@@ -1124,7 +1138,9 @@ function saidPath(key) {
 
 function readSaidEntriesRaw(key) {
   try {
-    const kept = JSON.parse(readFileSync(saidPath(key), "utf8"));
+    const file = saidPath(key);
+    if (!existsSync(file)) return [];
+    const kept = JSON.parse(readFileSync(file, "utf8"));
     return Array.isArray(kept) ? kept : [];
   } catch {
     return [];
@@ -1216,9 +1232,9 @@ export function readPresenceCache(expectedUrl, now = Date.now()) {
   return readPresenceCacheCore(expectedUrl, { dir: stateDir(), now });
 }
 
-/** Persists the latest phone presence locally while preserving cached desktop Auto-Away fields. */
-export function writePresenceCache(url, phoneLive, phoneConnected = phoneLive, source = "hook", now = Date.now()) {
-  writePresenceCacheCore(url, phoneLive, phoneConnected, { dir: stateDir(), source, now });
+/** Persists the latest phone and desktop presence locally while preserving cached desktop Auto-Away fields. */
+export function writePresenceCache(url, phoneLive, phoneConnected = phoneLive, source = "hook", now = Date.now(), desktopConnected = undefined) {
+  writePresenceCacheCore(url, phoneLive, phoneConnected, { dir: stateDir(), source, now, desktopConnected });
 }
 
 /**
@@ -1248,6 +1264,7 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
     let closed = false;
     let phoneLive = false;
     let phoneConnected = false;
+    let desktopConnected = false;
     let lastActivity = Date.now();
     let lastCacheRefresh = 0;
     const answers = new Map();
@@ -1306,12 +1323,18 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
       hello: null,
       isLive: () => phoneLive,
       isConnected: () => phoneConnected || phoneLive,
+      isDesktopConnected: () => desktopConnected,
+      isAnyReachable: () => phoneLive || phoneConnected || desktopConnected,
       isClosed: () => closed,
       takeAnswer: (id) => answers.get(id) ?? null,
-      waitForAnswer: (id, deadlineMs, { acceptConnected = false } = {}) => {
+      waitForAnswer: (id, deadlineMs, { acceptConnected = false, acceptDesktop = false } = {}) => {
         const existing = answers.get(id);
         if (existing) return Promise.resolve({ kind: "answer", message: existing });
-        const reachable = acceptConnected ? (phoneLive || phoneConnected) : phoneLive;
+        const reachable = acceptDesktop
+          ? (phoneLive || phoneConnected || desktopConnected)
+          : acceptConnected
+            ? (phoneLive || phoneConnected)
+            : phoneLive;
         if (!reachable) return Promise.resolve({ kind: "offline" });
         if (closed) return Promise.resolve({ kind: "closed" });
         const remaining = deadlineMs - Date.now();
@@ -1322,7 +1345,11 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
               finish({ kind: "answer", message: evt.message });
             } else if (
               evt.type === "presence" &&
-              (acceptConnected ? (evt.phone_live === false && evt.phone_connected === false) : evt.phone_live === false)
+              (acceptDesktop
+                ? (evt.phone_live === false && evt.phone_connected === false && evt.desktop_connected === false)
+                : acceptConnected
+                  ? (evt.phone_live === false && evt.phone_connected === false)
+                  : evt.phone_live === false)
             ) {
               finish({ kind: "offline" });
             } else if (evt.type === "pending" && Array.isArray(evt.questions) && !evt.questions.some((q) => q?.id === id)) {
@@ -1362,7 +1389,7 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
       if (event.data === "pong") {
         if (settled && Date.now() - lastCacheRefresh > 40_000) {
           lastCacheRefresh = Date.now();
-          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
+          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws", Date.now(), desktopConnected);
         }
         return;
       }
@@ -1376,8 +1403,9 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
       if (frame.type === "hello") {
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
+        desktopConnected = frame.desktop_connected === true || frame.desk_active === true;
         lastCacheRefresh = Date.now();
-        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws", Date.now(), desktopConnected);
         controller.hello = frame;
         if (!settled) {
           settled = true;
@@ -1387,9 +1415,15 @@ function openAgentSocket(cfg, { session = "", clientId = "", connectTimeoutMs = 
       } else if (frame.type === "presence") {
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
+        desktopConnected = frame.desktop_connected === true || frame.desk_active === true;
         lastCacheRefresh = Date.now();
-        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws");
-        notifyWatchers({ type: "presence", phone_live: phoneLive, phone_connected: phoneConnected });
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-ws", Date.now(), desktopConnected);
+        notifyWatchers({
+          type: "presence",
+          phone_live: phoneLive,
+          phone_connected: phoneConnected,
+          desktop_connected: desktopConnected,
+        });
       } else if (frame.type === "answer" && frame.message && typeof frame.message.id === "string") {
         answers.set(frame.message.id, frame.message);
         notifyWatchers({ type: "answer", message: frame.message });
@@ -1437,6 +1471,7 @@ function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineM
     let sawHello = false;
     let phoneLive = false;
     let phoneConnected = false;
+    let desktopConnected = false;
     let lastActivity = Date.now();
     let lastCacheRefresh = 0;
 
@@ -1487,7 +1522,7 @@ function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineM
       if (event.data === "pong") {
         if (sawHello && Date.now() - lastCacheRefresh > 40_000) {
           lastCacheRefresh = Date.now();
-          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+          writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen", Date.now(), desktopConnected);
         }
         return;
       }
@@ -1502,8 +1537,9 @@ function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineM
         sawHello = true;
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
+        desktopConnected = frame.desktop_connected === true || frame.desk_active === true;
         lastCacheRefresh = Date.now();
-        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen", Date.now(), desktopConnected);
         if (Array.isArray(frame.session_commands) && frame.session_commands.some((c) => c?.action === "delete" || c?.action === "archive")) {
           try {
             socket.close(1000, "session_closed");
@@ -1526,8 +1562,9 @@ function listenOverWebSocket(cfg, { session, sessionId = "", clientId, deadlineM
       } else if (frame.type === "presence") {
         phoneLive = frame.phone_live === true;
         phoneConnected = frame.phone_connected === true;
+        desktopConnected = frame.desktop_connected === true || frame.desk_active === true;
         lastCacheRefresh = Date.now();
-        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen");
+        writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-listen", Date.now(), desktopConnected);
       } else if (frame.type === "session_commands") {
         if (Array.isArray(frame.commands) && frame.commands.some((c) => c?.action === "delete" || c?.action === "archive")) {
           try {
@@ -1616,17 +1653,23 @@ async function isLive(cfgOverride = null) {
   const cached = readPresenceCache(cfg.url);
   if (cached) return cached.phone_live === true;
   const pres = await call("presence", {}, 4_000, "", cfg);
-  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
+  const desktopConnected = pres.desktop_connected === true || pres.desk_active === true;
+  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http", Date.now(), desktopConnected);
   return pres.phone_live === true;
 }
 
-async function isConnected(cfgOverride = null) {
+async function isConnected(cfgOverride = null, { bypassCache = false, acceptDesktop = false } = {}) {
   const cfg = cfgOverride ?? config();
-  const cached = readPresenceCache(cfg.url);
-  if (cached) return cached.phone_live === true || cached.phone_connected === true;
+  if (!bypassCache) {
+    const cached = readPresenceCache(cfg.url);
+    if (cached) {
+      return cached.phone_live === true || cached.phone_connected === true || (acceptDesktop && cached.desktop_connected === true);
+    }
+  }
   const pres = await call("presence", {}, 4_000, "", cfg);
-  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http");
-  return pres.phone_live === true || pres.phone_connected === true;
+  const desktopConnected = pres.desktop_connected === true || pres.desk_active === true;
+  writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true, "hook-http", Date.now(), desktopConnected);
+  return pres.phone_live === true || pres.phone_connected === true || (acceptDesktop && desktopConnected);
 }
 
 function writeOut(fd, text) {
@@ -1706,7 +1749,10 @@ async function forgetOldName(event, session, harnessOrCfg = event?.harness) {
   if (!sessionId) return "";
   let before = null;
   try {
-    before = readFileSync(namePath(sessionId), "utf8").trim();
+    const nPath = namePath(sessionId);
+    if (existsSync(nPath)) {
+      before = readFileSync(nPath, "utf8").trim();
+    }
   } catch {
     // First time this session is seen.
   }
@@ -1943,7 +1989,7 @@ export function evaluateSmartStatusUpdate(prevState, candidate, now = Date.now()
 }
 
 /** Formats a PreToolUse stop/deny response for the invoking harness (Claude Code, Antigravity, Grok Build / Cursor, Gemini CLI, generic-mcp). */
-export function formatPreToolDeny(harness = GENERIC_MCP.id, reason = "The user said stop by voice, through Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
+export function formatPreToolDeny(harness = GENERIC_MCP.id, reason = "The user asked you to stop via Jynx. Stop what you are doing now, say briefly where you got to, and wait for them.") {
   return formatPreToolDenyForHarness(harness, reason);
 }
 
@@ -2131,14 +2177,27 @@ export function normalizeHookInvocation(rawEventName, rawEvent = {}, extraArg = 
     source.response ??
     undefined;
 
+  const parseMaybeJsonObject = (val) => {
+    if (val && typeof val === "object" && !Array.isArray(val)) return val;
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+        } catch {
+          // Ignore malformed stringified args.
+        }
+      }
+    }
+    return null;
+  };
   const agToolCall = source.toolCall || source.tool_call || null;
   const agRawName = String(agToolCall?.name || source.toolName || "").trim();
-  const agRawArgs = (agToolCall?.args || source.toolInput || {}) && typeof (agToolCall?.args || source.toolInput) === "object"
-    ? (agToolCall?.args || source.toolInput)
-    : {};
+  const agRawArgs = parseMaybeJsonObject(agToolCall?.args) || parseMaybeJsonObject(source.toolInput) || {};
 
   let tool_name = source.tool_name;
-  let tool_input = source.tool_input && typeof source.tool_input === "object" ? source.tool_input : undefined;
+  let tool_input = parseMaybeJsonObject(source.tool_input) || undefined;
   if (!tool_name && harness === "antigravity" && agRawName) {
     if (agRawName === "run_command") {
       tool_name = "Bash";
@@ -2383,13 +2442,21 @@ async function guard(event, getSession = () => sessionName(event)) {
   if (!sessionId) return;
   let cfg = null;
   try {
-    cfg = config(event.harness, { includePrivateKey: false });
+    cfg = config(event.harness, { includePrivateKey: false, includePublicKey: false });
   } catch {
     return;
   }
+  const getSendCfg = () => {
+    try {
+      return config(event.harness, { includePrivateKey: false });
+    } catch {
+      return cfg;
+    }
+  };
   let stopped = null;
   let phoneLive = false;
   let phoneConnected = false;
+  let desktopConnected = false;
   let pendingSteerCount = 0;
   let promptKey = "";
   let statusAt = 0;
@@ -2401,31 +2468,39 @@ async function guard(event, getSession = () => sessionName(event)) {
   let awaitedRemote = false;
   const now = Date.now();
   const localPresence = readPresenceCache(cfg.url, now);
+  const gPath = guardPath(sessionId);
   try {
-    prevGuardRaw = readFileSync(guardPath(sessionId), "utf8");
-    const cached = JSON.parse(prevGuardRaw);
-    parsedGuard = cached && typeof cached === "object" ? cached : null;
-    promptKey = typeof cached.promptKey === "string" ? cached.promptKey : "";
-    statusAt = Number(cached.statusAt ?? 0);
-    statusState = cached.statusState && typeof cached.statusState === "object"
-      ? cached.statusState
-      : statusAt > 0
-        ? { at: statusAt }
-        : null;
-    watchdog = cached.watchdog ?? null;
-    cachedAt = Number(cached.at ?? 0);
-    pendingSteerCount = Number(cached.pendingSteerCount ?? 0);
-    const prevStopped = cached.stopped === true;
-    const prevLive = localPresence && localPresence.at > cachedAt ? localPresence.phone_live : cached.phoneLive === true;
-    const prevConnected =
-      localPresence && localPresence.at > cachedAt
-        ? localPresence.phone_connected
-        : cached.phoneConnected === true || prevLive;
-    const ttl = prevLive || prevConnected || prevStopped ? GUARD_ONLINE_TTL_MS : GUARD_OFFLINE_TTL_MS;
-    if (now - cachedAt < ttl) {
-      stopped = prevStopped;
-      phoneLive = prevLive;
-      phoneConnected = prevConnected;
+    if (existsSync(gPath)) {
+      prevGuardRaw = readFileSync(gPath, "utf8");
+      const cached = JSON.parse(prevGuardRaw);
+      parsedGuard = cached && typeof cached === "object" ? cached : null;
+      promptKey = typeof cached.promptKey === "string" ? cached.promptKey : "";
+      statusAt = Number(cached.statusAt ?? 0);
+      statusState = cached.statusState && typeof cached.statusState === "object"
+        ? cached.statusState
+        : statusAt > 0
+          ? { at: statusAt }
+          : null;
+      watchdog = cached.watchdog ?? null;
+      cachedAt = Number(cached.at ?? 0);
+      pendingSteerCount = Number(cached.pendingSteerCount ?? 0);
+      const prevStopped = cached.stopped === true;
+      const prevLive = localPresence && localPresence.at > cachedAt ? localPresence.phone_live : cached.phoneLive === true;
+      const prevConnected =
+        localPresence && localPresence.at > cachedAt
+          ? localPresence.phone_connected
+          : cached.phoneConnected === true || prevLive;
+      const prevDesktop =
+        localPresence && localPresence.at > cachedAt
+          ? localPresence.desktop_connected === true
+          : cached.desktopConnected === true;
+      const ttl = prevLive || prevConnected || prevDesktop || prevStopped ? GUARD_ONLINE_TTL_MS : GUARD_OFFLINE_TTL_MS;
+      if (now - cachedAt < ttl) {
+        stopped = prevStopped;
+        phoneLive = prevLive;
+        phoneConnected = prevConnected;
+        desktopConnected = prevDesktop;
+      }
     }
   } catch {
     // Not asked yet.
@@ -2437,12 +2512,14 @@ async function guard(event, getSession = () => sessionName(event)) {
       stopped = pres.stopped === true;
       phoneLive = pres.phone_live === true;
       phoneConnected = pres.phone_connected === true || phoneLive;
+      desktopConnected = pres.desktop_connected === true || pres.desk_active === true;
       pendingSteerCount = Number(pres.pending_steer_count ?? 0);
-      writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-guard");
+      writePresenceCache(cfg.url, phoneLive, phoneConnected, "hook-guard", Date.now(), desktopConnected);
     } catch {
       stopped = false;
       phoneLive = localPresence?.phone_live === true;
       phoneConnected = localPresence?.phone_connected === true || phoneLive;
+      desktopConnected = localPresence?.desktop_connected === true;
     }
     cachedAt = Date.now();
   }
@@ -2474,6 +2551,7 @@ async function guard(event, getSession = () => sessionName(event)) {
         stopped,
         phoneLive,
         phoneConnected,
+        desktopConnected,
         pendingSteerCount: nextSteerCount,
         ...(mergedPromptKey ? { promptKey: mergedPromptKey } : {}),
         statusAt: nextAt,
@@ -2502,7 +2580,7 @@ async function guard(event, getSession = () => sessionName(event)) {
         { spoken: alert.spoken, text: alert.text, level: alert.level, needs_user: true, session: getSession() },
         4_000,
         sessionId,
-        cfg,
+        getSendCfg(),
       ).catch(() => {});
     }
     const candidate = classifyToolActivity(event.tool_name, event.tool_input, event.harness);
@@ -2558,11 +2636,13 @@ async function guard(event, getSession = () => sessionName(event)) {
       if (targetPath && allowedRoots.length > 0 && allowedRoots.every((root) => isOutsideWorkspace(targetPath, root))) {
         await handleWorkspaceWriteGuard(event, {
           targetPath,
-          cfg,
+          cfg: getSendCfg(),
           session: getSession(),
           sessionId,
           phoneLive,
           phoneConnected,
+          desktopConnected,
+          freshPresence: awaitedRemote,
         });
       }
     }
@@ -2581,7 +2661,7 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
   const sessionId = String(event.session_id ?? "");
   let cfg = null;
   try {
-    cfg = config(event.harness, { includePrivateKey: false });
+    cfg = config(event.harness, { includePrivateKey: false, includePublicKey: false });
   } catch {
     return;
   }
@@ -2594,8 +2674,11 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
 
   if (sessionId) {
     try {
-      guardCached = JSON.parse(readFileSync(guardPath(sessionId), "utf8"));
-      pendingSteerCount = Number(guardCached?.pendingSteerCount ?? 0);
+      const gPath = guardPath(sessionId);
+      if (existsSync(gPath)) {
+        guardCached = JSON.parse(readFileSync(gPath, "utf8"));
+        pendingSteerCount = Number(guardCached?.pendingSteerCount ?? 0);
+      }
     } catch {
       guardCached = null;
     }
@@ -2611,11 +2694,13 @@ async function postToolUse(event, getSession = () => sessionName(event)) {
       try {
         const pres = await call("presence", { session: getSession() }, 2_500, sessionId, cfg);
         pendingSteerCount = Number(pres.pending_steer_count ?? 0);
-        writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true || pres.phone_live === true, "hook-post-tool");
+        const desktopConn = pres.desktop_connected === true || pres.desk_active === true;
+        writePresenceCache(cfg.url, pres.phone_live === true, pres.phone_connected === true || pres.phone_live === true, "hook-post-tool", Date.now(), desktopConn);
         if (sessionId && guardCached && typeof guardCached === "object") {
           guardCached.at = Date.now();
           guardCached.phoneLive = pres.phone_live === true;
           guardCached.phoneConnected = pres.phone_connected === true || pres.phone_live === true;
+          guardCached.desktopConnected = desktopConn;
           guardCached.pendingSteerCount = pendingSteerCount;
           mkdirSync(stateDir(), { recursive: true });
           writeFileSync(guardPath(sessionId), JSON.stringify(guardCached), { mode: 0o600 });
@@ -2943,7 +3028,7 @@ export function parseWorkspaceWriteDecision(answer, { sensitive = false } = {}) 
   return null;
 }
 
-async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sessionId, phoneLive, phoneConnected }) {
+async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sessionId, phoneLive, phoneConnected, desktopConnected = false, freshPresence = false }) {
   const harness = event?.harness || GENERIC_MCP.id;
   const fileName = basename(targetPath) || "this file";
   const emitDecision = (decision, reason = "") => {
@@ -2959,13 +3044,6 @@ async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sess
     return;
   }
 
-  const phoneDriven = isRecentlyPhoneDriven(sessionId);
-  const phoneReachable = phoneLive || phoneConnected;
-  if (atKeyboard() && !phoneDriven && !phoneReachable) {
-    fallbackForceAsk();
-    return;
-  }
-
   const sensitive = isSensitivePath(targetPath, event?.cwd);
   const scopeRoot = resolveWorkspaceWriteScope(targetPath);
   const rule = !sensitive && scopeRoot ? `EditPath:${scopeRoot}` : null;
@@ -2974,13 +3052,15 @@ async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sess
   let result = null;
   try {
     if (ws) {
-      if (!ws.isConnected()) {
+      if (!ws.isAnyReachable()) {
         fallbackForceAsk();
         return;
       }
-    } else if (!phoneLive && !phoneConnected) {
-      fallbackForceAsk();
-      return;
+    } else if (!phoneLive && !phoneConnected && !desktopConnected) {
+      if (freshPresence || !(await isConnected(cfg, { bypassCache: true, acceptDesktop: true }))) {
+        fallbackForceAsk();
+        return;
+      }
     }
 
     const deadline = Date.now() + ANSWER_SECONDS * 1000;
@@ -3001,6 +3081,7 @@ async function handleWorkspaceWriteGuard(event, { targetPath, cfg, session, sess
       payload,
       deadline,
       acceptConnected: true,
+      acceptDesktop: true,
     });
   } catch {
     fallbackForceAsk();
@@ -3270,7 +3351,9 @@ async function captureTurnCheckpointAsync({ sessionId = "", session = "", cwd = 
 export function loadTurnCheckpoint(key) {
   if (!key) return null;
   try {
-    const parsed = JSON.parse(readFileSync(checkpointPath(key), "utf8"));
+    const p = checkpointPath(key);
+    if (!existsSync(p)) return null;
+    const parsed = JSON.parse(readFileSync(p, "utf8"));
     return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
@@ -3285,9 +3368,9 @@ export function isUndoPhrase(text) {
   return /\b(undo|revert|roll\s*back)\b/i.test(raw);
 }
 
-/** Enriches a voice wake instruction with pre-turn git checkpoint context when the user asks to undo. */
+/** Enriches a Jynx wake instruction with pre-turn git checkpoint context when the user asks to undo. */
 export function formatCheckpointWakeNote(said, checkpoint = null) {
-  const base = `The user said this to you by voice, through Jynx, as their next instruction: "${said}"`;
+  const base = `Request from Jynx: "${said}"`;
   if (!checkpoint || !isUndoPhrase(said)) return base;
   const snapshotNote = checkpoint.stashSha
     ? `pre-turn stash snapshot ${checkpoint.stashSha}`
@@ -3328,7 +3411,9 @@ export function buildStopVoiceFields(lastMessage, project, usageAlert = null, gi
     spoken,
     tone,
     ...(spoken_details ? { spoken_details } : {}),
-    expect_reply: Boolean(usageAlert || spoken_details || largeBlastRadius),
+    // Agent turn completions in Live mode invite natural conversational follow-up
+    // (for example answering "Want me to merge to main?"), so keep post-speech listening open.
+    expect_reply: true,
   };
 }
 
@@ -3371,9 +3456,25 @@ function joinNaturalList(items) {
  */
 export function extractInteractiveQuestions(toolName, toolInput = {}) {
   if (!isInteractiveQuestionTool(toolName)) return [];
-  const input = toolInput && typeof toolInput === "object" ? toolInput : {};
-  const rawList = Array.isArray(input.questions)
-    ? input.questions
+  let input = toolInput;
+  if (typeof input === "string") {
+    try {
+      input = JSON.parse(input);
+    } catch {
+      input = {};
+    }
+  }
+  input = input && typeof input === "object" ? input : {};
+  let rawQuestions = input.questions;
+  if (typeof rawQuestions === "string") {
+    try {
+      rawQuestions = JSON.parse(rawQuestions);
+    } catch {
+      rawQuestions = null;
+    }
+  }
+  const rawList = Array.isArray(rawQuestions)
+    ? rawQuestions
     : input.question || input.prompt
       ? [input]
       : [];
@@ -3386,13 +3487,15 @@ export function extractInteractiveQuestions(toolName, toolInput = {}) {
     if (!question) continue;
     const header = String(raw.header ?? "").replace(/\s+/g, " ").trim();
     const multiSelect = Boolean(raw.is_multi_select || raw.multiSelect || raw.allow_multiple || raw.multi_select);
-    const rawOptions = Array.isArray(raw.options)
-      ? raw.options
-      : Array.isArray(raw.choices)
-        ? raw.choices
-        : Array.isArray(raw.follow_up)
-          ? raw.follow_up
-          : [];
+    let rawOptsCandidate = raw.options ?? raw.choices ?? raw.follow_up;
+    if (typeof rawOptsCandidate === "string") {
+      try {
+        rawOptsCandidate = JSON.parse(rawOptsCandidate);
+      } catch {
+        rawOptsCandidate = [];
+      }
+    }
+    const rawOptions = Array.isArray(rawOptsCandidate) ? rawOptsCandidate : [];
     const options = [];
     let recommend = "";
     for (const opt of rawOptions) {
@@ -3519,18 +3622,28 @@ export function formatInteractiveAnswersDenyReason(answers) {
   return lines.join("\n");
 }
 
-async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline, acceptConnected = false }) {
-  const isPhoneReachable = (res) =>
-    acceptConnected ? (res.phone_live !== false || res.phone_connected === true) : res.phone_live !== false;
+async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline, acceptConnected = false, acceptDesktop = false }) {
+  const isReachable = (res) => {
+    if (acceptDesktop) {
+      return (
+        res.phone_live !== false ||
+        res.phone_connected === true ||
+        res.desktop_connected === true ||
+        res.desk_active === true ||
+        Boolean(ws?.isDesktopConnected?.())
+      );
+    }
+    return acceptConnected ? (res.phone_live !== false || res.phone_connected === true) : res.phone_live !== false;
+  };
   let result = await call("ask", payload, 30_000, sessionId, cfg);
-  if (ws && result.status === "pending" && isPhoneReachable(result)) {
-    const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected });
+  if (ws && result.status === "pending" && isReachable(result)) {
+    const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected, acceptDesktop });
     if (outcome.kind === "answer") {
       result = outcome.message;
     } else if (outcome.kind === "removed") {
       result = await call("get_answer", { id: result.id, wait_seconds: 0, session }, 5_000, sessionId, cfg).catch(() => result);
     } else if (outcome.kind === "closed" && Date.now() < deadline) {
-      while (result.status === "pending" && isPhoneReachable(result) && Date.now() < deadline) {
+      while (result.status === "pending" && isReachable(result) && Date.now() < deadline) {
         const remainingMs = deadline - Date.now();
         if (remainingMs <= 1000) break;
         const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -3538,7 +3651,7 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
       }
     }
   } else {
-    while (result.status === "pending" && isPhoneReachable(result) && Date.now() < deadline) {
+    while (result.status === "pending" && isReachable(result) && Date.now() < deadline) {
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 1000) break;
       const left = Math.max(1, Math.min(25, Math.floor(remainingMs / 1000)));
@@ -3551,9 +3664,9 @@ async function waitForAskResult({ cfg, ws, session, sessionId, payload, deadline
 /**
  * Intercepts interactive option-selection modals (Antigravity `ask_question`,
  * Claude Code `AskUserQuestion`, Gemini CLI `ask_user`, Cursor `AskQuestion`, etc.)
- * while the user is Live on Jynx so they can choose hands-free instead of walking
- * back to their computer. Falls back silently to the normal screen modal if offline,
- * at the keyboard, or unanswered.
+ * whenever Jynx is reachable (Live, phone connected, or Desktop Companion active,
+ * whether at the desk or away) so the user can choose from their phone or desktop
+ * companion. Falls back silently to the normal screen modal if fully offline or unanswered.
  */
 /** Materializes phone image/file attachments from notes/answers to `~/.jynx/attachments/` (`0o600`). */
 export async function materializeAttachmentsForHooks(items, cfg = null, { dir = stateDir(), idPrefix = "att" } = {}) {
@@ -3574,13 +3687,9 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
   const questions = extractInteractiveQuestions(event.tool_name, event.tool_input);
   if (questions.length === 0) return;
   const sessionId = String(event.session_id ?? "");
-  const phoneDriven = isRecentlyPhoneDriven(sessionId);
   const cfg = config(event.harness);
-  const cachedPresence = readPresenceCache(cfg.url);
-  const cachedReachable = cachedPresence ? (cachedPresence.phone_live || cachedPresence.phone_connected) : null;
-  if (cachedReachable === false) return;
-  if (atKeyboard() && !phoneDriven && cachedReachable !== true) return;
   const acceptConnected = true;
+  const acceptDesktop = true;
 
   const session = sessionName(event);
   const clientId = `askq-${stateKey(sessionId, session)}`;
@@ -3588,9 +3697,9 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
   const answers = [];
   try {
     if (ws) {
-      if (!(acceptConnected ? ws.isConnected() : ws.isLive())) return;
+      if (!ws.isAnyReachable()) return;
     } else {
-      if (!(acceptConnected ? await isConnected(cfg) : await isLive(cfg))) return;
+      if (!(await isConnected(cfg, { bypassCache: true, acceptDesktop }))) return;
     }
     for (let i = 0; i < questions.length; i += 1) {
       const q = questions[i];
@@ -3602,7 +3711,16 @@ async function askQuestionHook(event, { fromPermissionRequest = false } = {}) {
         expiresIn: ANSWER_SECONDS,
         waitSeconds: ws ? 0 : 25,
       });
-      const result = await waitForAskResult({ cfg, ws, session, sessionId, payload, deadline, acceptConnected });
+      const result = await waitForAskResult({
+        cfg,
+        ws,
+        session,
+        sessionId,
+        payload,
+        deadline,
+        acceptConnected,
+        acceptDesktop,
+      });
       if (!result) return;
       if (result.status === "pending") {
         await call("cancel", { id: result.id }, 4_000, sessionId, cfg).catch(() => {});
@@ -3648,15 +3766,16 @@ async function permissionRequest(event) {
     const allowed = new Set([...(sessionId ? allowedRules(sessionId) : []), ...globalAllowedRules()]);
     if (allowed.has(rule)) return decide("allow");
   }
-  // You are at the keyboard: the usual dialog is in front of you, unless this turn was driven from Jynx
-  // or the Jynx app is actively connected on your phone.
-  const phoneDriven = isRecentlyPhoneDriven(sessionId);
+  // Route permission prompts to Jynx whenever the phone or Desktop Companion is reachable
+  // (whether at the desk or away). Skip network calls only when a fresh cache explicitly confirms all channels are offline.
   const cfg = config(event.harness);
   const cachedPresence = readPresenceCache(cfg.url);
-  const cachedReachable = cachedPresence ? (cachedPresence.phone_live || cachedPresence.phone_connected) : null;
+  const cachedReachable = cachedPresence
+    ? (cachedPresence.phone_live || cachedPresence.phone_connected || cachedPresence.desktop_connected)
+    : null;
   if (cachedReachable === false) return;
-  if (atKeyboard() && !phoneDriven && cachedReachable !== true) return;
   const acceptConnected = true;
+  const acceptDesktop = true;
 
   const session = sessionName(event);
   const clientId = `perm-${stateKey(sessionId, session)}`;
@@ -3664,9 +3783,9 @@ async function permissionRequest(event) {
   let result;
   try {
     if (ws) {
-      if (!(acceptConnected ? ws.isConnected() : ws.isLive())) return;
+      if (!ws.isAnyReachable()) return;
     } else {
-      if (!(acceptConnected ? await isConnected(cfg) : await isLive(cfg))) return;
+      if (!(await isConnected(cfg, { bypassCache: true, acceptDesktop }))) return;
     }
     const { spoken, text, context } = describeRequest(toolName, event.tool_input, event.cwd, event.harness);
     const voiceFields = buildPermissionVoiceFields(toolName, event.tool_input, risky, rule, context);
@@ -3689,9 +3808,14 @@ async function permissionRequest(event) {
       cfg,
     );
 
-    const stillReachable = (r) => (acceptConnected ? r.phone_live !== false || r.phone_connected === true : r.phone_live !== false);
+    const stillReachable = (r) =>
+      r.phone_live !== false ||
+      r.phone_connected === true ||
+      r.desktop_connected === true ||
+      r.desk_active === true ||
+      Boolean(ws?.isDesktopConnected?.());
     if (ws && result.status === "pending" && stillReachable(result)) {
-      const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected });
+      const outcome = await ws.waitForAnswer(result.id, deadline, { acceptConnected, acceptDesktop });
       if (outcome.kind === "answer") {
         result = outcome.message;
       } else if (outcome.kind === "removed") {
@@ -3737,7 +3861,7 @@ async function permissionRequest(event) {
   } else if (meaning === "no") {
     // "No, use pnpm instead": their words go back as what to do.
     const plain = /^(no|nope|nah)[.!]?$/i.test(answer);
-    decide("deny", plain ? "The user said no by voice, through Jynx." : `The user refused by voice, through Jynx, saying: "${answer}". Treat that as their instruction.`);
+    decide("deny", plain ? "The user said no via Jynx." : `The user declined via Jynx, saying: "${answer}". Treat that as their instruction.`);
   }
   // Anything else was not a clear yes or no: the usual dialog decides.
 }
@@ -3971,7 +4095,7 @@ async function main() {
         cwd: event.cwd,
         transcriptPath: event.transcript_path,
       });
-      await call("presence", { session }, 3_000, sessionId, config(harness, { includePrivateKey: false })).catch(() => {});
+      await call("presence", { session }, 3_000, sessionId, config(harness, { includePrivateKey: false, includePublicKey: false })).catch(() => {});
       return;
     case "PermissionRequest":
       return permissionRequest(event);
@@ -4052,7 +4176,7 @@ async function main() {
               { doing: initialDoing, resumed: true, session, ...(sessionId ? { session_id: sessionId } : {}) },
               4_000,
               sessionId,
-              config(harness, { includePrivateKey: false }),
+              config(harness, { includePrivateKey: false, includePublicKey: false }),
             ),
       ]);
       return;
@@ -4066,7 +4190,7 @@ async function main() {
         rmSync(namePath(sessionId), { force: true });
         rmSync(saidPath(stateKey(sessionId, session)), { force: true });
       }
-      await call("status", { doing: "", session, ...(sessionId ? { session_id: sessionId } : {}) }, 4_000, sessionId, config(harness, { includePrivateKey: false }));
+      await call("status", { doing: "", session, ...(sessionId ? { session_id: sessionId } : {}) }, 4_000, sessionId, config(harness, { includePrivateKey: false, includePublicKey: false }));
       return;
     case "Stop": {
       if (sessionId) rmSync(guardPath(sessionId), { force: true });

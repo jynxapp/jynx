@@ -197,10 +197,30 @@ test("always-on redactSecrets and sanitizeTurnText scrub secrets, sensitive path
     assert.ok(!withPath.includes(".env.local"));
     assert.ok(withPath.includes("[REDACTED:SENSITIVE_PATH]"));
 
-    const wrapped = sanitizeTurnText(
+    const wrappedNew = sanitizeTurnText(
+      'Request from Jynx:\n"Fix the auth tests"\n\nInstructions:\n1. Call `jynx.status`\n2. Complete',
+    );
+    assert.equal(wrappedNew, "Fix the auth tests");
+
+    const wrappedSteerWithHandoff = sanitizeTurnText(
+      'Mid-flight steering from Jynx (apply immediately):\n"Fix the "Login" button"\n\nSession handoff context:\nPrevious session: Auth\n\nAttached images/files from user:\n- /tmp/a.png\n\nInstructions:\n1. Call `jynx.status`',
+    );
+    assert.equal(wrappedSteerWithHandoff, 'Fix the "Login" button');
+
+    const wrappedHookWake = sanitizeTurnText(
+      'Request from Jynx: "Run tests" (Pre-turn git checkpoint saved: abc123)',
+    );
+    assert.equal(wrappedHookWake, "Run tests");
+
+    const wrappedHeadless = sanitizeTurnText(
+      "You are answering a request from Jynx through Jynx Mac. Keep it brief.\n\nUser request: Check status",
+    );
+    assert.equal(wrappedHeadless, "Check status");
+
+    const wrappedLegacy = sanitizeTurnText(
       'Live voice request from the user via Jynx AirPods:\n"Fix the auth tests"\n\nInstructions:\n1. Call `jynx.status`\n2. Complete',
     );
-    assert.equal(wrapped, "Fix the auth tests");
+    assert.equal(wrappedLegacy, "Fix the auth tests");
 
     const reminded = sanitizeTurnText("<system-reminder>Internal note</system-reminder>\n[NEW_SESSION] Check billing");
     assert.equal(reminded, "Check billing");
@@ -771,18 +791,18 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
 test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
   try {
-    assert.equal(CLI_VERSION, "2.2.2");
-    assert.equal(readCliVersion(), "2.2.2");
-    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.2.2");
+    assert.equal(CLI_VERSION, "2.2.5");
+    assert.equal(readCliVersion(), "2.2.5");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.2.5");
 
     const customPkg = join(tmp, "package.json");
-    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.2.2" }));
-    assert.equal(readCliVersion(customPkg), "2.2.2");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.2.5" }));
+    assert.equal(readCliVersion(customPkg), "2.2.5");
 
     // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
     assert.equal(detectInstalledHookVersion(tmp), null);
     const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
-    assert.equal(capsNoHook.cli_version, "2.2.2");
+    assert.equal(capsNoHook.cli_version, "2.2.5");
     assert.equal("hook_version" in capsNoHook, false);
 
     // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
@@ -809,7 +829,7 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
     assert.equal(res1.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 1);
-    assert.equal(capUploads[0].cli_version, "2.2.2");
+    assert.equal(capUploads[0].cli_version, "2.2.5");
     assert.equal(capUploads[0].hook_version, "0.6.0");
 
     // Unchanged versions skip PUT
@@ -1597,6 +1617,94 @@ test("hook capability scan cooldown skips redundant scans on unchanged turns, by
     assert.equal(oc2.lifecycleSynced, 1);
     assert.equal(ocLifecycle[0].events[0].action, "archive");
     assert.equal(ocLifecycle[0].events[0].external_id, "oc-active");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("collectAntigravitySessions skips archived and deleted conversations so history sync never resurrects them", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sync-ag-arch-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeHarnessKey(tmp, "antigravity", { url: "https://api.getjynx.app/mcp", key: "agt_ag_arch" });
+
+    const activeId = "11111111-1111-4111-8111-111111111111";
+    const archivedId = "22222222-2222-4222-8222-222222222222";
+    const deletedId = "33333333-3333-4333-8333-333333333333";
+    const now = Date.now();
+
+    for (const [id, text] of [
+      [activeId, "Active conversation turn"],
+      [archivedId, "Archived conversation turn that must not sync"],
+      [deletedId, "Deleted conversation turn that must not sync"],
+    ]) {
+      const logDir = join(tmp, ".gemini", "antigravity", "brain", id, ".system_generated", "logs");
+      mkdirSync(logDir, { recursive: true });
+      writeFileSync(
+        join(logDir, "transcript.jsonl"),
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            created_at: new Date(now - 3000).toISOString(),
+            content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>`,
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            created_at: new Date(now - 1000).toISOString(),
+            content: `Reply for ${id}`,
+          }),
+        ].join("\n") + "\n",
+      );
+    }
+
+    // Known sessions marks activeId unarchived (with canonical name) and archivedId archived
+    writeFileSync(
+      join(tmp, ".jynx", "antigravity-known-sessions.json"),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [activeId]: { name: "iPhone log upgrades", archived: false, updatedAt: now },
+          [archivedId]: { name: "Voice listening fix", archived: true, updatedAt: now },
+        },
+      }),
+    );
+    writeFileSync(
+      join(tmp, ".jynx", "deleted-sessions.json"),
+      JSON.stringify({
+        version: 1,
+        ids: { [`antigravity:${deletedId}`]: now },
+      }),
+    );
+
+    const historyCalls = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/sessions/history")) {
+        historyCalls.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const sweepRes = await syncHarnessHistory({ home: tmp, harness: "antigravity", source: "sweep", fetchImpl });
+    assert.equal(sweepRes.ok, true);
+    assert.equal(historyCalls.length, 1);
+    assert.equal(historyCalls[0].external_id, activeId);
+    assert.equal(historyCalls[0].session, "iPhone log upgrades");
+
+    // Even a targeted hook sync for an archived sessionId must be skipped
+    const targetedRes = await syncHarnessHistory({
+      home: tmp,
+      harness: "antigravity",
+      sessionId: archivedId,
+      session: "Voice listening fix",
+      source: "hook",
+      fetchImpl,
+    });
+    assert.equal(targetedRes.ok, true);
+    assert.equal(historyCalls.length, 1);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

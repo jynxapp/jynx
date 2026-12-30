@@ -93,7 +93,7 @@ export {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "2.2.2";
+export const CLI_VERSION = "2.2.5";
 
 export const HARNESS_IDS = LOCAL_HISTORY_HARNESS_IDS;
 
@@ -547,22 +547,28 @@ export function sanitizeTurnText(rawText) {
     .replace(/<environment_context>[\s\S]*?<\/environment_context>/gi, "")
     .trim();
 
-  // Unwrap Antigravity / Bridge voice prompt wrapper (including optional attachment block before Instructions):
-  // "Live voice request from the user via Jynx AirPods:\n\"<prompt>\"\n\n[Attached ...]\n\nInstructions:\n..."
-  const liveVoiceMatch = /^Live voice request from the user via Jynx[^:]*:\s*\n?"([\s\S]*?)"\s*(?:\n+Attached (?:images\/)?files from user[\s\S]*)?(?:\n+Instructions:[\s\S]*)?$/i.exec(s);
-  if (liveVoiceMatch) {
-    s = liveVoiceMatch[1].trim();
+  // Unwrap Antigravity / Bridge / Hook Jynx prompt wrappers (including optional handoff, attachment,
+  // Instructions, or pre-turn git checkpoint blocks):
+  // - "Request from Jynx:\n\"<prompt>\"\n\n[Session handoff context: ...]\n\n[Attached ...]\n\nInstructions:\n..."
+  // - "Mid-flight steering from Jynx (apply immediately):\n\"<prompt>\"\n\n..."
+  // - Legacy "Live voice request from the user via Jynx AirPods:\n\"<prompt>\"\n\n..."
+  const jynxRequestMatch =
+    /^(?:Request from Jynx|Mid-flight steering from Jynx[^:]*|Mid-flight steering from (?:the )?user via Jynx[^:]*|Live voice request from the user via Jynx[^:]*):\s*\n?"([\s\S]*?)"[ \t]*(?:(?:\s*\(Pre-turn git checkpoint[\s\S]*)|(?:\n+Session handoff context:[\s\S]*)|(?:\n+Attached (?:images\/)?files from user[\s\S]*)|(?:\n+Instructions:[\s\S]*))?$/i.exec(
+      s,
+    );
+  if (jynxRequestMatch) {
+    s = jynxRequestMatch[1].trim();
   }
 
-  // Unwrap hook.mjs wake wrapper (supports same-line or newline pre-turn git checkpoint note):
+  // Unwrap legacy hook.mjs wake wrapper (supports same-line or newline pre-turn git checkpoint note):
   // "The user said this to you by voice through Jynx...:\n\"<prompt>\"..."
   const wakeVoiceMatch = /^The user said this to you by voice[^:]*:\s*\n?"([\s\S]*?)"\s*(?:[\s\n]+\(Pre-turn git checkpoint[\s\S]*)?$/i.exec(s);
   if (wakeVoiceMatch) {
     s = wakeVoiceMatch[1].trim();
   }
 
-  // Unwrap Bridge / Headless spokenSystemPrompt prefix:
-  s = s.replace(/^You are answering a live hands-free voice request through Jynx[\s\S]*?User request:\s*/i, "");
+  // Unwrap Bridge / Headless spokenSystemPrompt prefix (new and legacy):
+  s = s.replace(/^You are answering a (?:live hands-free voice request|request from Jynx) through Jynx[\s\S]*?User request:\s*/i, "");
 
   // Strip control prefixes in any order (e.g. "[VOICE_TASK ...] [NEW_SESSION] <prompt>").
   let prev = "";
@@ -879,10 +885,35 @@ export function isAntigravitySubagentTranscript(filePath) {
   }
 }
 
+function readKnownAntigravitySessionsSafe(home) {
+  const doc = readJsonNoSymlink(join(home, ".jynx", "antigravity-known-sessions.json"));
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return {};
+  return doc.sessions && typeof doc.sessions === "object" && !Array.isArray(doc.sessions) ? doc.sessions : {};
+}
+
+function readDeletedAntigravityIdsSafe(home) {
+  const out = new Set();
+  const doc = readJsonNoSymlink(join(home, ".jynx", "deleted-sessions.json"));
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return out;
+  const maps = [doc.ids, doc.deleted];
+  for (const m of maps) {
+    if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+    for (const key of Object.keys(m)) {
+      if (key.startsWith("antigravity:")) {
+        const id = key.slice("antigravity:".length).trim();
+        if (id) out.add(id);
+      }
+    }
+  }
+  return out;
+}
+
 function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd }) {
   const results = [];
   const brainDir = join(home, ".gemini", "antigravity", "brain");
   if (!existsSync(brainDir)) return results;
+  const knownSessions = readKnownAntigravitySessionsSafe(home);
+  const deletedIds = readDeletedAntigravityIdsSafe(home);
 
   let dirs = [];
   try {
@@ -894,6 +925,10 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
   const candidates = [];
   for (const d of dirs) {
     if (sessionId && d.name !== sessionId) continue;
+    if (knownSessions[d.name]?.archived === true) continue;
+    if (deletedIds.has(d.name)) continue;
+    const regEntry = lookupRegistrySession(home, "antigravity", d.name, registryDoc);
+    if (regEntry?.archived === true) continue;
     const logPath = join(brainDir, d.name, ".system_generated", "logs", "transcript.jsonl");
     try {
       const st = lstatSync(logPath);
@@ -994,6 +1029,7 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
     if (!tail || (tail.unchanged && !sessionId)) continue;
 
     const reg = lookupRegistrySession(home, "antigravity", item.id, registryDoc);
+    const known = knownSessions[item.id] && knownSessions[item.id].archived !== true ? knownSessions[item.id] : null;
     const resolvedCwd = cwd || reg?.cwd || "";
     const rawSessionName = String(sessionName || "").trim();
     const usableSessionName =
@@ -1004,7 +1040,10 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
     const regName = reg?.name && !["scratch", "voice", "voice chat", "antigravity", "antigravity chat"].includes(String(reg.name).trim().toLowerCase())
       ? reg.name
       : "";
-    const nonPromptTitle = reg?.agentNamed && regName ? regName : (usableSessionName || regName);
+    const knownName = known?.name && !["scratch", "voice", "voice chat", "antigravity", "antigravity chat"].includes(String(known.name).trim().toLowerCase())
+      ? known.name
+      : "";
+    const nonPromptTitle = reg?.agentNamed && regName ? regName : (usableSessionName || regName || knownName);
     const promptTitle = cleanSessionTitle(tail.records.find((r) => r.role === "user")?.rawText || "", resolvedCwd, home);
     const resolvedName = nonPromptTitle || promptTitle || "Antigravity Chat";
     const isPromptDerivedTitle = !nonPromptTitle && Boolean(promptTitle);

@@ -350,14 +350,15 @@ test("bridge.mjs discoverHarnessAutomations normalizes claude, antigravity, and 
 });
 
 test("hook.mjs regressions: dynamic display names, --harness arg, generic-mcp default, call_mcp_tool risky detection, afterFileEdit PostToolUse, and generalized workspace write guard", async () => {
-  // 1. Dynamic display names (zero hardcoded "Claude Code")
-  assert.equal(compactionNotice("billing", "auto", "grok-build"), "Heads up, Grok Build is auto-compacting context on billing.");
-  assert.equal(compactionNotice("billing", "manual", "codex"), "Heads up, Codex is compacting context on billing.");
-  assert.equal(compactionNotice("billing", "auto"), "Heads up, your coding agent is auto-compacting context on billing.");
+  // 1. Dynamic display names (zero hardcoded "Claude Code", zero filler openers)
+  assert.equal(compactionNotice("billing", "auto", "grok-build"), "Grok Build is auto-compacting context on billing.");
+  assert.equal(compactionNotice("billing", "manual", "codex"), "Codex is compacting context on billing.");
+  assert.equal(compactionNotice("billing", "auto"), "Your coding agent is auto-compacting context on billing.");
 
   const alert = detectUsageAlert("429 rate limit exceeded", "billing", "gemini");
-  assert.match(alert.spoken, /Gemini CLI hit a usage or rate limit/);
+  assert.match(alert.spoken, /^Gemini CLI hit a usage or rate limit/);
   assert.ok(!alert.spoken.includes("Claude Code"));
+  assert.ok(!/^heads up/i.test(alert.spoken));
 
   const genericReq = describeRequest("CustomTool", {}, "/tmp/app", "codex");
   assert.match(genericReq.text, /^Codex wants to use CustomTool/);

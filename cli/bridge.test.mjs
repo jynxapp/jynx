@@ -55,6 +55,7 @@ import {
   saveFlowAllowlist,
   sendIMessage,
   splitCommandArgv,
+  spokenSystemPrompt,
   stageBridgeRuntime,
   StallAlertTracker,
   SUPPORTED_AGENT_TOOLS,
@@ -1307,7 +1308,7 @@ test("remote [UPDATE_COMPONENTS] safely spawns npx without shell and re-runs swe
     assert.equal(controllerSpawnCalls[0].opts.shell, false);
     assert.equal(capPayloads.length, 1);
     assert.equal(capPayloads[0].hook_version, "0.7.0");
-    assert.equal(capPayloads[0].cli_version, "2.2.1");
+    assert.equal(capPayloads[0].cli_version, "2.2.2");
     assert.ok(tells.some((t) => t.spoken.includes("Updated Jynx hooks and CLI tools")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -1625,6 +1626,85 @@ test("createBridgeController handles hello notes before automation sync and skip
       false,
       "immediate WS reconnect hello must skip redundant automation scan and PUT",
     );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("bridge stall alerts omit filler openers and spokenSystemPrompt instructs concise natural speech", async () => {
+  const prompt = spokenSystemPrompt("Jynx Bridge");
+  assert.match(prompt, /zero filler openers/i);
+  assert.match(prompt, /never read raw branch names/i);
+  assert.ok(!prompt.includes("\u2014"));
+
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-stall-concise-"));
+  try {
+    mkdirSync(join(tmp, ".jynx"), { recursive: true });
+    writeFileSync(join(tmp, ".jynx", "config.json"), JSON.stringify({ url: "https://api.getjynx.app/mcp", key: "agt_stall" }));
+
+    const tells = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (u.endsWith("/mcp")) {
+        const body = JSON.parse(init.body);
+        if (body.params?.name === "tell") tells.push(body.params.arguments);
+      }
+      return { ok: true, status: 200, json: async () => ({ result: { structuredContent: { ok: true } } }) };
+    };
+
+    class MockWebSocket {
+      constructor() {
+        this.readyState = 1;
+        this.listeners = new Map();
+        queueMicrotask(() => {
+          this.emit("open", {});
+          this.emit("message", {
+            data: JSON.stringify({
+              type: "hello",
+              phone_live: true,
+              questions: [
+                {
+                  id: "q-stalled-1",
+                  agent: { name: "Claude Code" },
+                  spoken: "Run tests?",
+                  choices: ["yes", "no"],
+                  created_at: Date.now() - 4 * 60 * 1000,
+                },
+              ],
+              notes: [],
+            }),
+          });
+          setTimeout(() => {
+            this.readyState = 3;
+            this.emit("close", { code: 1000, reason: "done" });
+          }, 30);
+        });
+      }
+      addEventListener(type, fn) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type, evt) {
+        for (const fn of this.listeners.get(type) ?? []) fn(evt);
+      }
+      send() {}
+      close() {}
+    }
+
+    const ctrl = createBridgeController({
+      plat: "win32",
+      home: tmp,
+      fetchImpl,
+      detectActiveToolsImpl: () => [],
+      sleepGuard: { setActive() {} },
+    });
+
+    await ctrl.runWebSocketOnce({ WebSocketImpl: MockWebSocket });
+    const stallTell = tells.find((t) => /waiting \d+ minutes/i.test(t.spoken));
+    assert.ok(stallTell, "expected stalled question tell");
+    assert.equal(stallTell.spoken, "Claude Code has been waiting 3 minutes for your answer.");
+    assert.ok(!/^heads up/i.test(stallTell.spoken));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

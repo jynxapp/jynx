@@ -938,7 +938,7 @@ export function buildVoicePrompt(rawText, sessionLabel = "", persona = null, att
     "Instructions:",
     "1. Call `jynx.status` with a brief 3 to 5 word progress label only on meaningful milestones or phase shifts (for example researching, editing files, building, or running tests), not on every rapid tool call. Status updates stay visual on the user's phone by default so they know what is happening without being interrupted.",
     "2. Complete the request thoroughly using your available tools (web search, browser, workspace files, MCP tools, or commands as needed).",
-    `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose (no markdown, backticks, bullet lists, raw URLs, or em-dashes) so the user hears your answer in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
+    `3. As soon as you have the answer or finish the task, clear \`jynx.status\` (empty string) and call \`jynx.tell\` with a concise 1 to 3 sentence spoken summary in natural plain prose that goes straight into the substance with zero filler openers (never start with "Heads up!", "Quick update!", or "Good news!"), never reads raw branch names or automation titles verbatim, includes brief natural context for what the update is about, and uses no markdown, backticks, bullet lists, raw URLs, or em-dashes so the user hears your answer cleanly in their AirPods. Put any extra detail in the \`text\` field. ${sessionHint}`.trim(),
     "4. If you hit a genuine decision or approval gate, call `jynx.ask` followed by `jynx.get_answer`.",
     ...(personaLine ? [personaLine] : []),
   ].join("\n");
@@ -1400,7 +1400,7 @@ export async function applyPreemptiveQuotaFailover(
       conn,
       "tell",
       {
-        spoken: `Heads up, ${fromSpoken} hit zero percent quota, so I switched to ${toSpoken} for this turn.`,
+        spoken: `${fromSpoken} hit zero percent quota, so I switched to ${toSpoken} for this turn.`,
         text: `Pre-emptive quota switch: ${decision.fromModel} (0%) -> ${decision.toModel}.`,
         tone: "heads_up",
         expect_reply: false,

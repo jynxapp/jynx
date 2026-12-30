@@ -129,8 +129,8 @@ Each iPhone inbox supports multiple named inbound webhooks (`GET/POST /v1/phone/
 
 ## 7. On-Device & Optional BYOK Voice / AI Engines
 
-- **On-Device TTS (default, zero cloud audio):** Kokoro (5 studio voices), PocketTTS, Supertonic 3 + 0ms cold-start greeting cache.
-- **On-Device ASR:** FluidAudio ASR + Apple Speech + optional 600 MB Sharper Hearing local model.
+- **On-Device TTS (default, zero cloud audio):** Gradium Phonon 31m (recommended default for new users: compact ~170 MB CoreML download, nearly 3x smaller than Kokoro, ~20-40 ms true streaming on Apple Neural Engine, 25 English voices, Apache 2.0), Kokoro (5 studio voices + custom technical IPA lexicon; existing Kokoro users stay unaffected), PocketTTS (with 100% on-device voice cloning), Supertonic 3, and optional beta LLM voices (NeuTTS 2E & Chatterbox Nano in Voice Settings), paired with an upgraded on-device pronunciation and cadence engine (natural acronyms, plural acronyms, and bare domains like `.com.au`) + 0ms cold-start greeting cache.
+- **On-Device ASR:** FluidAudio ASR + Apple Speech + optional 445 MB Sharper Hearing local model.
 - **On-Device Conversational Intelligence:** Apple Intelligence Foundation Models with deterministic local fallbacks.
 - **Optional BYOK Cloud Voices (Pro, direct device-to-provider):** ElevenLabs, OpenAI TTS.
 - **Optional End-to-End Encryption (Pro):** `X25519 + HKDF-SHA256 + AES-256-GCM` between your computer and iPhone.

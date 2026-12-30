@@ -172,22 +172,29 @@ test("a session's status is the opening of what it was asked", () => {
   assert.ok(long.length <= 160 && long.endsWith("\u2026"), long);
 });
 
-test("PreCompact gives a warm heads-up for auto and manual context compaction", () => {
-  assert.equal(compactionNotice("jynx server", "auto", "claude"), "Heads up, Claude Code is auto-compacting context on jynx server.");
-  assert.equal(compactionNotice("jynx server", "manual", "claude"), "Heads up, Claude Code is compacting context on jynx server.");
-  assert.equal(compactionNotice("jynx server", "auto", "gemini"), "Heads up, Gemini CLI is auto-compacting context on jynx server.");
-  assert.equal(compactionNotice("jynx server", "auto"), "Heads up, your coding agent is auto-compacting context on jynx server.");
+test("PreCompact gives a concise notice without filler openers for auto and manual context compaction", () => {
+  assert.equal(compactionNotice("jynx server", "auto", "claude"), "Claude Code is auto-compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "manual", "claude"), "Claude Code is compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "auto", "gemini"), "Gemini CLI is auto-compacting context on jynx server.");
+  assert.equal(compactionNotice("jynx server", "auto"), "Your coding agent is auto-compacting context on jynx server.");
 });
 
-test("detectUsageAlert flags rate limits, 5-hour caps, quotas, and provider overload", () => {
+test("detectUsageAlert flags rate limits, 5-hour caps, quotas, and provider overload without filler openers", () => {
   const limit = detectUsageAlert("You have reached your 5-hour limit on Claude Pro.", "jynx server");
   assert.equal(limit.kind, "usage_limit");
   assert.equal(limit.level, "urgent");
-  assert.match(limit.spoken, /usage or rate limit on jynx server/);
+  assert.match(limit.spoken, /^Your coding agent hit a usage or rate limit on jynx server/);
+  assert.ok(!/^heads up/i.test(limit.spoken));
 
   const overload = detectUsageAlert("API error: overloaded_error please retry", "jynx server");
   assert.equal(overload.level, "urgent");
-  assert.match(overload.spoken, /overloaded on jynx server/);
+  assert.match(overload.spoken, /^The AI provider is overloaded on jynx server/);
+  assert.ok(!/^heads up/i.test(overload.spoken));
+
+  const auth = detectUsageAlert("HTTP 401 authentication_error", "jynx server", "claude");
+  assert.equal(auth.category, "auth_error");
+  assert.match(auth.spoken, /^Claude Code hit an authentication error on jynx server/);
+  assert.ok(!/^heads up/i.test(auth.spoken));
 
   assert.equal(detectUsageAlert("All 14 tests passed cleanly.", "jynx server"), null);
 });
@@ -212,7 +219,8 @@ test("evaluateWatchdog detects stuck retry loops, high-burn turns, and respects 
   assert.equal(lastAlert?.kind, "retry_loop");
   assert.equal(lastAlert?.level, "urgent");
   assert.equal(lastAlert?.count, 5);
-  assert.match(lastAlert.spoken, /repeated running npm test 5 times/);
+  assert.match(lastAlert.spoken, /^Jynx repeated running tests 5 times in a row\. Say Jynx stop it if it looks stuck\.$/);
+  assert.ok(!/^heads up/i.test(lastAlert.spoken));
 
   // 6th call within cooldown should NOT spam another alert
   const suppressed = evaluateWatchdog(state, {
@@ -222,6 +230,15 @@ test("evaluateWatchdog detects stuck retry loops, high-burn turns, and respects 
     now: t0 + 55_000,
   });
   assert.equal(suppressed.alert, null);
+
+  // A single call after cooldown (3 min) while old burst is still inside 5-min window must NOT re-trigger
+  const afterCooldownSingle = evaluateWatchdog(suppressed.nextState, {
+    toolName: "Bash",
+    input: { command: "npm test" },
+    session: "Jynx",
+    now: t0 + 230_000,
+  });
+  assert.equal(afterCooldownSingle.alert, null);
 
   // High-burn turn threshold triggers budget check alert
   let burnState = null;
@@ -238,7 +255,122 @@ test("evaluateWatchdog detects stuck retry loops, high-burn turns, and respects 
   }
   assert.equal(burnAlert?.kind, "high_burn");
   assert.equal(burnAlert?.count, 35);
-  assert.match(burnAlert.spoken, /35 tool calls/);
+  assert.match(burnAlert.spoken, /^Jynx has made 35 tool calls this turn\. Say Jynx stop it if you want to pause it\.$/);
+  assert.ok(!/^quick budget check/i.test(burnAlert.spoken));
+
+  // Watchdog humanizes grep/rg/git/file extensions/mcp__* and never repeats long session names twice
+  const triggerLoop = (toolName, input, session = "Improving Jynx Slash Commands") => {
+    let s = null;
+    let out = null;
+    for (let i = 0; i < 5; i++) {
+      const r = evaluateWatchdog(s, { toolName, input, session, now: t0 + i * 5_000 });
+      s = r.nextState;
+      out = r.alert;
+    }
+    return out;
+  };
+  const grepAlert = triggerLoop("Bash", { command: "grep -n foo bar.ts" }, "Natural voice flow");
+  assert.equal(
+    grepAlert?.spoken,
+    "Natural voice flow repeated searching files 5 times in a row. Say Jynx stop it if it looks stuck.",
+  );
+  const gitAlert = triggerLoop("Bash", { command: "git status --short" }, "Release prep");
+  assert.match(gitAlert?.spoken, /^Release prep repeated running git 5 times/);
+  const swiftTestAlert = triggerLoop("Bash", { command: "cd MacApp && swift test" }, "Mac build");
+  assert.match(swiftTestAlert?.spoken, /^Mac build repeated running tests 5 times/);
+  const readAlert = triggerLoop("read_file", { Path: "/tmp/App/Jynx/LiveMode.swift" }, "Audio fix");
+  assert.match(readAlert?.spoken, /^Audio fix repeated reading LiveMode 5 times/);
+  assert.ok(!readAlert?.spoken.includes(".swift"), readAlert?.spoken);
+  const editAlert = triggerLoop("edit_file", { Path: "/tmp/cli/session-history-sync.mjs" }, "Sync fix");
+  assert.match(editAlert?.spoken, /^Sync fix repeated editing session history sync 5 times/);
+  assert.ok(!editAlert?.spoken.includes(".mjs"), editAlert?.spoken);
+  const mcpAlert = triggerLoop("mcp__github__create_pull_request", { title: "x" }, "PR flow");
+  assert.match(mcpAlert?.spoken, /^PR flow repeated using create pull request on github 5 times/);
+  assert.ok(!mcpAlert?.spoken.includes("mcp__"), mcpAlert?.spoken);
+});
+
+test("evaluateWatchdog distinguishes read_file paths/ranges, searches, and MCP args without false retry loops", () => {
+  const t0 = 1_700_000_000_000;
+  let state = null;
+  const distinctReads = [
+    { Path: "/repo/App/Jynx/LiveMode.swift", StartLine: 9295, EndLine: 9385 },
+    { Path: "/repo/App/Jynx/LiveMode.swift", StartLine: 9620, EndLine: 9715 },
+    { Path: "/repo/App/Jynx/Interface/LiveView.swift", StartLine: 465, EndLine: 685 },
+    { Path: "/repo/App/Jynx/StreamingSpeechPlayer.swift", StartLine: 480, EndLine: 760 },
+    { Path: "/repo/App/Jynx/StreamingSpeechPlayer.swift", StartLine: 761, EndLine: 901 },
+  ];
+  for (let i = 0; i < distinctReads.length; i++) {
+    const res = evaluateWatchdog(state, {
+      toolName: "read_file",
+      input: distinctReads[i],
+      session: "Kokoro voice research",
+      now: t0 + i * 5_000,
+    });
+    state = res.nextState;
+    assert.equal(res.alert, null);
+  }
+
+  // Distinct search_web and mcp__jynx__status calls must also have distinct signatures
+  for (let i = 0; i < 5; i++) {
+    const searchRes = evaluateWatchdog(state, {
+      toolName: "search_web",
+      input: { query: `kokoro query ${i}` },
+      session: "Kokoro voice research",
+      now: t0 + 30_000 + i * 2_000,
+    });
+    state = searchRes.nextState;
+    assert.equal(searchRes.alert, null);
+
+    const statusRes = evaluateWatchdog(state, {
+      toolName: "mcp__jynx__status",
+      input: { doing: `Step ${i}`, session: "Kokoro voice research" },
+      session: "Kokoro voice research",
+      now: t0 + 45_000 + i * 2_000,
+    });
+    state = statusRes.nextState;
+    assert.equal(statusRes.alert, null);
+  }
+
+  // Identical file + range 5 times in a row STILL triggers a retry_loop alert with friendly label
+  let stuckState = null;
+  let stuckAlert = null;
+  for (let i = 0; i < 5; i++) {
+    const res = evaluateWatchdog(stuckState, {
+      toolName: "read_file",
+      input: { Path: "/repo/App/Jynx/LiveMode.swift", StartLine: 1, EndLine: 100 },
+      session: "Kokoro voice research",
+      now: t0 + i * 2_000,
+    });
+    stuckState = res.nextState;
+    stuckAlert = res.alert;
+  }
+  assert.equal(stuckAlert?.kind, "retry_loop");
+  assert.match(stuckAlert.spoken, /repeated reading LiveMode 5 times in a row/);
+  assert.doesNotMatch(stuckAlert.spoken, /\.swift/);
+  assert.match(stuckAlert.text, /read_file:Jynx\/LiveMode\.swift#1-100/);
+
+  // Non-consecutive repeats within the window say "in the last 5 minutes" rather than "in a row"
+  let interleavedState = null;
+  let interleavedAlert = null;
+  for (let i = 0; i < 5; i++) {
+    interleavedState = evaluateWatchdog(interleavedState, {
+      toolName: "Edit",
+      input: { file_path: `/repo/file-${i}.ts` },
+      session: "Jynx",
+      now: t0 + i * 10_000,
+    }).nextState;
+    const testRes = evaluateWatchdog(interleavedState, {
+      toolName: "Bash",
+      input: { command: "npm test" },
+      session: "Jynx",
+      now: t0 + i * 10_000 + 2_000,
+    });
+    interleavedState = testRes.nextState;
+    interleavedAlert = testRes.alert;
+  }
+  assert.equal(interleavedAlert?.kind, "retry_loop");
+  assert.match(interleavedAlert.spoken, /5 times in the last 5 minutes/);
+  assert.doesNotMatch(interleavedAlert.spoken, /in a row/);
 });
 
 test("end-to-end: hook runs from a path with spaces, denies when stopped, negative-caches offline, and wakes on Listen", async () => {
@@ -360,7 +492,7 @@ test("end-to-end: Stop escalates rate-limit errors urgently and PreToolUse alert
     assert.equal(tells.length, 1);
     assert.equal(tells[0].level, "urgent");
     assert.equal(tells[0].needs_user, true);
-    assert.match(tells[0].spoken, /repeated running npm test 5 times/);
+    assert.match(tells[0].spoken, /repeated running tests 5 times/);
 
     // Stop with a 429 rate-limit message sends an urgent needs_user tell
     await runIgnoreIdle("Stop", {
@@ -519,7 +651,7 @@ test("PermissionRequest redacts secrets in context.command and text even without
   }
 });
 
-test("summaryLine strips UUIDs, SHAs, branch prefixes, package versions, and long PR numbers for clean speech", () => {
+test("summaryLine strips UUIDs, SHAs, branch prefixes, package versions, filler openers, and long PR numbers for clean speech", () => {
   const messy =
     "Release train complete (origin/main c961bc3): deployed Version 79ddebf0-7c47-40dd-9c33-202ced57d396 on feat/auth-token-refresh for PR #13448 and published getjynx@1.5.0.";
   const spoken = summaryLine(messy);
@@ -530,6 +662,10 @@ test("summaryLine strips UUIDs, SHAs, branch prefixes, package versions, and lon
   assert.ok(!spoken.includes("@1.5.0"));
   assert.match(spoken, /auth token refresh/);
   assert.match(spoken, /the pull request/);
+
+  assert.equal(summaryLine("Heads up! Your pull request for changing user names is merged."), "Your pull request for changing user names is merged.");
+  assert.equal(summaryLine("Quick update: tests failed on feature/changing-user-names."), "Tests failed on changing user names.");
+  assert.equal(summaryLine("Good news, all 12 checks passed."), "All 12 checks passed.");
 });
 
 test("buildPermissionVoiceFields and buildStopVoiceFields emit schema v9 smart voice controls", () => {
@@ -1544,17 +1680,34 @@ test("buildWorkspaceWriteAskPayload and parseWorkspaceWriteDecision cover all 4 
   assert.equal(normal.confirm, undefined);
   assert.equal(normal.context?.file_path, "/Users/nick/Apps/jynx/MacApp/Sources/JynxMacCore/MacBridge.swift");
   assert.doesNotMatch(normal.spoken, /\.swift|\/Users\//, "spoken line must stay plain English without raw paths or extensions");
+  assert.equal(normal.spoken, "Your agent wants to edit a file outside your workspace. Allow once, always, or no?");
   assert.match(normal.text, /MacBridge\.swift/);
   assert.match(normal.text, /\/Users\/nick\/Apps\/jynx\/MacApp\/Sources\/JynxMacCore\/MacBridge\.swift/);
+
+  const worktreeWrite = buildWorkspaceWriteAskPayload({
+    targetPath: "/Users/nick/.gemini/antigravity/worktrees/abc/fix-new-session-chat-bind-a1b2c3d4/LiveMode.swift",
+    scopeRoot: "/Users/nick/.gemini/antigravity/worktrees/abc/fix-new-session-chat-bind-a1b2c3d4",
+    sensitive: false,
+    harness: "antigravity",
+    session: "Chat bind",
+  });
+  assert.equal(
+    worktreeWrite.spoken,
+    "Antigravity wants to edit a file outside your workspace. Allow once, always, or no?",
+  );
+  assert.ok(worktreeWrite.terms?.includes("new session chat bind"), `expected humanized folder term, got: ${worktreeWrite.terms}`);
+  assert.ok(!worktreeWrite.terms?.some((t) => /^fix\b|a1b2c3d4/i.test(t)), `raw worktree prefix/hash must be stripped: ${worktreeWrite.terms}`);
 
   const sensitive = buildWorkspaceWriteAskPayload({
     targetPath: "/Users/nick/Apps/jynx/.env.production",
     scopeRoot: "/Users/nick/Apps/jynx",
     sensitive: true,
+    harness: "antigravity",
     session: "I setup an automation",
   });
   assert.deepEqual(sensitive.choices, ["Allow this time", "No"]);
   assert.equal(sensitive.confirm, true);
+  assert.equal(sensitive.spoken, "Antigravity wants to edit a sensitive file outside your workspace. Allow once or no?");
 
   // Parsing all 4 options + natural speech + refusals
   assert.deepEqual(parseWorkspaceWriteDecision("Allow this time"), { decision: "allow_once" });

@@ -93,7 +93,7 @@ export {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "2.2.1";
+export const CLI_VERSION = "2.2.2";
 
 export const HARNESS_IDS = LOCAL_HISTORY_HARNESS_IDS;
 

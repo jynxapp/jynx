@@ -240,6 +240,7 @@ test("Antigravity sidecar reads live quotaInfo.remainingFraction and pre-emptive
   assert.equal(tells.length, 1);
   assert.equal(tells[0].tool, "tell");
   assert.match(tells[0].args.spoken, /zero percent quota/i);
+  assert.ok(!/^heads up/i.test(tells[0].args.spoken), "quota switch notice must not start with filler opener");
   assert.equal(tells[0].args.session, "API Refactor");
 });
 

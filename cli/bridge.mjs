@@ -1535,7 +1535,7 @@ export function spokenSystemPrompt(companionName = `Jynx ${defaultCompanionLabel
   return (
     `You are answering a live hands-free voice request through ${companionName}. ` +
     `Do NOT call any Jynx MCP tools or mention Jynx credentials; ${companionName} will speak your final response directly to the user's AirPods. ` +
-    `Keep your answer concise and natural: 2 to 3 spoken sentences in plain prose with no markdown, bullet points, backticks, raw URLs, or em-dashes.`
+    `Keep your answer concise and natural: go straight into the substance with zero filler openers (never start with "Heads up!", "Quick update!", or "Good news!"), never read raw branch names or automation titles verbatim, include brief natural context for what the update is about, and write 2 to 3 spoken sentences in plain prose with no markdown, bullet points, backticks, raw URLs, or em-dashes.`
   );
 }
 
@@ -3186,7 +3186,7 @@ export function createBridgeController({
         key: cfg.key,
         tool: "tell",
         args: {
-          spoken: `Heads up, ${q.agentName} has been waiting ${mins} minutes for your answer.`,
+          spoken: `${q.agentName} has been waiting ${mins} minutes for your answer.`,
           session: sessionName,
         },
         fetchImpl,

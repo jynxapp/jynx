@@ -93,12 +93,12 @@ export function projectName(cwd) {
   return cwd ? basename(cwd).replace(/[-_]+/g, " ") : "your project";
 }
 
-/** Warm heads-up when a harness compacts context so the wearer knows why memory reset. */
+/** Concise notice when a harness compacts context so the wearer knows why memory reset. */
 export function compactionNotice(project, trigger, harness = "") {
   const mode = String(trigger || "").toLowerCase() === "auto" ? "auto-compacting" : "compacting";
   const resolved = harness && harness !== GENERIC_MCP.id ? getHarnessDisplayName(harness) : "";
-  const label = resolved && resolved !== GENERIC_MCP.displayName ? resolved : "your coding agent";
-  return `Heads up, ${label} is ${mode} context on ${project}.`;
+  const label = resolved && resolved !== GENERIC_MCP.displayName ? resolved : "Your coding agent";
+  return `${label} is ${mode} context on ${project}.`;
 }
 
 /**
@@ -120,14 +120,14 @@ export function detectUsageAlert(message, project = "your project", harness = ""
   if (!raw) return null;
   const { category, matched } = classifyFailure(raw);
   if (!matched || category === "other") return null;
-  const actor = harness ? getHarnessDisplayName(harness) : "your coding agent";
+  const actor = harness ? getHarnessDisplayName(harness) : "Your coding agent";
   let spoken;
   if (category === "overloaded") {
-    spoken = `Heads up, the AI provider is overloaded on ${project}. You may want to retry or switch models.`;
+    spoken = `The AI provider is overloaded on ${project}. You may want to retry or switch models.`;
   } else if (category === "auth_error") {
-    spoken = `Heads up, ${actor} hit an authentication error on ${project}. Check your API key or login.`;
+    spoken = `${actor} hit an authentication error on ${project}. Check your API key or login.`;
   } else {
-    spoken = `Heads up, ${actor} hit a usage or rate limit on ${project}. Check your plan or switch models.`;
+    spoken = `${actor} hit a usage or rate limit on ${project}. Check your plan or switch models.`;
   }
   return {
     kind: "usage_limit",
@@ -138,35 +138,206 @@ export function detectUsageAlert(message, project = "your project", harness = ""
   };
 }
 
+function rawToolPath(input = {}) {
+  if (!input || typeof input !== "object") return "";
+  const candidate =
+    input.file_path ??
+    input.Path ??
+    input.TargetFile ??
+    input.AbsolutePath ??
+    input.path ??
+    input.SearchPath ??
+    input.DirectoryPath ??
+    input.SearchDirectory ??
+    (Array.isArray(input.paths) && input.paths.length > 0 ? input.paths[0] : "");
+  return typeof candidate === "string" ? candidate.trim() : "";
+}
+
+function compactPathLabel(rawPath) {
+  const clean = String(rawPath || "").trim().replace(/[\\/]+$/, "");
+  if (!clean) return "";
+  const file = basename(clean);
+  const parentDir = dirname(clean);
+  const parent = parentDir && parentDir !== "." && parentDir !== "/" ? basename(parentDir) : "";
+  return parent ? `${parent}/${file}` : file;
+}
+
+const READ_TOOL_RE = /^(?:read|read_file|view_file|read_many_files)$/i;
+const EDIT_TOOL_RE = /^(?:edit|write|notebookedit|edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file|replace)$/i;
+const SEARCH_TOOL_RE = /^(?:grep|glob|grep_search|find_by_name|list_dir|list_directory|search_file_content)$/i;
+const WEB_TOOL_RE = /^(?:websearch|webfetch|search_web|google_web_search|web_fetch)$/i;
+const SUBAGENT_TOOL_RE = /^(?:agent|task|invoke_subagent|run_workflow)$/i;
+
 /** Normalized signature for a tool call so repeated stuck retries can be detected cleanly. */
 export function toolSignature(toolName, input = {}) {
   const name = String(toolName || "unknown").trim();
-  if (name === "Bash") {
-    const cmd = String(input.command ?? "").trim().replace(/\s+/g, " ");
+  const safeInput = input && typeof input === "object" ? input : {};
+  if (name === "Bash" || name === "run_command" || name === "run_shell_command") {
+    const cmd = String(safeInput.command ?? safeInput.CommandLine ?? "").trim().replace(/\s+/g, " ");
     const words = cmd.split(" ").filter((w) => !/^[A-Z_]+=/.test(w));
     const head = words.slice(0, 3).join(" ").slice(0, 60);
-    return head ? `Bash:${head}` : "Bash";
+    return head ? `${name === "Bash" ? "Bash" : name}:${head}` : name;
   }
-  if (name === "Edit" || name === "Write" || name === "NotebookEdit") {
-    const file = typeof input.file_path === "string" && input.file_path.trim() ? basename(input.file_path.trim()) : "file";
+  if (EDIT_TOOL_RE.test(name)) {
+    const raw = rawToolPath(safeInput);
+    const file = raw ? basename(raw) : "file";
     return `${name}:${file}`;
+  }
+  if (READ_TOOL_RE.test(name)) {
+    if (Array.isArray(safeInput.paths) && safeInput.paths.length > 1) {
+      const files = safeInput.paths
+        .slice(0, 3)
+        .map((p) => compactPathLabel(String(p ?? "")))
+        .filter(Boolean)
+        .join(",");
+      return files ? `${name}:${files}${safeInput.paths.length > 3 ? `+${safeInput.paths.length - 3}` : ""}` : name;
+    }
+    const raw = rawToolPath(safeInput);
+    const file = raw ? compactPathLabel(raw) : "file";
+    const start = safeInput.StartLine ?? safeInput.start_line ?? safeInput.offset;
+    const end = safeInput.EndLine ?? safeInput.end_line ?? safeInput.limit;
+    const byteOffset = safeInput.ByteOffset ?? safeInput.byte_offset;
+    const hasStart = start !== undefined && start !== null && String(start).trim() !== "";
+    const hasEnd = end !== undefined && end !== null && String(end).trim() !== "";
+    const hasByte = byteOffset !== undefined && byteOffset !== null && String(byteOffset).trim() !== "";
+    const range = hasStart || hasEnd ? `#${hasStart ? start : ""}-${hasEnd ? end : ""}` : "";
+    const byteSuffix = hasByte ? `@${byteOffset}` : "";
+    return `${name}:${file}${range}${byteSuffix}`;
+  }
+  if (SEARCH_TOOL_RE.test(name)) {
+    const path = compactPathLabel(rawToolPath(safeInput));
+    const pattern = String(safeInput.pattern ?? safeInput.Pattern ?? safeInput.Query ?? safeInput.query ?? "")
+      .trim()
+      .replace(/\s+/g, " ");
+    const detail = [path, pattern].filter(Boolean).join(":").slice(0, 80);
+    return detail ? `${name}:${detail}` : name;
+  }
+  if (WEB_TOOL_RE.test(name)) {
+    const target = String(safeInput.query ?? safeInput.url ?? safeInput.Url ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 80);
+    return target ? `${name}:${target}` : name;
+  }
+  if (SUBAGENT_TOOL_RE.test(name)) {
+    const kind = String(safeInput.TypeName ?? safeInput.subagent_type ?? "").trim();
+    const role = String(safeInput.Role ?? safeInput.Description ?? safeInput.description ?? "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 50);
+    const detail = [kind, role].filter(Boolean).join(":");
+    return detail ? `${name}:${detail}` : name;
+  }
+  if (name.startsWith("mcp__") || name === "call_mcp_tool") {
+    const keys = Object.keys(safeInput).sort();
+    if (keys.length > 0) {
+      try {
+        const canonical = JSON.stringify(safeInput, keys);
+        const digest = createHash("sha1").update(canonical).digest("hex").slice(0, 8);
+        return `${name}:${digest}`;
+      } catch {
+        return name;
+      }
+    }
   }
   return name;
 }
 
+function humanizeFileLabel(rawPath) {
+  const name = basename(String(rawPath || "").trim());
+  if (!name) return "";
+  const stem = !name.startsWith(".") && name.includes(".") ? name.replace(/\.[^.]+$/, "") : name;
+  return stem.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim() || name;
+}
+
+function friendlyShellCommandLabel(rawCommand) {
+  // Strip leading `cd <dir> &&` chains so `cd MacApp && swift test` maps to "running tests".
+  const stripped = String(rawCommand || "")
+    .trim()
+    .replace(/^(?:cd\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*)+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const tokens = stripped.split(" ").filter((w) => w && !/^[A-Z_]+=/.test(w));
+  if (tokens.length === 0) return "running a command";
+  const cmd = basename(tokens[0]).toLowerCase();
+  const sub = (tokens[1] || "").toLowerCase();
+  const nonFlagTokens = tokens.slice(1).filter((t) => !t.startsWith("-"));
+  const firstSub = (nonFlagTokens[0] || "").toLowerCase();
+
+  if (["grep", "egrep", "fgrep", "rg", "ag", "ack", "fd", "find"].includes(cmd)) {
+    return "searching files";
+  }
+  if (["xcodebuild", "pytest", "vitest", "jest", "mocha", "rspec", "phpunit", "ctest"].includes(cmd)) {
+    return "running tests";
+  }
+  if (["npm", "pnpm", "yarn", "bun"].includes(cmd)) {
+    if (firstSub === "test" || (firstSub === "run" && /^test\b/i.test(nonFlagTokens[1] || ""))) return "running tests";
+    if (firstSub === "build" || (firstSub === "run" && /^build\b/i.test(nonFlagTokens[1] || ""))) return "building the project";
+    if (firstSub === "install" || firstSub === "ci" || firstSub === "add") return "installing packages";
+    if (/^(?:lint|check|typecheck)$/.test(firstSub)) return "running checks";
+  }
+  if (["swift", "cargo", "go", "dotnet", "gradle", "mvn"].includes(cmd)) {
+    if (firstSub === "test") return "running tests";
+    if (firstSub === "build") return "building the project";
+  }
+  if (cmd === "node" && tokens.some((t) => t === "--test")) {
+    return "running tests";
+  }
+  if (cmd === "git") {
+    return "running git";
+  }
+  if (["ls", "cat", "head", "tail", "sed", "awk", "wc", "stat", "file"].includes(cmd)) {
+    return "inspecting files";
+  }
+  if (["curl", "wget"].includes(cmd)) {
+    return "making a web request";
+  }
+  if (cmd && !cmd.startsWith("-") && /^[a-z0-9._-]+$/i.test(cmd)) {
+    const cleanSub = sub && !sub.startsWith("-") && /^[a-z0-9._-]+$/i.test(sub) && !sub.includes("/") ? ` ${sub}` : "";
+    return `running ${cmd}${cleanSub}`;
+  }
+  return "running a command";
+}
+
 function friendlyActionLabel(toolName, input = {}) {
-  if (toolName === "Bash") {
-    const desc = typeof input.description === "string" ? input.description.trim() : "";
+  const name = String(toolName || "").trim();
+  const safeInput = input && typeof input === "object" ? input : {};
+  if (name === "Bash" || name === "run_command" || name === "run_shell_command") {
+    const desc = typeof safeInput.description === "string" ? safeInput.description.trim() : "";
     if (desc) return desc.replace(/\.$/, "").slice(0, 50);
-    const cmd = String(input.command ?? "").trim().replace(/\s+/g, " ");
-    const words = cmd.split(" ").filter((w) => !/^[A-Z_]+=/.test(w)).slice(0, 2).join(" ");
-    return words ? `running ${words}` : "running a command";
+    const cmd = String(safeInput.command ?? safeInput.CommandLine ?? "").trim();
+    return friendlyShellCommandLabel(cmd);
   }
-  if (toolName === "Edit" || toolName === "Write" || toolName === "NotebookEdit") {
-    const file = typeof input.file_path === "string" && input.file_path.trim() ? basename(input.file_path.trim()) : "a file";
-    return `editing ${file}`;
+  if (EDIT_TOOL_RE.test(name)) {
+    const raw = rawToolPath(safeInput);
+    const label = humanizeFileLabel(raw);
+    return label ? `editing ${label}` : "editing a file";
   }
-  return `using ${toolName || "a tool"}`;
+  if (READ_TOOL_RE.test(name)) {
+    const raw = rawToolPath(safeInput);
+    const label = humanizeFileLabel(raw);
+    return label ? `reading ${label}` : "reading files";
+  }
+  if (SEARCH_TOOL_RE.test(name)) {
+    return "searching the codebase";
+  }
+  if (WEB_TOOL_RE.test(name)) {
+    return /fetch/i.test(name) ? "reading web docs" : "searching the web";
+  }
+  if (name.startsWith("mcp__")) {
+    const parts = name.split("__").filter(Boolean);
+    const serverLabel = (parts[1] || "").replace(/[-_]+/g, " ").trim();
+    const toolLabel = (parts.slice(2).join(" ") || parts[1] || "a tool").replace(/[-_]+/g, " ").trim();
+    if (serverLabel && toolLabel && toolLabel.toLowerCase() !== serverLabel.toLowerCase()) {
+      return `using ${toolLabel} on ${serverLabel}`;
+    }
+    return `using ${toolLabel || "a tool"}`;
+  }
+  if (name === "call_mcp_tool") {
+    const rawTool = String(safeInput.ToolName ?? safeInput.tool_name ?? "").replace(/[-_]+/g, " ").trim();
+    return rawTool ? `using ${rawTool}` : "using a tool";
+  }
+  return `using ${name ? name.replace(/[-_]+/g, " ") : "a tool"}`;
 }
 
 /**
@@ -200,19 +371,33 @@ export function evaluateWatchdog(
   let lastBurnAlertAt = Number(state.lastBurnAlertAt || 0);
   let alert = null;
 
-  const sameCount = recent.filter((entry) => entry.sig === sig).length;
+  const sinceAlert = lastLoopAlertAt > 0
+    ? recent.filter((entry) => Number(entry.at) > lastLoopAlertAt)
+    : recent;
+  const sameCount = sinceAlert.filter((entry) => entry.sig === sig).length;
+  let consecutiveCount = 0;
+  for (let i = sinceAlert.length - 1; i >= 0; i -= 1) {
+    if (sinceAlert[i].sig !== sig) break;
+    consecutiveCount += 1;
+  }
   const resolveSessionLabel = () => (typeof session === "function" ? session() : session);
+  const spokenStart = (label) => (label === "your agent" ? "Your agent" : label);
   if (sameCount >= loopThreshold && now - lastLoopAlertAt >= loopCooldownMs) {
     lastLoopAlertAt = now;
     const sessionLabel = resolveSessionLabel();
     const action = friendlyActionLabel(toolName, input);
+    const windowMinutes = Math.max(1, Math.round(loopWindowMs / 60_000));
+    const repetitionPhrase =
+      consecutiveCount >= loopThreshold
+        ? `${consecutiveCount} times in a row`
+        : `${sameCount} times in the last ${windowMinutes} minutes`;
     alert = {
       kind: "retry_loop",
       level: "urgent",
       count: sameCount,
       signature: sig,
-      spoken: `Heads up, ${sessionLabel} repeated ${action} ${sameCount} times in a row. Say Jynx stop ${sessionLabel} if it looks stuck.`.slice(0, 600),
-      text: `Watchdog: ${sessionLabel} repeated "${sig}" ${sameCount} times in the last ${Math.round(loopWindowMs / 60_000)} minutes.`,
+      spoken: `${spokenStart(sessionLabel)} repeated ${action} ${repetitionPhrase}. Say Jynx stop it if it looks stuck.`.slice(0, 600),
+      text: `Watchdog: ${sessionLabel} repeated "${sig}" ${sameCount} times in the last ${windowMinutes} minutes.`,
     };
   } else if (turnCalls >= turnCallThreshold && now - lastBurnAlertAt >= burnCooldownMs) {
     lastBurnAlertAt = now;
@@ -222,7 +407,7 @@ export function evaluateWatchdog(
       level: "tell",
       count: turnCalls,
       signature: sig,
-      spoken: `Quick budget check: ${sessionLabel} has made ${turnCalls} tool calls this turn. Say Jynx stop ${sessionLabel} if you want to pause it.`.slice(0, 600),
+      spoken: `${spokenStart(sessionLabel)} has made ${turnCalls} tool calls this turn. Say Jynx stop it if you want to pause it.`.slice(0, 600),
       text: `Watchdog: ${sessionLabel} has executed ${turnCalls} tool calls in the current turn without a check-in.`,
     };
   }
@@ -670,7 +855,7 @@ export function scrubForSpeech(markdown) {
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "")
     .replace(/\(\s*(?:origin\/[A-Za-z0-9._/-]+|version\s+[0-9a-f-]{6,}|[0-9a-f]{6,40}|[1-5]\d\d)\s*\)/gi, "")
     .replace(/\b(?:origin|upstream)\/([A-Za-z0-9._-]+)\b/g, "$1")
-    .replace(/\b(?:feat|fix|chore|refactor|docs|test|ci|build|perf|hotfix)\/([A-Za-z0-9._-]+)\b/gi, (_, slug) =>
+    .replace(/\b(?:feat|feature|fix|bugfix|chore|refactor|docs|test|ci|build|perf|hotfix|release|swarm|codex|claude|cursor|copilot)\/([A-Za-z0-9._-]+)\b/gi, (_, slug) =>
       slug.replace(/[-_]+/g, " "),
     )
     .replace(/\b(?:PR|pull request)\s*#?\d{4,}\b/gi, "the pull request")
@@ -685,13 +870,20 @@ export function scrubForSpeech(markdown) {
     .trim();
 }
 
+const LEADING_FILLER_RE =
+  /^(?:(?:just\s+a\s+)?(?:quick\s+)?heads\s+up|quick\s+(?:update|note|check|fyi)|good\s+news|great\s+news|fyi)\s*[,:!;-]+\s*/i;
+
 /**
- * What to say when Claude Code finishes: the opening of its last message, a
- * sentence or two. Never only "I've finished".
+ * What to say when a coding agent finishes: the opening of its last message, a
+ * sentence or two, with leading filler openers stripped. Never only "I've finished".
  */
 export function summaryLine(markdown) {
-  const text = scrubForSpeech(markdown);
+  let text = scrubForSpeech(markdown);
   if (!text) return "I\u2019ve finished.";
+  const stripped = text.replace(LEADING_FILLER_RE, "").trim();
+  if (stripped) {
+    text = stripped[0].toUpperCase() + stripped.slice(1);
+  }
   const sentences = text.match(/[^.!?]+[.!?]+(\s|$)|[^.!?]+$/g) ?? [text];
   let line = "";
   for (const sentence of sentences.slice(0, 2)) {
@@ -2472,7 +2664,7 @@ async function handleToolFailure(event, session, sessionId, project, harnessLabe
       if (await isLive(cfg)) {
         const spoken =
           usageAlert.category === "rate_limit"
-            ? `Heads up, ${harnessLabel} hit a rate or usage limit on ${project}. You can switch models or hand this session over in Jynx.`
+            ? `${harnessLabel} hit a rate or usage limit on ${project}. You can switch models or hand this session over in Jynx.`
             : usageAlert.spoken;
         await call(
           "tell",
@@ -2564,6 +2756,21 @@ export function isWorkspaceWriteAllowed(targetPath, sessionId = "") {
   return false;
 }
 
+function humanizeWorkspaceFolderLabel(scopeRoot) {
+  const raw = basename(String(scopeRoot || "").trim());
+  if (!raw) return "another folder";
+  let cleaned = raw
+    .replace(/^(?:swarm|worktree)[-_]+/i, "")
+    .replace(/^jynx[-_]+(?=\S)/i, "")
+    .replace(/^(?:feat|feature|fix|bugfix|hotfix|chore|refactor|docs|test|ci)[-_]+/i, "")
+    .replace(/[-_](?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{6,12}$/i, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) cleaned = raw.replace(/[-_]+/g, " ").trim();
+  return cleaned || "another folder";
+}
+
 /** Builds a Jynx `ask` payload for out-of-workspace file-write permission prompts across any hook-capable harness. */
 export function buildWorkspaceWriteAskPayload({
   targetPath,
@@ -2580,7 +2787,7 @@ export function buildWorkspaceWriteAskPayload({
   const safePath = redactSecrets(rawPath);
   const fileName = basename(rawPath) || "a file";
   const resolvedScope = scopeRoot || dirname(rawPath);
-  const folderLabel = basename(resolvedScope).replace(/[-_]+/g, " ").trim() || "another folder";
+  const folderLabel = humanizeWorkspaceFolderLabel(resolvedScope);
   const choices = sensitive
     ? ["Allow this time", "No"]
     : ["Allow this time", "Always in this chat", "Always allow", "No"];
@@ -2609,8 +2816,8 @@ export function buildWorkspaceWriteAskPayload({
         default: "Got it, passing that back.",
       };
   const spoken = sensitive
-    ? `${harnessDisplayName} wants to edit a sensitive file outside the active workspace in ${folderLabel}. Should I allow this time or say no?`
-    : `${harnessDisplayName} wants to edit a file in ${folderLabel}, which is outside the active workspace. Allow this time, always in this chat, always allow, or no?`;
+    ? `${harnessDisplayName} wants to edit a sensitive file outside your workspace. Allow once or no?`
+    : `${harnessDisplayName} wants to edit a file outside your workspace. Allow once, always, or no?`;
   const optionLines = sensitive
     ? ["1. Allow this time", "2. No (tell the agent what to do instead)"]
     : [

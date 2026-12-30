@@ -635,16 +635,19 @@ test("session-history-sync.mjs regressions: alias normalization, hook_version ga
     assert.equal(claudePerms.find((o) => o.id === "default").is_unrestricted, false);
 
     const codexCap = discoverHarnessCapabilities("codex", { home });
+    assert.equal(codexCap.supports_attachments, true);
     const codexPerms = codexCap.modes.find((m) => m.id === "permissions").option_details;
     assert.equal(codexPerms.find((o) => o.id === "full-auto").is_unrestricted, true);
     assert.equal(codexPerms.find((o) => o.id === "on-request").is_unrestricted, false);
 
     const agCap = discoverHarnessCapabilities("antigravity", { home });
+    assert.equal(agCap.supports_attachments, true);
     assert.equal(agCap.owns_session_lifecycle, true);
     assert.equal(agCap.plugins.find((p) => p.name === "internal-helper")?.internal_only, true);
     assert.equal(agCap.plugins.find((p) => p.name === "custom-skill")?.internal_only, undefined);
 
     const desktopCap = discoverHarnessCapabilities("claude-desktop", { home });
+    assert.equal(desktopCap.supports_attachments, true);
     assert.equal(desktopCap.supports_remote_launch, false);
     assert.equal(desktopCap.supports_history_sync, false);
     assert.equal(desktopCap.is_remote_mcp_only, true);

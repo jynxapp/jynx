@@ -75,31 +75,58 @@ export const MODEL_PRICING_PER_MILLION = {
 /** Neutral fallback rate used only when a log omits model ID or uses an unrecognized model. */
 const DEFAULT_PRICING = { input: 2.0, output: 10.0, cacheRead: 0.25, cacheWrite: 2.5 };
 
+const SORTED_MODEL_PRICING_KEYS = Object.keys(MODEL_PRICING_PER_MILLION).sort((a, b) => b.length - a.length);
+const MODEL_PRICING_CACHE = new Map();
+const MAX_MODEL_PRICING_CACHE = 256;
+
 /** Normalizes any model identifier to its closest local pricing entry. */
 export function resolveModelPricing(rawModel) {
-  const s = String(rawModel || "")
+  const cacheKey = typeof rawModel === "string" ? rawModel : String(rawModel || "");
+  const cached = MODEL_PRICING_CACHE.get(cacheKey);
+  if (cached) return cached;
+
+  let resolved = DEFAULT_PRICING;
+  const s = cacheKey
     .trim()
     .toLowerCase()
     .replace(/^[^/]+\//, "");
-  if (!s || s === "unknown") return DEFAULT_PRICING;
-  if (MODEL_PRICING_PER_MILLION[s]) return MODEL_PRICING_PER_MILLION[s];
-  const cleaned = s.replace(/\./g, "-").replace(/-(?:20\d{6}|latest|low|medium|high|xhigh|max|thinking)$/g, "");
-  if (MODEL_PRICING_PER_MILLION[cleaned]) return MODEL_PRICING_PER_MILLION[cleaned];
+  if (s && s !== "unknown") {
+    if (MODEL_PRICING_PER_MILLION[s]) {
+      resolved = MODEL_PRICING_PER_MILLION[s];
+    } else {
+      const cleaned = s.replace(/\./g, "-").replace(/-(?:20\d{6}|latest|low|medium|high|xhigh|max|thinking)$/g, "");
+      if (MODEL_PRICING_PER_MILLION[cleaned]) {
+        resolved = MODEL_PRICING_PER_MILLION[cleaned];
+      } else {
+        let matched = null;
+        for (const key of SORTED_MODEL_PRICING_KEYS) {
+          if (s.includes(key) || cleaned.includes(key)) {
+            matched = MODEL_PRICING_PER_MILLION[key];
+            break;
+          }
+        }
+        if (matched) {
+          resolved = matched;
+        } else if (s.includes("opus")) {
+          resolved = MODEL_PRICING_PER_MILLION["claude-opus-4-6"];
+        } else if (s.includes("sonnet")) {
+          resolved = MODEL_PRICING_PER_MILLION["claude-sonnet-4-6"];
+        } else if (s.includes("haiku")) {
+          resolved = MODEL_PRICING_PER_MILLION["claude-haiku-4-5"];
+        } else if (s.includes("gemini") && s.includes("flash")) {
+          resolved = MODEL_PRICING_PER_MILLION["gemini-2.5-flash"];
+        } else if (s.includes("gemini") || s.includes("neon") || s.includes("carbon") || s.includes("hydrogen")) {
+          resolved = MODEL_PRICING_PER_MILLION["gemini-4"];
+        } else if (s.includes("codex") || s.includes("gpt-5")) {
+          resolved = MODEL_PRICING_PER_MILLION["gpt-5"];
+        }
+      }
+    }
+  }
 
-  // Match longest pricing key prefix/substring
-  const keys = Object.keys(MODEL_PRICING_PER_MILLION).sort((a, b) => b.length - a.length);
-  for (const key of keys) {
-    if (s.includes(key) || cleaned.includes(key)) return MODEL_PRICING_PER_MILLION[key];
-  }
-  if (s.includes("opus")) return MODEL_PRICING_PER_MILLION["claude-opus-4-6"];
-  if (s.includes("sonnet")) return MODEL_PRICING_PER_MILLION["claude-sonnet-4-6"];
-  if (s.includes("haiku")) return MODEL_PRICING_PER_MILLION["claude-haiku-4-5"];
-  if (s.includes("gemini") && s.includes("flash")) return MODEL_PRICING_PER_MILLION["gemini-2.5-flash"];
-  if (s.includes("gemini") || s.includes("neon") || s.includes("carbon") || s.includes("hydrogen")) {
-    return MODEL_PRICING_PER_MILLION["gemini-4"];
-  }
-  if (s.includes("codex") || s.includes("gpt-5")) return MODEL_PRICING_PER_MILLION["gpt-5"];
-  return DEFAULT_PRICING;
+  if (MODEL_PRICING_CACHE.size >= MAX_MODEL_PRICING_CACHE) MODEL_PRICING_CACHE.clear();
+  MODEL_PRICING_CACHE.set(cacheKey, resolved);
+  return resolved;
 }
 
 /** Computes API-equivalent cost in USD from token counts. */
@@ -286,12 +313,232 @@ function walkMatchingFiles(rootDir, { maxDepth = 4, filter = () => true, out = [
   return out;
 }
 
+const BUF_KEY_TIMESTAMP = Buffer.from('"timestamp"');
+const BUF_KEY_CREATED_AT = Buffer.from('"created_at"');
+const BUF_KEY_CREATED_AT_CAMEL = Buffer.from('"createdAt"');
+
+const CLAUDE_TS_KEYS = [BUF_KEY_TIMESTAMP, BUF_KEY_CREATED_AT, BUF_KEY_CREATED_AT_CAMEL];
+const ANTIGRAVITY_TS_KEYS = [BUF_KEY_CREATED_AT, BUF_KEY_TIMESTAMP];
+const CODEX_TS_KEYS = [BUF_KEY_TIMESTAMP];
+
+const CLAUDE_FULL_PARSE_NEEDLES = [
+  Buffer.from('"usage"'),
+  Buffer.from("cost-state"),
+  Buffer.from("cost_state"),
+  Buffer.from("COST-STATE"),
+  Buffer.from("COST_STATE"),
+  Buffer.from("Cost-State"),
+  Buffer.from("Cost_State"),
+  Buffer.from('"costUSD"'),
+  Buffer.from('"cost_usd"'),
+];
+const ANTIGRAVITY_FULL_PARSE_NEEDLES = [
+  Buffer.from("PLANNER_RESPONSE"),
+  Buffer.from("planner_response"),
+  Buffer.from("Planner_Response"),
+];
+const CODEX_FULL_PARSE_NEEDLES = [
+  Buffer.from("token_count"),
+  Buffer.from("session_meta"),
+  Buffer.from("turn_context"),
+];
+
+const TOP_LEVEL_SCAN_WINDOW = 1024;
+
+function isAsciiWs(byte) {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0d || byte === 0x0a;
+}
+
+function trimmedObjectBounds(buf) {
+  let start = 0;
+  let end = buf.length - 1;
+  while (start <= end && isAsciiWs(buf[start])) start++;
+  while (end >= start && isAsciiWs(buf[end])) end--;
+  if (start >= end || buf[start] !== 0x7b || buf[end] !== 0x7d) return null;
+  return { start, end };
+}
+
+function hasAnyBufferNeedle(buf, needles) {
+  for (let i = 0; i < needles.length; i++) {
+    if (buf.indexOf(needles[i]) !== -1) return true;
+  }
+  return false;
+}
+
+/**
+ * Checks whether a JSON key starting at `idx` inside `buf[start..end]` sits at top-level object depth 1
+ * without decoding or parsing the full line. Returns `"top"`, `"nested"`, or `"unknown"` (caller falls back to JSON.parse).
+ */
+function classifyJsonKeyDepth(buf, start, end, idx) {
+  // Key must follow `{` or `,` (skipping whitespace), which also rejects escaped `\"key\"` inside strings.
+  let prev = idx - 1;
+  while (prev >= start && isAsciiWs(buf[prev])) prev--;
+  if (prev < start || (buf[prev] !== 0x7b && buf[prev] !== 0x2c)) return "nested";
+
+  // Case A: near the start of the JSON object -> forward depth scan from `{` to `idx`.
+  if (idx - start <= TOP_LEVEL_SCAN_WINDOW) {
+    let inString = false;
+    let escaped = false;
+    let braceDepth = 0;
+    let bracketDepth = 0;
+    for (let i = start; i < idx; i++) {
+      const b = buf[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (b === 0x5c) {
+          escaped = true;
+        } else if (b === 0x22) {
+          inString = false;
+        }
+      } else if (b === 0x22) {
+        inString = true;
+      } else if (b === 0x7b) {
+        braceDepth++;
+      } else if (b === 0x7d) {
+        braceDepth--;
+      } else if (b === 0x5b) {
+        bracketDepth++;
+      } else if (b === 0x5d) {
+        bracketDepth--;
+      }
+    }
+    if (inString) return "nested";
+    return braceDepth === 1 && bracketDepth === 0 ? "top" : "nested";
+  }
+
+  // Case B: near the end of the JSON object -> forward depth balance from `idx` to closing `}`.
+  if (end - idx <= TOP_LEVEL_SCAN_WINDOW) {
+    let inString = false;
+    let escaped = false;
+    let braceDelta = 0;
+    let bracketDelta = 0;
+    for (let i = idx; i <= end; i++) {
+      const b = buf[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (b === 0x5c) {
+          escaped = true;
+        } else if (b === 0x22) {
+          inString = false;
+        }
+      } else if (b === 0x22) {
+        inString = true;
+      } else if (b === 0x7b) {
+        braceDelta++;
+      } else if (b === 0x7d) {
+        braceDelta--;
+      } else if (b === 0x5b) {
+        bracketDelta++;
+      } else if (b === 0x5d) {
+        bracketDelta--;
+      }
+    }
+    if (inString) return "unknown";
+    return braceDelta === -1 && bracketDelta === 0 ? "top" : "nested";
+  }
+
+  return "unknown";
+}
+
+function readScalarValueAfterKey(buf, keyEnd, end) {
+  let i = keyEnd;
+  while (i <= end && isAsciiWs(buf[i])) i++;
+  if (i > end || buf[i] !== 0x3a) return { kind: "not_key" };
+  i++;
+  while (i <= end && isAsciiWs(buf[i])) i++;
+  if (i > end) return { kind: "unknown" };
+
+  const first = buf[i];
+  if (first === 0x22) {
+    const valStart = i + 1;
+    const limit = Math.min(end, valStart + 64);
+    for (let j = valStart; j <= limit; j++) {
+      const b = buf[j];
+      if (b === 0x5c) return { kind: "unknown" };
+      if (b === 0x22) {
+        return { kind: "value", value: buf.subarray(valStart, j).toString("utf8") };
+      }
+    }
+    return { kind: "unknown" };
+  }
+  if ((first >= 0x30 && first <= 0x39) || first === 0x2d) {
+    let j = i + 1;
+    const limit = Math.min(end, i + 24);
+    while (j <= limit) {
+      const b = buf[j];
+      if ((b >= 0x30 && b <= 0x39) || b === 0x2e || b === 0x65 || b === 0x45 || b === 0x2b || b === 0x2d) {
+        j++;
+      } else {
+        break;
+      }
+    }
+    const num = Number(buf.subarray(i, j).toString("ascii"));
+    if (Number.isFinite(num)) return { kind: "value", value: num };
+    return { kind: "unknown" };
+  }
+  if (
+    i + 3 <= end &&
+    buf[i] === 0x6e &&
+    buf[i + 1] === 0x75 &&
+    buf[i + 2] === 0x6c &&
+    buf[i + 3] === 0x6c
+  ) {
+    return { kind: "null" };
+  }
+  return { kind: "unknown" };
+}
+
+/**
+ * Extracts a top-level timestamp from a JSON object buffer without running `JSON.parse`.
+ * Returns `{ ok: true, ts }` when exact, or `{ ok: false }` when the caller should fall back to `JSON.parse`.
+ */
+function extractTopLevelTimestampFromBuf(buf, keyBufs, fallbackMs) {
+  const bounds = trimmedObjectBounds(buf);
+  if (!bounds) return { ok: false };
+  const { start, end } = bounds;
+
+  for (let k = 0; k < keyBufs.length; k++) {
+    const keyBuf = keyBufs[k];
+    const firstIdx = buf.indexOf(keyBuf, start);
+    if (firstIdx === -1 || firstIdx > end) continue;
+
+    const lastIdx = buf.lastIndexOf(keyBuf, end);
+    const positions = lastIdx === firstIdx ? [firstIdx] : [lastIdx, firstIdx];
+    let sawUnknown = false;
+
+    for (let p = 0; p < positions.length; p++) {
+      const idx = positions[p];
+      const depth = classifyJsonKeyDepth(buf, start, end, idx);
+      if (depth === "nested") continue;
+      if (depth === "unknown") {
+        sawUnknown = true;
+        continue;
+      }
+      const scalar = readScalarValueAfterKey(buf, idx + keyBuf.length, end);
+      if (scalar.kind === "value") {
+        return { ok: true, ts: parseTimestampMs(scalar.value, fallbackMs) };
+      }
+      if (scalar.kind === "null") {
+        break; // Top-level key is explicitly null; try next fallback key.
+      }
+      sawUnknown = true;
+    }
+
+    if (sawUnknown) return { ok: false };
+  }
+
+  return { ok: true, ts: fallbackMs };
+}
+
 /**
  * Incrementally forward-scans a JSONL file from `startOffset` (0 on first encounter!)
  * in bounded chunks up to EOF without truncating long sessions.
  * Advances `nextOffset` only through the last complete newline-terminated line (or complete JSON at EOF).
+ * Optional `filter` enables behavior-preserving Buffer pre-filtering (`fullParseNeedles` + `onSkippedLine`).
  */
-export function scanJsonlIncremental(filePath, startOffset, onObject) {
+export function scanJsonlIncremental(filePath, startOffset, onObject, filter = null) {
   const st = safeLstat(filePath);
   if (!st || st.isSymbolicLink() || !st.isFile()) return null;
   const size = st.size;
@@ -307,6 +554,38 @@ export function scanJsonlIncremental(filePath, startOffset, onObject) {
     return null;
   }
 
+  const needles = filter?.fullParseNeedles || null;
+  const onSkippedLine = typeof filter?.onSkippedLine === "function" ? filter.onSkippedLine : null;
+
+  const processLineBuf = (lineBuf, requireClosingBrace) => {
+    if (lineBuf.length === 0 || lineBuf.length > MAX_LINE_BYTES) return false;
+    let firstNonWs = 0;
+    while (firstNonWs < lineBuf.length && isAsciiWs(lineBuf[firstNonWs])) firstNonWs++;
+    if (firstNonWs >= lineBuf.length || lineBuf[firstNonWs] !== 0x7b) return false;
+    if (requireClosingBrace) {
+      let lastNonWs = lineBuf.length - 1;
+      while (lastNonWs >= firstNonWs && isAsciiWs(lineBuf[lastNonWs])) lastNonWs--;
+      if (lineBuf[lastNonWs] !== 0x7d) return false;
+    }
+    if (needles && !hasAnyBufferNeedle(lineBuf, needles)) {
+      if (onSkippedLine && onSkippedLine(lineBuf)) {
+        return true;
+      }
+    }
+    const text = lineBuf.toString("utf8").trim();
+    if (!text.startsWith("{") || (requireClosingBrace && !text.endsWith("}"))) return false;
+    try {
+      const obj = JSON.parse(text);
+      if (obj && typeof obj === "object") {
+        onObject(obj);
+        return true;
+      }
+    } catch {
+      // Skip malformed JSONL line.
+    }
+    return false;
+  };
+
   let pos = begin;
   let nextOffset = begin;
   let carry = Buffer.alloc(0);
@@ -321,32 +600,21 @@ export function scanJsonlIncremental(filePath, startOffset, onObject) {
       if (n <= 0) break;
       const chunk = buf.subarray(0, n);
       let sliceStart = 0;
+      let nlIdx = chunk.indexOf(0x0a, sliceStart);
 
-      for (let i = 0; i < n; i++) {
-        if (chunk[i] === 0x0a) {
-          const piece = chunk.subarray(sliceStart, i);
-          const lineBuf = carry.length > 0 ? Buffer.concat([carry, piece]) : piece;
-          const lineEndOffset = pos + i + 1;
-          carry = Buffer.alloc(0);
-          carryStartOffset = lineEndOffset;
-          sliceStart = i + 1;
-          nextOffset = lineEndOffset;
+      while (nlIdx !== -1) {
+        const piece = chunk.subarray(sliceStart, nlIdx);
+        const lineBuf = carry.length > 0 ? Buffer.concat([carry, piece]) : piece;
+        const lineEndOffset = pos + nlIdx + 1;
+        carry = Buffer.alloc(0);
+        carryStartOffset = lineEndOffset;
+        sliceStart = nlIdx + 1;
+        nextOffset = lineEndOffset;
 
-          if (lineBuf.length > 0 && lineBuf.length <= MAX_LINE_BYTES) {
-            const text = lineBuf.toString("utf8").trim();
-            if (text.startsWith("{")) {
-              try {
-                const obj = JSON.parse(text);
-                if (obj && typeof obj === "object") {
-                  onObject(obj);
-                  linesParsed += 1;
-                }
-              } catch {
-                // Skip malformed JSONL line.
-              }
-            }
-          }
+        if (processLineBuf(lineBuf, false)) {
+          linesParsed += 1;
         }
+        nlIdx = chunk.indexOf(0x0a, sliceStart);
       }
 
       if (sliceStart < n) {
@@ -363,20 +631,11 @@ export function scanJsonlIncremental(filePath, startOffset, onObject) {
 
     // Handle final line without trailing newline ONLY if valid complete JSON.
     if (carry.length > 0 && carry.length <= MAX_LINE_BYTES) {
-      const text = carry.toString("utf8").trim();
-      if (text.startsWith("{") && text.endsWith("}")) {
-        try {
-          const obj = JSON.parse(text);
-          if (obj && typeof obj === "object") {
-            onObject(obj);
-            linesParsed += 1;
-            nextOffset = size;
-          }
-        } catch {
-          // Partial line still being flushed: keep cursor at carryStartOffset for next scan.
-          nextOffset = carryStartOffset;
-        }
+      if (processLineBuf(carry, true)) {
+        linesParsed += 1;
+        nextOffset = size;
       } else {
+        // Partial line still being flushed: keep cursor at carryStartOffset for next scan.
         nextOffset = carryStartOffset;
       }
     }
@@ -501,78 +760,96 @@ function scanClaudeFiles(home, cursorFiles) {
     const startOffset = reset ? 0 : Number(prev.offset || 0);
     const fallbackDay = toDayKey(f.mtimeMs, f.mtimeMs);
 
-    const scan = scanJsonlIncremental(f.path, startOffset, (obj) => {
-      const ts = parseTimestampMs(obj.timestamp || obj.created_at || obj.createdAt, f.mtimeMs);
+    const recordClaudeTs = (ts) => {
       if (state.lastTs > 0 && ts > state.lastTs && ts - state.lastTs <= MAX_STEP_GAP_MS) {
         state.fallbackDurationMs += ts - state.lastTs;
       }
       if (ts > state.lastTs) state.lastTs = ts;
-      const dayKey = toDayKey(ts, f.mtimeMs);
+    };
 
-      const rawType = String(obj.type || "").toLowerCase();
-      if (rawType === "cost-state" || rawType === "cost_state") {
-        const snap = obj.costState && typeof obj.costState === "object" ? obj.costState : obj;
-        state.costState = {
+    const scan = scanJsonlIncremental(
+      f.path,
+      startOffset,
+      (obj) => {
+        const ts = parseTimestampMs(obj.timestamp || obj.created_at || obj.createdAt, f.mtimeMs);
+        recordClaudeTs(ts);
+
+        const rawType = String(obj.type || "").toLowerCase();
+        if (rawType === "cost-state" || rawType === "cost_state") {
+          const dayKey = toDayKey(ts, f.mtimeMs);
+          const snap = obj.costState && typeof obj.costState === "object" ? obj.costState : obj;
+          state.costState = {
+            dayKey,
+            totalCostUSD: snap.totalCostUSD ?? snap.costUSD ?? snap.total_cost_usd ?? null,
+            totalDurationMs: Number(snap.totalAPIDuration ?? snap.totalDuration ?? snap.total_duration_ms ?? 0) || 0,
+            linesAdded: Number(snap.totalLinesAdded ?? snap.linesAdded ?? 0) || 0,
+            linesRemoved: Number(snap.totalLinesRemoved ?? snap.linesRemoved ?? 0) || 0,
+            modelUsage: snap.modelUsage && typeof snap.modelUsage === "object" ? snap.modelUsage : null,
+            turns: Number(snap.turns ?? 0) || 0,
+          };
+          return;
+        }
+
+        const msg = obj.message && typeof obj.message === "object" ? obj.message : null;
+        const usage = msg?.usage && typeof msg.usage === "object" ? msg.usage : null;
+        if (!usage) return;
+
+        const model = String(msg.model || obj.model || "").trim();
+        if (model === "<synthetic>") return;
+
+        const inputTokens = Math.max(0, Number(usage.input_tokens || 0));
+        const outputTokens = Math.max(0, Number(usage.output_tokens || 0));
+        const thinkingTokens = Math.max(0, Number(usage.thinking_tokens || 0));
+        const cacheReadTokens = Math.max(0, Number(usage.cache_read_input_tokens || 0));
+        const cacheWriteTokens = Math.max(0, Number(usage.cache_creation_input_tokens || 0));
+        if (inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheWriteTokens === 0) return;
+
+        const msgId = typeof msg.id === "string" && msg.id.trim() ? msg.id.trim() : `anon_${++state.anonSeq}`;
+        const prevRec = state.messagesById[msgId];
+        const dayKey = prevRec?.dayKey || toDayKey(ts, f.mtimeMs);
+        // Deduplicate by message.id: keep final/highest token counts if streaming emitted multiple chunks.
+        const mergedInput = prevRec ? Math.max(prevRec.inputTokens, inputTokens) : inputTokens;
+        const mergedOutput = prevRec ? Math.max(prevRec.outputTokens, outputTokens) : outputTokens;
+        const mergedThinking = prevRec ? Math.max(prevRec.thinkingTokens, thinkingTokens) : thinkingTokens;
+        const mergedCacheRead = prevRec ? Math.max(prevRec.cacheReadTokens, cacheReadTokens) : cacheReadTokens;
+        const mergedCacheWrite = prevRec ? Math.max(prevRec.cacheWriteTokens, cacheWriteTokens) : cacheWriteTokens;
+        const effectiveModel = model || prevRec?.model || "claude-sonnet-4-6";
+
+        const explicitCost = Number(obj.costUSD ?? obj.cost_usd ?? NaN);
+        const costUsd = Number.isFinite(explicitCost) && explicitCost >= 0
+          ? Math.max(prevRec?.costUsd || 0, explicitCost)
+          : estimateTokenCostUsd(effectiveModel, {
+              inputTokens: mergedInput,
+              outputTokens: mergedOutput,
+              thinkingTokens: mergedThinking,
+              cacheReadTokens: mergedCacheRead,
+              cacheWriteTokens: mergedCacheWrite,
+            });
+        const cacheSavingsUsd = estimateCacheReadSavingsUsd(effectiveModel, mergedCacheRead);
+
+        if (!prevRec) state.fallbackTurns += 1;
+        state.messagesById[msgId] = {
           dayKey,
-          totalCostUSD: snap.totalCostUSD ?? snap.costUSD ?? snap.total_cost_usd ?? null,
-          totalDurationMs: Number(snap.totalAPIDuration ?? snap.totalDuration ?? snap.total_duration_ms ?? 0) || 0,
-          linesAdded: Number(snap.totalLinesAdded ?? snap.linesAdded ?? 0) || 0,
-          linesRemoved: Number(snap.totalLinesRemoved ?? snap.linesRemoved ?? 0) || 0,
-          modelUsage: snap.modelUsage && typeof snap.modelUsage === "object" ? snap.modelUsage : null,
-          turns: Number(snap.turns ?? 0) || 0,
+          model: effectiveModel,
+          inputTokens: mergedInput,
+          outputTokens: mergedOutput,
+          thinkingTokens: mergedThinking,
+          cacheReadTokens: mergedCacheRead,
+          cacheWriteTokens: mergedCacheWrite,
+          costUsd,
+          cacheSavingsUsd,
         };
-        return;
-      }
-
-      const msg = obj.message && typeof obj.message === "object" ? obj.message : null;
-      const usage = msg?.usage && typeof msg.usage === "object" ? msg.usage : null;
-      if (!usage) return;
-
-      const model = String(msg.model || obj.model || "").trim();
-      if (model === "<synthetic>") return;
-
-      const inputTokens = Math.max(0, Number(usage.input_tokens || 0));
-      const outputTokens = Math.max(0, Number(usage.output_tokens || 0));
-      const thinkingTokens = Math.max(0, Number(usage.thinking_tokens || 0));
-      const cacheReadTokens = Math.max(0, Number(usage.cache_read_input_tokens || 0));
-      const cacheWriteTokens = Math.max(0, Number(usage.cache_creation_input_tokens || 0));
-      if (inputTokens + outputTokens + thinkingTokens + cacheReadTokens + cacheWriteTokens === 0) return;
-
-      const msgId = typeof msg.id === "string" && msg.id.trim() ? msg.id.trim() : `anon_${++state.anonSeq}`;
-      const prevRec = state.messagesById[msgId];
-      // Deduplicate by message.id: keep final/highest token counts if streaming emitted multiple chunks.
-      const mergedInput = prevRec ? Math.max(prevRec.inputTokens, inputTokens) : inputTokens;
-      const mergedOutput = prevRec ? Math.max(prevRec.outputTokens, outputTokens) : outputTokens;
-      const mergedThinking = prevRec ? Math.max(prevRec.thinkingTokens, thinkingTokens) : thinkingTokens;
-      const mergedCacheRead = prevRec ? Math.max(prevRec.cacheReadTokens, cacheReadTokens) : cacheReadTokens;
-      const mergedCacheWrite = prevRec ? Math.max(prevRec.cacheWriteTokens, cacheWriteTokens) : cacheWriteTokens;
-      const effectiveModel = model || prevRec?.model || "claude-sonnet-4-6";
-
-      const explicitCost = Number(obj.costUSD ?? obj.cost_usd ?? NaN);
-      const costUsd = Number.isFinite(explicitCost) && explicitCost >= 0
-        ? Math.max(prevRec?.costUsd || 0, explicitCost)
-        : estimateTokenCostUsd(effectiveModel, {
-            inputTokens: mergedInput,
-            outputTokens: mergedOutput,
-            thinkingTokens: mergedThinking,
-            cacheReadTokens: mergedCacheRead,
-            cacheWriteTokens: mergedCacheWrite,
-          });
-      const cacheSavingsUsd = estimateCacheReadSavingsUsd(effectiveModel, mergedCacheRead);
-
-      if (!prevRec) state.fallbackTurns += 1;
-      state.messagesById[msgId] = {
-        dayKey: prevRec?.dayKey || dayKey,
-        model: effectiveModel,
-        inputTokens: mergedInput,
-        outputTokens: mergedOutput,
-        thinkingTokens: mergedThinking,
-        cacheReadTokens: mergedCacheRead,
-        cacheWriteTokens: mergedCacheWrite,
-        costUsd,
-        cacheSavingsUsd,
-      };
-    });
+      },
+      {
+        fullParseNeedles: CLAUDE_FULL_PARSE_NEEDLES,
+        onSkippedLine: (lineBuf) => {
+          const extracted = extractTopLevelTimestampFromBuf(lineBuf, CLAUDE_TS_KEYS, f.mtimeMs);
+          if (!extracted.ok) return false;
+          recordClaudeTs(extracted.ts);
+          return true;
+        },
+      },
+    );
 
     if (!scan) continue;
     const contrib = buildClaudeContributionFromState(state, fallbackDay);
@@ -617,45 +894,58 @@ function scanAntigravityFiles(home, cursorFiles) {
     let lastTs = reset ? 0 : Number(prev.lastTs || 0);
     const startOffset = reset ? 0 : Number(prev.offset || 0);
 
-    const scan = scanJsonlIncremental(f.path, startOffset, (obj) => {
-      const ts = parseTimestampMs(obj.created_at || obj.timestamp, f.mtimeMs);
-      let durationDelta = 0;
-      if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
-        durationDelta = ts - lastTs;
-      }
-      if (ts > lastTs) lastTs = ts;
+    const scan = scanJsonlIncremental(
+      f.path,
+      startOffset,
+      (obj) => {
+        const ts = parseTimestampMs(obj.created_at || obj.timestamp, f.mtimeMs);
+        let durationDelta = 0;
+        if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
+          durationDelta = ts - lastTs;
+        }
+        if (ts > lastTs) lastTs = ts;
 
-      if (String(obj.type || "").toUpperCase() !== "PLANNER_RESPONSE") return;
-      const stepKey = obj.step_index != null ? String(obj.step_index) : "";
-      if (stepKey && seenSteps.has(stepKey)) return;
-      if (stepKey) seenSteps.add(stepKey);
+        if (String(obj.type || "").toUpperCase() !== "PLANNER_RESPONSE") return;
+        const stepKey = obj.step_index != null ? String(obj.step_index) : "";
+        if (stepKey && seenSteps.has(stepKey)) return;
+        if (stepKey) seenSteps.add(stepKey);
 
-      const model = String(obj.model || obj.metadata?.model || "gemini-2.5-pro").trim();
-      const inputTokens = Math.max(0, Number(obj.input_tokens || 0));
-      const cacheReadTokens = Math.max(0, Number(obj.cache_read_tokens || 0));
-      const outputTokens = Math.max(0, Number(obj.output_tokens || 0));
-      const thinkingTokens = Math.max(0, Number(obj.thinking_tokens || 0));
-      const explicitDuration = Number(obj.duration_ms ?? obj.latency_ms ?? NaN);
-      const activeDurationMs = Number.isFinite(explicitDuration) && explicitDuration >= 0 ? explicitDuration : durationDelta;
+        const model = String(obj.model || obj.metadata?.model || "gemini-2.5-pro").trim();
+        const inputTokens = Math.max(0, Number(obj.input_tokens || 0));
+        const cacheReadTokens = Math.max(0, Number(obj.cache_read_tokens || 0));
+        const outputTokens = Math.max(0, Number(obj.output_tokens || 0));
+        const thinkingTokens = Math.max(0, Number(obj.thinking_tokens || 0));
+        const explicitDuration = Number(obj.duration_ms ?? obj.latency_ms ?? NaN);
+        const activeDurationMs = Number.isFinite(explicitDuration) && explicitDuration >= 0 ? explicitDuration : durationDelta;
 
-      const costUsd = estimateTokenCostUsd(model, { inputTokens, outputTokens, thinkingTokens, cacheReadTokens });
-      const cacheSavingsUsd = estimateCacheReadSavingsUsd(model, cacheReadTokens);
-      const dayKey = toDayKey(ts, f.mtimeMs);
-      const delta = {
-        inputTokens,
-        outputTokens,
-        thinkingTokens,
-        cacheReadTokens,
-        cacheWriteTokens: 0,
-        costUsd,
-        cacheSavingsUsd,
-        turns: 1,
-        activeDurationMs,
-      };
-      addIntoBucket(summary, delta);
-      addIntoBucket(ensureNestedBucket(daily, dayKey), delta);
-      addIntoBucket(ensureNestedBucket(models, model), delta);
-    });
+        const costUsd = estimateTokenCostUsd(model, { inputTokens, outputTokens, thinkingTokens, cacheReadTokens });
+        const cacheSavingsUsd = estimateCacheReadSavingsUsd(model, cacheReadTokens);
+        const dayKey = toDayKey(ts, f.mtimeMs);
+        const delta = {
+          inputTokens,
+          outputTokens,
+          thinkingTokens,
+          cacheReadTokens,
+          cacheWriteTokens: 0,
+          costUsd,
+          cacheSavingsUsd,
+          turns: 1,
+          activeDurationMs,
+        };
+        addIntoBucket(summary, delta);
+        addIntoBucket(ensureNestedBucket(daily, dayKey), delta);
+        addIntoBucket(ensureNestedBucket(models, model), delta);
+      },
+      {
+        fullParseNeedles: ANTIGRAVITY_FULL_PARSE_NEEDLES,
+        onSkippedLine: (lineBuf) => {
+          const extracted = extractTopLevelTimestampFromBuf(lineBuf, ANTIGRAVITY_TS_KEYS, f.mtimeMs);
+          if (!extracted.ok) return false;
+          if (extracted.ts > lastTs) lastTs = extracted.ts;
+          return true;
+        },
+      },
+    );
 
     if (!scan) continue;
     cursorFiles[f.path] = {
@@ -704,87 +994,100 @@ function scanCodexFiles(home, cursorFiles) {
     let lastTs = reset ? 0 : Number(prev.lastTs || 0);
     const startOffset = reset ? 0 : Number(prev.offset || 0);
 
-    const scan = scanJsonlIncremental(f.path, startOffset, (obj) => {
-      const ts = parseTimestampMs(obj.timestamp, f.mtimeMs);
-      let durationDelta = 0;
-      if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
-        durationDelta = ts - lastTs;
-      }
-      if (ts > lastTs) lastTs = ts;
+    const scan = scanJsonlIncremental(
+      f.path,
+      startOffset,
+      (obj) => {
+        const ts = parseTimestampMs(obj.timestamp, f.mtimeMs);
+        let durationDelta = 0;
+        if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
+          durationDelta = ts - lastTs;
+        }
+        if (ts > lastTs) lastTs = ts;
 
-      if ((obj.type === "session_meta" || obj.type === "turn_context") && obj.payload?.model) {
-        currentModel = String(obj.payload.model).trim();
-        return;
-      }
-      if (obj.type !== "event_msg" || obj.payload?.type !== "token_count") return;
+        if ((obj.type === "session_meta" || obj.type === "turn_context") && obj.payload?.model) {
+          currentModel = String(obj.payload.model).trim();
+          return;
+        }
+        if (obj.type !== "event_msg" || obj.payload?.type !== "token_count") return;
 
-      if (obj.payload.rate_limits && typeof obj.payload.rate_limits === "object") {
-        rateLimits = { ...obj.payload.rate_limits, updatedAt: ts };
-      }
+        if (obj.payload.rate_limits && typeof obj.payload.rate_limits === "object") {
+          rateLimits = { ...obj.payload.rate_limits, updatedAt: ts };
+        }
 
-      const info = obj.payload.info;
-      if (!info || typeof info !== "object") return;
-      const dayKey = toDayKey(ts, f.mtimeMs);
+        const info = obj.payload.info;
+        if (!info || typeof info !== "object") return;
+        const dayKey = toDayKey(ts, f.mtimeMs);
 
-      let rawIn = 0;
-      let rawCached = 0;
-      let rawOut = 0;
-      let rawReasoning = 0;
+        let rawIn = 0;
+        let rawCached = 0;
+        let rawOut = 0;
+        let rawReasoning = 0;
 
-      if (info.total_token_usage && typeof info.total_token_usage === "object") {
-        const tot = info.total_token_usage;
-        const totIn = Math.max(0, Number(tot.input_tokens || 0));
-        const totCached = Math.max(0, Number(tot.cached_input_tokens || 0));
-        const totOut = Math.max(0, Number(tot.output_tokens || 0));
-        const totReasoning = Math.max(0, Number(tot.reasoning_output_tokens || 0));
+        if (info.total_token_usage && typeof info.total_token_usage === "object") {
+          const tot = info.total_token_usage;
+          const totIn = Math.max(0, Number(tot.input_tokens || 0));
+          const totCached = Math.max(0, Number(tot.cached_input_tokens || 0));
+          const totOut = Math.max(0, Number(tot.output_tokens || 0));
+          const totReasoning = Math.max(0, Number(tot.reasoning_output_tokens || 0));
 
-        rawIn = Math.max(0, totIn - prevTotals.input);
-        rawCached = Math.max(0, totCached - prevTotals.cached);
-        rawOut = Math.max(0, totOut - prevTotals.output);
-        rawReasoning = Math.max(0, totReasoning - prevTotals.reasoning);
+          rawIn = Math.max(0, totIn - prevTotals.input);
+          rawCached = Math.max(0, totCached - prevTotals.cached);
+          rawOut = Math.max(0, totOut - prevTotals.output);
+          rawReasoning = Math.max(0, totReasoning - prevTotals.reasoning);
 
-        prevTotals = {
-          input: Math.max(prevTotals.input, totIn),
-          cached: Math.max(prevTotals.cached, totCached),
-          output: Math.max(prevTotals.output, totOut),
-          reasoning: Math.max(prevTotals.reasoning, totReasoning),
+          prevTotals = {
+            input: Math.max(prevTotals.input, totIn),
+            cached: Math.max(prevTotals.cached, totCached),
+            output: Math.max(prevTotals.output, totOut),
+            reasoning: Math.max(prevTotals.reasoning, totReasoning),
+          };
+        } else if (info.last_token_usage && typeof info.last_token_usage === "object") {
+          const last = info.last_token_usage;
+          rawIn = Math.max(0, Number(last.input_tokens || 0));
+          rawCached = Math.max(0, Number(last.cached_input_tokens || 0));
+          rawOut = Math.max(0, Number(last.output_tokens || 0));
+          rawReasoning = Math.max(0, Number(last.reasoning_output_tokens || 0));
+        } else {
+          return;
+        }
+
+        if (rawIn + rawCached + rawOut + rawReasoning === 0) return;
+        // OpenAI/Codex input_tokens includes cached_input_tokens: split into uncached input + cacheRead.
+        const uncachedInput = Math.max(0, rawIn - rawCached);
+        // reasoning_output_tokens is billed as output_tokens (usually already included in output_tokens on OpenAI).
+        const billableOutput = rawOut;
+        const costUsd = estimateTokenCostUsd(currentModel, {
+          inputTokens: uncachedInput,
+          outputTokens: billableOutput,
+          cacheReadTokens: rawCached,
+        });
+        const cacheSavingsUsd = estimateCacheReadSavingsUsd(currentModel, rawCached);
+        const delta = {
+          inputTokens: uncachedInput,
+          outputTokens: billableOutput,
+          thinkingTokens: rawReasoning,
+          cacheReadTokens: rawCached,
+          cacheWriteTokens: 0,
+          costUsd,
+          cacheSavingsUsd,
+          turns: 1,
+          activeDurationMs: durationDelta,
         };
-      } else if (info.last_token_usage && typeof info.last_token_usage === "object") {
-        const last = info.last_token_usage;
-        rawIn = Math.max(0, Number(last.input_tokens || 0));
-        rawCached = Math.max(0, Number(last.cached_input_tokens || 0));
-        rawOut = Math.max(0, Number(last.output_tokens || 0));
-        rawReasoning = Math.max(0, Number(last.reasoning_output_tokens || 0));
-      } else {
-        return;
-      }
-
-      if (rawIn + rawCached + rawOut + rawReasoning === 0) return;
-      // OpenAI/Codex input_tokens includes cached_input_tokens: split into uncached input + cacheRead.
-      const uncachedInput = Math.max(0, rawIn - rawCached);
-      // reasoning_output_tokens is billed as output_tokens (usually already included in output_tokens on OpenAI).
-      const billableOutput = rawOut;
-      const costUsd = estimateTokenCostUsd(currentModel, {
-        inputTokens: uncachedInput,
-        outputTokens: billableOutput,
-        cacheReadTokens: rawCached,
-      });
-      const cacheSavingsUsd = estimateCacheReadSavingsUsd(currentModel, rawCached);
-      const delta = {
-        inputTokens: uncachedInput,
-        outputTokens: billableOutput,
-        thinkingTokens: rawReasoning,
-        cacheReadTokens: rawCached,
-        cacheWriteTokens: 0,
-        costUsd,
-        cacheSavingsUsd,
-        turns: 1,
-        activeDurationMs: durationDelta,
-      };
-      addIntoBucket(summary, delta);
-      addIntoBucket(ensureNestedBucket(daily, dayKey), delta);
-      addIntoBucket(ensureNestedBucket(models, currentModel), delta);
-    });
+        addIntoBucket(summary, delta);
+        addIntoBucket(ensureNestedBucket(daily, dayKey), delta);
+        addIntoBucket(ensureNestedBucket(models, currentModel), delta);
+      },
+      {
+        fullParseNeedles: CODEX_FULL_PARSE_NEEDLES,
+        onSkippedLine: (lineBuf) => {
+          const extracted = extractTopLevelTimestampFromBuf(lineBuf, CODEX_TS_KEYS, f.mtimeMs);
+          if (!extracted.ok) return false;
+          if (extracted.ts > lastTs) lastTs = extracted.ts;
+          return true;
+        },
+      },
+    );
 
     if (!scan) continue;
     cursorFiles[f.path] = {
@@ -1106,10 +1409,18 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
       if (prev && prev.harness === "grok-build" && prev.ino === f.ino && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
         continue;
       }
-      const summary = emptyBucket();
-      const daily = {};
-      const modelMix = {};
-      let lastTs = 0;
+      const isJsonl = f.path.endsWith(".jsonl");
+      const reset =
+        !isJsonl ||
+        !prev ||
+        prev.harness !== "grok-build" ||
+        prev.ino !== f.ino ||
+        f.size < Number(prev.offset || 0);
+      const summary = reset ? emptyBucket() : structuredClone(prev.summary || emptyBucket());
+      const daily = reset ? {} : structuredClone(prev.daily || {});
+      const modelMix = reset ? {} : { ...(prev.modelMix || {}) };
+      let lastTs = reset ? 0 : Number(prev.lastTs || 0);
+      const startOffset = reset ? 0 : Number(prev.offset || 0);
 
       const recordTurn = (obj) => {
         if (!obj || typeof obj !== "object") return;
@@ -1121,10 +1432,10 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
           durationDelta = ts - lastTs;
         }
         if (ts > lastTs) lastTs = ts;
-        const dayKey = toDayKey(ts, f.mtimeMs);
         const model = String(obj.model || obj.message?.model || "").trim();
         if (model) modelMix[model] = (modelMix[model] || 0) + 1;
         if (role === "assistant") {
+          const dayKey = toDayKey(ts, f.mtimeMs);
           summary.turns += 1;
           summary.activeDurationMs += durationDelta;
           ensureNestedBucket(daily, dayKey).turns += 1;
@@ -1132,8 +1443,11 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
         }
       };
 
-      if (f.path.endsWith(".jsonl")) {
-        scanJsonlIncremental(f.path, 0, recordTurn);
+      let nextOffset = f.size;
+      if (isJsonl) {
+        const scan = scanJsonlIncremental(f.path, startOffset, recordTurn);
+        if (!scan) continue;
+        nextOffset = scan.nextOffset;
       } else {
         const data = readJsonNoSymlink(f.path);
         const arr = Array.isArray(data) ? data : Array.isArray(data?.messages) ? data.messages : Array.isArray(data?.turns) ? data.turns : [];
@@ -1147,7 +1461,8 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
         ino: f.ino,
         size: f.size,
         mtimeMs: f.mtimeMs,
-        offset: f.size,
+        offset: nextOffset,
+        lastTs,
         modelMix,
         summary,
         daily,
@@ -1222,11 +1537,13 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
       if (prev && prev.harness === "windsurf" && prev.ino === f.ino && prev.size === f.size && prev.mtimeMs === f.mtimeMs) {
         continue;
       }
-      const summary = emptyBucket();
-      const daily = {};
-      const modelMix = {};
-      let lastTs = 0;
-      scanJsonlIncremental(f.path, 0, (obj) => {
+      const reset = !prev || prev.harness !== "windsurf" || prev.ino !== f.ino || f.size < Number(prev.offset || 0);
+      const summary = reset ? emptyBucket() : structuredClone(prev.summary || emptyBucket());
+      const daily = reset ? {} : structuredClone(prev.daily || {});
+      const modelMix = reset ? {} : { ...(prev.modelMix || {}) };
+      let lastTs = reset ? 0 : Number(prev.lastTs || 0);
+      const startOffset = reset ? 0 : Number(prev.offset || 0);
+      const scan = scanJsonlIncremental(f.path, startOffset, (obj) => {
         const ts = parseTimestampMs(obj.timestamp || obj.created_at, f.mtimeMs);
         let durationDelta = 0;
         if (lastTs > 0 && ts > lastTs && ts - lastTs <= MAX_STEP_GAP_MS) {
@@ -1241,6 +1558,7 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
         ensureNestedBucket(daily, dayKey).turns += 1;
         ensureNestedBucket(daily, dayKey).activeDurationMs += durationDelta;
       });
+      if (!scan) continue;
 
       cursorFiles[f.path] = {
         harness: "windsurf",
@@ -1249,7 +1567,8 @@ function scanActivityOnlyHarnesses(home, plat, cursorFiles) {
         ino: f.ino,
         size: f.size,
         mtimeMs: f.mtimeMs,
-        offset: f.size,
+        offset: scan.nextOffset,
+        lastTs,
         modelMix,
         summary,
         daily,
@@ -1277,17 +1596,23 @@ export function collectUsageAnalytics({
 } = {}) {
   const storePath = usageAnalyticsPath(home);
   const existing = !refresh ? readJsonNoSymlink(storePath) : null;
+  let harnessNormalized = false;
   const cursorFiles =
     existing && existing.version === ANALYTICS_SCHEMA_VERSION && existing.files && typeof existing.files === "object"
       ? Object.fromEntries(
-          Object.entries(existing.files).map(([filePath, rec]) => [
-            filePath,
-            rec && typeof rec === "object" && rec.harness
-              ? { ...rec, harness: normalizeHarnessId(rec.harness) }
-              : rec,
-          ]),
+          Object.entries(existing.files).map(([filePath, rec]) => {
+            if (rec && typeof rec === "object" && rec.harness) {
+              const norm = normalizeHarnessId(rec.harness);
+              if (norm !== rec.harness) {
+                harnessNormalized = true;
+                return [filePath, { ...rec, harness: norm }];
+              }
+            }
+            return [filePath, rec];
+          }),
         )
       : {};
+  const prevFileRefs = new Map(Object.entries(cursorFiles));
 
   const seenPaths = new Set([
     ...scanClaudeFiles(home, cursorFiles),
@@ -1303,6 +1628,21 @@ export function collectUsageAnalytics({
   for (const existingPath of Object.keys(cursorFiles)) {
     if (!seenPaths.has(existingPath) && !existsSync(existingPath)) {
       delete cursorFiles[existingPath];
+    }
+  }
+
+  let filesDirty =
+    refresh ||
+    !existing ||
+    existing.version !== ANALYTICS_SCHEMA_VERSION ||
+    harnessNormalized ||
+    Object.keys(cursorFiles).length !== prevFileRefs.size;
+  if (!filesDirty) {
+    for (const [filePath, rec] of Object.entries(cursorFiles)) {
+      if (prevFileRefs.get(filePath) !== rec) {
+        filesDirty = true;
+        break;
+      }
     }
   }
 
@@ -1486,7 +1826,14 @@ export function collectUsageAnalytics({
     rateLimits: latestRateLimits,
   };
 
-  if (persist) {
+  const shouldPersist =
+    persist &&
+    (filesDirty ||
+      Number(existing?.windowDays || 0) !== windowDays ||
+      toDayKey(existing?.updatedAt, 0) !== toDayKey(now, 0) ||
+      JSON.stringify(existing?.subscriptions || null) !== JSON.stringify(subs));
+
+  if (shouldPersist) {
     atomicWriteJsonSync(storePath, {
       ...report,
       files: cursorFiles,

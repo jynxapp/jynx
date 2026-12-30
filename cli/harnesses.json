@@ -127,7 +127,7 @@
       "capabilities": {
         "supportsHeadless": true,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -195,7 +195,7 @@
       "capabilities": {
         "supportsHeadless": true,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": true,
         "supportsPermissions": true,
         "supportsPlanMode": false,
@@ -274,7 +274,7 @@
       "capabilities": {
         "supportsHeadless": true,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -340,7 +340,7 @@
       "capabilities": {
         "supportsHeadless": true,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": true,
         "supportsPlanMode": true,
@@ -404,7 +404,7 @@
       "capabilities": {
         "supportsHeadless": true,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -471,7 +471,7 @@
       "capabilities": {
         "supportsHeadless": false,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -549,7 +549,7 @@
       "capabilities": {
         "supportsHeadless": false,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -610,7 +610,7 @@
       "capabilities": {
         "supportsHeadless": false,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -678,7 +678,7 @@
       "capabilities": {
         "supportsHeadless": false,
         "supportsRemoteLaunch": true,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -743,7 +743,7 @@
       "capabilities": {
         "supportsHeadless": false,
         "supportsRemoteLaunch": false,
-        "supportsAttachments": false,
+        "supportsAttachments": true,
         "supportsEffort": false,
         "supportsPermissions": false,
         "supportsPlanMode": false,
@@ -814,7 +814,7 @@
     "capabilities": {
       "supportsHeadless": false,
       "supportsRemoteLaunch": false,
-      "supportsAttachments": false,
+      "supportsAttachments": true,
       "supportsEffort": false,
       "supportsPermissions": false,
       "supportsPlanMode": false,

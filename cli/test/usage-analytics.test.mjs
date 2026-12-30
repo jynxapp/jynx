@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -368,6 +368,164 @@ test("usage-analytics forward-scans long (>300KB) sessions from byte 0 without t
     assert.equal(report.byHarness.claude.inputTokens, 90 * 100);
     assert.equal(report.byHarness.claude.outputTokens, 90 * 50);
     assert.equal(report.byHarness.claude.turns, 90);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("usage-analytics Buffer fast-path preserves exact duration with nested timestamps, supports incremental activity-only JSONL, and skips unchanged disk rewrites", () => {
+  const home = mkdtempSync(join(tmpdir(), "jynx-usage-perf-"));
+  const plat = "linux";
+  try {
+    const now = Date.parse("2026-12-26T15:00:00Z");
+
+    // 1. Claude JSONL with large non-usage lines (escaped fake timestamp inside content + nested snapshot.timestamp)
+    const claudeDir = join(home, ".claude", "projects", "-Users-dev-fast");
+    mkdirSync(claudeDir, { recursive: true });
+    const claudeFile = join(claudeDir, "s-fast.jsonl");
+    writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: `${"A".repeat(6000)} "timestamp":"1999-01-01T00:00:00Z" ${"B".repeat(2000)}`,
+          },
+          timestamp: "2026-12-26T10:00:00Z",
+        }),
+        // Nested snapshot.timestamp only (no top-level timestamp -> must fall back to file mtime, NOT use 2026-12-26T10:00:20Z)
+        JSON.stringify({
+          type: "file-history-snapshot",
+          snapshot: { timestamp: "2026-12-26T10:00:20Z" },
+        }),
+        JSON.stringify({
+          type: "progress",
+          data: "x".repeat(4000),
+          timestamp: "2026-12-26T10:00:30Z",
+        }),
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-12-26T10:01:00Z",
+          message: {
+            id: "msg_fast_1",
+            model: "claude-sonnet-4-6-20260101",
+            usage: { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 50_000 },
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+    // Pin file mtime earlier than 10:00:00Z so file-history-snapshot's fallback mtime doesn't advance lastTs
+    const pinnedSec = Date.parse("2026-12-26T09:50:00Z") / 1000;
+    utimesSync(claudeFile, pinnedSec, pinnedSec);
+
+    // 2. Antigravity JSONL with a large TOOL_RESULT line between PLANNER_RESPONSE turns
+    const agDir = join(home, ".gemini", "antigravity", "brain", "conv-fast", ".system_generated", "logs");
+    mkdirSync(agDir, { recursive: true });
+    writeFileSync(
+      join(agDir, "transcript.jsonl"),
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          created_at: "2026-12-26T11:00:00Z",
+          content: "Run checks",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "TOOL_RESULT",
+          created_at: "2026-12-26T11:00:45Z",
+          content: "log ".repeat(2000),
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          created_at: "2026-12-26T11:01:00Z",
+          model: "gemini-4-neon-xhigh",
+          input_tokens: 10_000,
+          output_tokens: 1_000,
+          cache_read_tokens: 50_000,
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // 3. Codex JSONL with a large non-token_count response_item between session_meta and token_count
+    const codexDir = join(home, ".codex", "sessions", "2026", "12", "26");
+    mkdirSync(codexDir, { recursive: true });
+    writeFileSync(
+      join(codexDir, "rollout-fast.jsonl"),
+      [
+        JSON.stringify({ type: "session_meta", timestamp: "2026-12-26T12:00:00Z", payload: { model: "gpt-5" } }),
+        JSON.stringify({ type: "response_item", timestamp: "2026-12-26T12:00:25Z", payload: { text: "z".repeat(5000) } }),
+        JSON.stringify({
+          type: "event_msg",
+          timestamp: "2026-12-26T12:00:40Z",
+          payload: {
+            type: "token_count",
+            info: { total_token_usage: { input_tokens: 5000, cached_input_tokens: 2000, output_tokens: 500, reasoning_output_tokens: 0 } },
+          },
+        }),
+      ].join("\n") + "\n",
+    );
+
+    // 4. Activity-only JSONL files for Grok Build and Windsurf (testing incremental append without double-counting)
+    const cursorDir = join(home, ".cursor", "projects", "p1", "agent-transcripts");
+    mkdirSync(cursorDir, { recursive: true });
+    const cursorFile = join(cursorDir, "chat-inc.jsonl");
+    writeFileSync(
+      cursorFile,
+      [
+        JSON.stringify({ role: "user", timestamp: "2026-12-26T13:00:00Z", text: "Hi" }),
+        JSON.stringify({ role: "assistant", timestamp: "2026-12-26T13:00:20Z", model: "grok-4", text: "Done 1" }),
+      ].join("\n") + "\n",
+    );
+
+    const wsDir = join(home, ".codeium", "windsurf");
+    mkdirSync(wsDir, { recursive: true });
+    const wsFile = join(wsDir, "cascade-inc.jsonl");
+    writeFileSync(
+      wsFile,
+      JSON.stringify({ timestamp: "2026-12-26T13:10:00Z", model: "claude-sonnet-4-6", text: "Step 1" }) + "\n",
+    );
+
+    const r1 = collectUsageAnalytics({ home, plat, now, days: 30, persist: true });
+    // Claude duration: 10:00:00 -> 10:00:30 (+30s) -> 10:01:00 (+30s) = 60_000ms
+    assert.equal(r1.byHarness.claude.activeDurationMs, 60_000);
+    assert.equal(r1.byHarness.claude.inputTokens, 1000);
+    // Antigravity duration from TOOL_RESULT (11:00:45) -> PLANNER_RESPONSE (11:01:00) = 15_000ms
+    assert.equal(r1.byHarness.antigravity.activeDurationMs, 15_000);
+    // Codex duration from response_item (12:00:25) -> token_count (12:00:40) = 15_000ms
+    assert.equal(r1.byHarness.codex.activeDurationMs, 15_000);
+    assert.equal(r1.byHarness["grok-build"].turns, 1);
+    assert.equal(r1.byHarness["grok-build"].activeDurationMs, 20_000);
+    assert.equal(r1.byHarness.windsurf.turns, 1);
+
+    // Dirty-gated persistence: set store mtime back 60s and re-run with zero file/param changes -> must NOT rewrite store
+    const storeFile = usageAnalyticsPath(home);
+    const oldStoreSec = Math.floor(Date.now() / 1000) - 60;
+    utimesSync(storeFile, oldStoreSec, oldStoreSec);
+    const mtimeBefore = statSync(storeFile).mtimeMs;
+
+    const rUnchanged = collectUsageAnalytics({ home, plat, now, days: 30, persist: true });
+    assert.equal(rUnchanged.byHarness.claude.inputTokens, 1000);
+    assert.equal(statSync(storeFile).mtimeMs, mtimeBefore, "unchanged stats run must skip rewriting usage-analytics.json");
+
+    // Incremental append to Grok Build and Windsurf JSONL files advances offsets and accumulates cleanly
+    appendFileSync(
+      cursorFile,
+      JSON.stringify({ role: "assistant", timestamp: "2026-12-26T13:00:50Z", model: "grok-4", text: "Done 2" }) + "\n",
+    );
+    appendFileSync(
+      wsFile,
+      JSON.stringify({ timestamp: "2026-12-26T13:10:25Z", model: "claude-sonnet-4-6", text: "Step 2" }) + "\n",
+    );
+
+    const r2 = collectUsageAnalytics({ home, plat, now, days: 30, persist: true });
+    assert.equal(r2.byHarness["grok-build"].turns, 2);
+    assert.equal(r2.byHarness["grok-build"].activeDurationMs, 50_000);
+    assert.equal(r2.byHarness.windsurf.turns, 2);
+    assert.equal(r2.byHarness.windsurf.activeDurationMs, 25_000);
+    assert.notEqual(statSync(storeFile).mtimeMs, mtimeBefore, "changed logs must trigger usage-analytics.json write");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

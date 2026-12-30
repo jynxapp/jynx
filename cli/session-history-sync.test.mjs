@@ -771,18 +771,18 @@ test("regression: E2EE fails closed on mismatched/corrupt config, normalizes api
 test("cli_version and hook_version are detected, included in capabilities, and trigger re-upload on upgrade", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "jynx-versions-"));
   try {
-    assert.equal(CLI_VERSION, "2.2.0");
-    assert.equal(readCliVersion(), "2.2.0");
-    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.2.0");
+    assert.equal(CLI_VERSION, "2.2.1");
+    assert.equal(readCliVersion(), "2.2.1");
+    assert.equal(readCliVersion(join(tmp, "missing-package.json")), "2.2.1");
 
     const customPkg = join(tmp, "package.json");
-    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.2.0" }));
-    assert.equal(readCliVersion(customPkg), "2.2.0");
+    writeFileSync(customPkg, JSON.stringify({ name: "getjynx", version: "2.2.1" }));
+    assert.equal(readCliVersion(customPkg), "2.2.1");
 
     // Without ~/.jynx/hook.mjs, hook_version is omitted; cli_version is always present
     assert.equal(detectInstalledHookVersion(tmp), null);
     const capsNoHook = discoverHarnessCapabilities("claude", { home: tmp });
-    assert.equal(capsNoHook.cli_version, "2.2.0");
+    assert.equal(capsNoHook.cli_version, "2.2.1");
     assert.equal("hook_version" in capsNoHook, false);
 
     // With ~/.jynx/hook.mjs, hook_version is extracted safely (and symlinks are refused)
@@ -809,7 +809,7 @@ test("cli_version and hook_version are detected, included in capabilities, and t
     const res1 = await syncHarnessHistory({ harness: "claude", home: tmp, fetchImpl });
     assert.equal(res1.capabilitiesUpdated, true);
     assert.equal(capUploads.length, 1);
-    assert.equal(capUploads[0].cli_version, "2.2.0");
+    assert.equal(capUploads[0].cli_version, "2.2.1");
     assert.equal(capUploads[0].hook_version, "0.6.0");
 
     // Unchanged versions skip PUT
@@ -1460,6 +1460,143 @@ test("collectAntigravitySessions skips subagent brain transcripts so they never 
     assert.equal(historyCalls[0].external_id, "parent-uuid-0001");
     assert.equal(historyCalls[0].session, "Audit Jynx Harness Agnosticism");
     assert.ok(!historyCalls.some((c) => c.session === "Antigravity Chat"));
+
+    // Verify subagent transcripts were cached in cursorDoc.subagents for subsequent sweeps
+    const agCursor = readCursorFile("antigravity", tmp);
+    assert.equal(agCursor.subagents[sub1Log]?.isSubagent, true);
+    assert.equal(agCursor.subagents[sub2Log]?.isSubagent, true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("hook capability scan cooldown skips redundant scans on unchanged turns, bypasses on new cwd, and indexes OpenCode archives in one pass", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "jynx-sync-perf-"));
+  try {
+    const projA = join(tmp, "repo-alpha");
+    const projB = join(tmp, "repo-beta");
+    const claudeProj = join(tmp, ".claude", "projects", "-repo-alpha");
+    mkdirSync(projA, { recursive: true });
+    mkdirSync(projB, { recursive: true });
+    mkdirSync(claudeProj, { recursive: true });
+    writeHarnessKey(tmp, "claude", { url: "https://api.getjynx.app/mcp", key: "agt_perf" });
+
+    const transcript = join(claudeProj, "s-cool.jsonl");
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: "user",
+        uuid: "u-cool-1",
+        sessionId: "s-cool",
+        cwd: projA,
+        timestamp: new Date().toISOString(),
+        message: { role: "user", content: "Turn 1" },
+      }) + "\n",
+    );
+
+    const capPuts = [];
+    const fetchImpl = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/capabilities")) {
+        capPuts.push(JSON.parse(init.body));
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    // 1. Initial hook call populates capabilities + last_capabilities_scan_at + last_discovered_cwds
+    const r1 = await syncHarnessHistory({
+      harness: "claude",
+      home: tmp,
+      source: "hook",
+      cwd: projA,
+      transcriptPath: transcript,
+      fetchImpl,
+    });
+    assert.equal(r1.capabilitiesUpdated, true);
+    assert.equal(r1.turnsUploaded, 1);
+    assert.equal(capPuts.length, 1);
+
+    // 2. Add a new skill on disk and a new turn within the 5-minute cooldown -> hook uploads turn but skips capability scan
+    const skillDir = join(tmp, ".claude", "skills", "perf-skill");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "SKILL.md"), "---\nname: perf-skill\ndescription: Fast skill\n---\n");
+    writeFileSync(
+      transcript,
+      JSON.stringify({
+        type: "user",
+        uuid: "u-cool-2",
+        sessionId: "s-cool",
+        cwd: projA,
+        timestamp: new Date().toISOString(),
+        message: { role: "user", content: "Turn 2" },
+      }) + "\n",
+      { flag: "a" },
+    );
+
+    const r2 = await syncHarnessHistory({
+      harness: "claude",
+      home: tmp,
+      source: "hook",
+      cwd: projA,
+      transcriptPath: transcript,
+      fetchImpl,
+    });
+    assert.equal(r2.turnsUploaded, 1);
+    assert.equal(r2.capabilitiesUpdated, false);
+    assert.equal(capPuts.length, 1, "subsequent hook turns within cooldown must skip redundant capability discovery");
+
+    // 3. Switching to a brand-new project cwd bypasses cooldown immediately and uploads updated manifest
+    const r3 = await syncHarnessHistory({
+      harness: "claude",
+      home: tmp,
+      source: "hook",
+      cwd: projB,
+      transcriptPath: transcript,
+      fetchImpl,
+    });
+    assert.equal(r3.capabilitiesUpdated, true);
+    assert.equal(capPuts.length, 2, "new cwd must bypass hook capability cooldown immediately");
+    assert.ok(capPuts[1].plugins.some((p) => p.name === "perf-skill" && p.kind === "skill"));
+
+    // 4. OpenCode single-pass archive index filters archived sessions and reports newly archived sessions on sweep
+    writeHarnessKey(tmp, "opencode", { url: "https://api.getjynx.app/mcp", key: "agt_oc" });
+    const ocMsgActive = join(tmp, ".local", "share", "opencode", "storage", "message", "oc-active");
+    const ocMsgArch = join(tmp, ".local", "share", "opencode", "storage", "message", "oc-archived");
+    const ocSessDir = join(tmp, ".local", "share", "opencode", "storage", "session", "proj-1");
+    mkdirSync(ocMsgActive, { recursive: true });
+    mkdirSync(ocMsgArch, { recursive: true });
+    mkdirSync(ocSessDir, { recursive: true });
+
+    const tsNow = Date.now();
+    writeFileSync(
+      join(ocMsgActive, "m1.json"),
+      JSON.stringify({ id: "m1", role: "user", text: "Active OpenCode turn", time: { created: tsNow - 2000 } }),
+    );
+    writeFileSync(
+      join(ocMsgArch, "m2.json"),
+      JSON.stringify({ id: "m2", role: "user", text: "Archived OpenCode turn", time: { created: tsNow - 3000 } }),
+    );
+    writeFileSync(join(ocSessDir, "oc-active.json"), JSON.stringify({ id: "oc-active", archived: false }));
+    writeFileSync(join(ocSessDir, "oc-archived.json"), JSON.stringify({ id: "oc-archived", archived: true, time: { archived: tsNow } }));
+
+    const ocHistory = [];
+    const ocLifecycle = [];
+    const ocFetch = async (url, init) => {
+      if (String(url).endsWith("/v1/agent/sessions/history")) ocHistory.push(JSON.parse(init.body));
+      if (String(url).endsWith("/v1/agent/sessions/lifecycle")) ocLifecycle.push(JSON.parse(init.body));
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    };
+
+    const oc1 = await syncHarnessHistory({ harness: "opencode", home: tmp, source: "sweep", fetchImpl: ocFetch });
+    assert.equal(oc1.ok, true);
+    assert.equal(ocHistory.length, 1);
+    assert.equal(ocHistory[0].external_id, "oc-active");
+
+    // Archive oc-active on disk -> next sweep detects lifecycle archive via single-pass index
+    writeFileSync(join(ocSessDir, "oc-active.json"), JSON.stringify({ id: "oc-active", archived: true, time: { archived: tsNow + 5000 } }));
+    const oc2 = await syncHarnessHistory({ harness: "opencode", home: tmp, source: "sweep", fetchImpl: ocFetch });
+    assert.equal(oc2.lifecycleSynced, 1);
+    assert.equal(ocLifecycle[0].events[0].action, "archive");
+    assert.equal(ocLifecycle[0].events[0].external_id, "oc-active");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

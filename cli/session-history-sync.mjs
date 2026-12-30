@@ -93,7 +93,7 @@ export {
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 /** Bundled fallback CLI version, also scanned directly on disk when copied to ~/.jynx/. */
-export const CLI_VERSION = "2.2.0";
+export const CLI_VERSION = "2.2.1";
 
 export const HARNESS_IDS = LOCAL_HISTORY_HARNESS_IDS;
 
@@ -291,10 +291,12 @@ export function readCursorFile(harnessId, home = homedir()) {
       last_capabilities_hash: null,
       last_capabilities_at: 0,
       last_capabilities_scan_at: 0,
+      last_discovered_cwds: [],
       last_cli_version: null,
       last_hook_version: null,
       last_synced_at: 0,
       files: {},
+      subagents: {},
     };
   }
   return {
@@ -303,10 +305,17 @@ export function readCursorFile(harnessId, home = homedir()) {
     last_capabilities_hash: typeof parsed.last_capabilities_hash === "string" ? parsed.last_capabilities_hash : null,
     last_capabilities_at: Number(parsed.last_capabilities_at || 0),
     last_capabilities_scan_at: Number(parsed.last_capabilities_scan_at || 0),
+    last_discovered_cwds: Array.isArray(parsed.last_discovered_cwds)
+      ? parsed.last_discovered_cwds.filter((x) => typeof x === "string")
+      : [],
     last_cli_version: typeof parsed.last_cli_version === "string" ? parsed.last_cli_version : null,
     last_hook_version: typeof parsed.last_hook_version === "string" ? parsed.last_hook_version : null,
     last_synced_at: Number(parsed.last_synced_at || 0),
     files: parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files) ? parsed.files : {},
+    subagents:
+      parsed.subagents && typeof parsed.subagents === "object" && !Array.isArray(parsed.subagents)
+        ? parsed.subagents
+        : {},
   };
 }
 
@@ -731,10 +740,19 @@ function isPathInsideDir(targetPath, parentDir) {
   }
 }
 
-function collectClaudeSessions({ home, cursorDoc, registryDoc = null, sessionId, sessionName, cwd, transcriptPath }) {
+function collectClaudeSessions({
+  home,
+  cursorDoc,
+  registryDoc = null,
+  sessionId,
+  sessionName,
+  cwd,
+  transcriptPath,
+  claudeArchivedIds = null,
+}) {
   const results = [];
   const projectsDir = join(home, ".claude", "projects");
-  const archivedIds = readClaudeArchivedSessionIds(home);
+  const archivedIds = claudeArchivedIds ?? readClaudeArchivedSessionIds(home);
   let files = [];
   if (transcriptPath && existsSync(transcriptPath) && isPathInsideDir(transcriptPath, projectsDir)) {
     try {
@@ -880,7 +898,7 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
     try {
       const st = lstatSync(logPath);
       if (st.isFile() && !st.isSymbolicLink()) {
-        candidates.push({ id: d.name, path: logPath, mtimeMs: st.mtimeMs });
+        candidates.push({ id: d.name, path: logPath, mtimeMs: st.mtimeMs, size: st.size });
       }
     } catch {
       // No transcript log yet.
@@ -888,10 +906,31 @@ function collectAntigravitySessions({ home, cursorDoc, registryDoc = null, sessi
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
+  if (!cursorDoc.subagents || typeof cursorDoc.subagents !== "object") cursorDoc.subagents = {};
   const selected = [];
   for (const item of candidates) {
     if (selected.length >= MAX_RECENT_FILES_PER_HARNESS) break;
-    if (isAntigravitySubagentTranscript(item.path)) continue;
+    const existingCursor = cursorDoc.files[item.path];
+    if (existingCursor && existingCursor.mtimeMs === item.mtimeMs && existingCursor.size === item.size) {
+      selected.push(item);
+      continue;
+    }
+    const cachedSub = cursorDoc.subagents[item.path];
+    if (cachedSub && cachedSub.mtimeMs === item.mtimeMs && cachedSub.size === item.size) {
+      if (cachedSub.isSubagent) continue;
+      selected.push(item);
+      continue;
+    }
+    const isSub = isAntigravitySubagentTranscript(item.path);
+    if (isSub) {
+      cursorDoc.subagents[item.path] = { mtimeMs: item.mtimeMs, size: item.size, isSubagent: true };
+      cursorDoc._subagentsDirty = true;
+      continue;
+    }
+    if (cachedSub) {
+      delete cursorDoc.subagents[item.path];
+      cursorDoc._subagentsDirty = true;
+    }
     selected.push(item);
   }
 
@@ -1259,10 +1298,11 @@ function collectGeminiCliSessions({ home, cursorDoc, registryDoc = null, session
   return results;
 }
 
-function collectOpenCodeSessions({ home, cursorDoc, sessionId, sessionName }) {
+function collectOpenCodeSessions({ home, cursorDoc, sessionId, sessionName, openCodeArchivedIndex = null }) {
   const results = [];
   const msgRoot = join(home, ".local", "share", "opencode", "storage", "message");
   if (!existsSync(msgRoot)) return results;
+  const archivedIndex = openCodeArchivedIndex ?? buildOpenCodeSessionIndex(home);
 
   const partRoot = join(home, ".local", "share", "opencode", "storage", "part");
   let sessionDirs = [];
@@ -1288,7 +1328,7 @@ function collectOpenCodeSessions({ home, cursorDoc, sessionId, sessionName }) {
   for (const dirEnt of sessionDirs) {
     const sessId = dirEnt.name;
     if (sessionId && sessId !== sessionId) continue;
-    if (readOpenCodeSessionArchivedState(home, sessId).archived) continue;
+    if (readOpenCodeSessionArchivedState(home, sessId, archivedIndex).archived) continue;
     const sessDir = join(msgRoot, sessId);
     const msgFiles = listRecentFiles(sessDir, {
       maxDepth: 1,
@@ -3172,8 +3212,52 @@ function findMatchingJsonlInDir(rootDir, targetBasename, externalId, maxDepth = 
   return null;
 }
 
-function readOpenCodeSessionArchivedState(home, sessionId) {
+function buildOpenCodeSessionIndex(home) {
+  const index = new Map();
+  const sessionRoot = join(home, ".local", "share", "opencode", "storage", "session");
+  if (!existsSync(sessionRoot)) return index;
+  try {
+    const dirs = readdirSync(sessionRoot, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.isSymbolicLink());
+    for (const d of dirs) {
+      const dirPath = join(sessionRoot, d.name);
+      let files = [];
+      try {
+        files = readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const f of files) {
+        if (!f.isFile() || f.isSymbolicLink() || !f.name.endsWith(".json")) continue;
+        const sid = f.name.slice(0, -5);
+        if (sid && !index.has(sid)) {
+          index.set(sid, join(dirPath, f.name));
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable opencode session metadata.
+  }
+  return index;
+}
+
+function readOpenCodeSessionArchivedState(home, sessionId, sessionIndex = null) {
   if (!sessionId) return { found: false, archived: false, archivedAt: 0 };
+  if (sessionIndex) {
+    const cached = sessionIndex.get(sessionId);
+    if (!cached) return { found: false, archived: false, archivedAt: 0 };
+    if (typeof cached === "object") return cached;
+    const doc = readJsonNoSymlink(cached);
+    const state =
+      doc && typeof doc === "object"
+        ? (() => {
+            const archivedTs = Number(doc?.time?.archived || 0);
+            const isArchived = doc?.archived === true || (Number.isFinite(archivedTs) && archivedTs > 0);
+            return { found: true, archived: isArchived, archivedAt: archivedTs > 0 ? archivedTs : 0 };
+          })()
+        : { found: false, archived: false, archivedAt: 0 };
+    sessionIndex.set(sessionId, state);
+    return state;
+  }
   const sessionRoot = join(home, ".local", "share", "opencode", "storage", "session");
   if (!existsSync(sessionRoot)) return { found: false, archived: false, archivedAt: 0 };
   try {
@@ -3222,7 +3306,15 @@ function readClaudeArchivedSessionIds(home) {
  * Detects harness-originated session archives, unarchives, and deletions by comparing
  * previously synced cursor entries against the local harness storage on disk.
  */
-export function detectHarnessSessionLifecycle({ harness, home, plat, cursorDoc, now = Date.now() }) {
+export function detectHarnessSessionLifecycle({
+  harness,
+  home,
+  plat,
+  cursorDoc,
+  now = Date.now(),
+  claudeArchivedIds: preloadedClaudeArchivedIds = null,
+  openCodeArchivedIndex = null,
+}) {
   const root = harnessStorageRoot(harness, home, plat);
   if (!root || !existsSync(root)) {
     return { events: [], cursorOps: [], registryOps: [] };
@@ -3231,7 +3323,8 @@ export function detectHarnessSessionLifecycle({ harness, home, plat, cursorDoc, 
   const events = [];
   const cursorOps = [];
   const registryOps = [];
-  const claudeArchivedIds = harness === "claude" ? readClaudeArchivedSessionIds(home) : null;
+  const claudeArchivedIds = harness === "claude" ? (preloadedClaudeArchivedIds ?? readClaudeArchivedSessionIds(home)) : null;
+  const openCodeIndex = harness === "opencode" ? (openCodeArchivedIndex ?? buildOpenCodeSessionIndex(home)) : null;
 
   for (const [fPath, cur] of Object.entries(cursorDoc.files || {})) {
     if (!cur || typeof cur !== "object") continue;
@@ -3273,7 +3366,7 @@ export function detectHarnessSessionLifecycle({ harness, home, plat, cursorDoc, 
     }
 
     if (harness === "opencode" && externalId) {
-      const state = readOpenCodeSessionArchivedState(home, externalId);
+      const state = readOpenCodeSessionArchivedState(home, externalId, openCodeIndex);
       if (state.found) {
         if (state.archived && !cur.archived) {
           events.push({
@@ -3429,7 +3522,20 @@ export async function syncHarnessHistory({
     async () => {
       const cursorDoc = readCursorFile(harness, home);
       const loadedRegistryDoc = registryDoc !== undefined ? registryDoc : readJsonNoSymlink(join(home, ".jynx", "sessions.json"));
-      const collectorArgs = { home, plat, cursorDoc, registryDoc: loadedRegistryDoc, sessionId, sessionName: session, cwd, transcriptPath };
+      const claudeArchivedIds = harness === "claude" ? readClaudeArchivedSessionIds(home) : null;
+      const openCodeArchivedIndex = harness === "opencode" ? buildOpenCodeSessionIndex(home) : null;
+      const collectorArgs = {
+        home,
+        plat,
+        cursorDoc,
+        registryDoc: loadedRegistryDoc,
+        sessionId,
+        sessionName: session,
+        cwd,
+        transcriptPath,
+        claudeArchivedIds,
+        openCodeArchivedIndex,
+      };
 
       let sessions = [];
       switch (harness) {
@@ -3474,7 +3580,8 @@ export async function syncHarnessHistory({
         if (cur?.cwd) discoveredCwds.push(cur.cwd);
       }
 
-      let cursorDirty = false;
+      let cursorDirty = Boolean(cursorDoc._subagentsDirty);
+      delete cursorDoc._subagentsDirty;
       let totalUploaded = 0;
 
       for (const item of sessions) {
@@ -3531,6 +3638,8 @@ export async function syncHarnessHistory({
           plat,
           cursorDoc,
           now,
+          claudeArchivedIds,
+          openCodeArchivedIndex,
         });
         if (events.length > 0) {
           const ok = await postSessionLifecycleEvents(conn, events, fetchImpl);
@@ -3576,28 +3685,41 @@ export async function syncHarnessHistory({
         }
       }
 
-      // Prune stale cursor file entries (> 14 days old or missing)
+      // Prune stale cursor file and subagent cache entries (> 14 days old or missing)
       for (const [fPath, cur] of Object.entries(cursorDoc.files)) {
         if (now - Number(cur?.mtimeMs || 0) > HISTORY_KEEP_MS * 2 && !existsSync(fPath)) {
           delete cursorDoc.files[fPath];
           cursorDirty = true;
         }
       }
+      if (cursorDoc.subagents && typeof cursorDoc.subagents === "object") {
+        for (const [fPath, cur] of Object.entries(cursorDoc.subagents)) {
+          if (now - Number(cur?.mtimeMs || 0) > HISTORY_KEEP_MS * 2 && !existsSync(fPath)) {
+            delete cursorDoc.subagents[fPath];
+            cursorDirty = true;
+          }
+        }
+      }
 
-      // Capabilities discovery + 24h heartbeat cache (background sweeps throttle re-scans when idle,
-      // but always bypass cooldown immediately after a local CLI or hook upgrade)
+      // Capabilities discovery + 24h heartbeat cache (both sweeps and frequent per-turn hooks
+      // throttle re-scans within the 5-minute cooldown once an initial manifest is synced, while
+      // always bypassing cooldown immediately after a local CLI/hook upgrade or new project cwd)
       const supportsNativeHooks = Boolean(getHarness(harness)?.capabilities?.hasNativeHooks);
       const currentCliVersion = readCliVersion() || null;
       const currentHookVersion = supportsNativeHooks ? detectInstalledHookVersion(home, harness) || null : null;
       const componentVersionChanged =
         currentCliVersion !== (cursorDoc.last_cli_version ?? null) ||
         currentHookVersion !== (cursorDoc.last_hook_version ?? null);
+      const uniqueCwds = [...new Set(discoveredCwds)].sort();
+      const prevCwdsSet = new Set(Array.isArray(cursorDoc.last_discovered_cwds) ? cursorDoc.last_discovered_cwds : []);
+      const hasNewCwd = uniqueCwds.some((c) => !prevCwdsSet.has(c));
       const capHeartbeatStale = now - Number(cursorDoc.last_capabilities_at || 0) >= CAPABILITY_HEARTBEAT_MS;
       const capScanCooldownActive =
-        source === "sweep" &&
+        (source === "sweep" || source === "hook") &&
         !force &&
         !componentVersionChanged &&
-        totalUploaded === 0 &&
+        !hasNewCwd &&
+        (source === "hook" || totalUploaded === 0) &&
         Boolean(cursorDoc.last_capabilities_hash) &&
         !capHeartbeatStale &&
         now - Number(cursorDoc.last_capabilities_scan_at || 0) < CAPABILITY_SCAN_COOLDOWN_MS;
@@ -3615,8 +3737,12 @@ export async function syncHarnessHistory({
           liveAntigravityModels,
         });
         const capHash = stableManifestHash(manifest);
-        if (source === "sweep" && now - Number(cursorDoc.last_capabilities_scan_at || 0) >= CAPABILITY_SCAN_COOLDOWN_MS) {
+        if (now - Number(cursorDoc.last_capabilities_scan_at || 0) >= CAPABILITY_SCAN_COOLDOWN_MS) {
           cursorDoc.last_capabilities_scan_at = now;
+          cursorDirty = true;
+        }
+        if (hasNewCwd) {
+          cursorDoc.last_discovered_cwds = uniqueCwds;
           cursorDirty = true;
         }
         if (force || capHash !== cursorDoc.last_capabilities_hash || capHeartbeatStale) {
@@ -3634,6 +3760,7 @@ export async function syncHarnessHistory({
               cursorDoc.last_capabilities_hash = capHash;
               cursorDoc.last_capabilities_at = now;
               cursorDoc.last_capabilities_scan_at = now;
+              cursorDoc.last_discovered_cwds = uniqueCwds;
               cursorDoc.last_cli_version = currentCliVersion;
               cursorDoc.last_hook_version = currentHookVersion;
               cursorDirty = true;
